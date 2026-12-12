@@ -38,9 +38,21 @@
         src: /var/cache/sandbox-cluster/kata-go.tar.zst
         dest: /
         remote_src: true
+        include: ['./opt/kata']
         creates: /opt/kata/.sandbox-4.2.0-files-installed
-    - name: Check host capabilities using installed runtime
-      ansible.builtin.command: /opt/kata/bin/kata-runtime check --no-network-checks
+    - name: Verify installed Kata archive members before using the runtime
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/tar
+          - --compare
+          - --zstd
+          - --file=/var/cache/sandbox-cluster/kata-go.tar.zst
+          - --directory=/
+          - --
+          - ./opt/kata
+      environment:
+        PATH: /usr/bin:/bin
+        TAR_OPTIONS: ''
       changed_when: false
     - name: Copy reviewed Go-QEMU configuration hardener
       ansible.builtin.copy:
@@ -52,15 +64,19 @@
     - name: Configure dedicated cgroup and prohibit VM reuse and annotation overrides
       ansible.builtin.command:
         argv: [python3, /var/cache/sandbox-cluster/configure-kata.py, --source, /opt/kata/share/defaults/kata-containers/configuration-qemu.toml, --destination, /etc/kata-containers/configuration-qemu.toml]
-    - name: Record artifact installation only
-      ansible.builtin.copy:
-        content: '{{ sandbox_installation.artifact_lock.artifacts["kata-go"].sha256 }}\n'
-        dest: /opt/kata/.sandbox-4.2.0-files-installed
-        owner: root
-        group: root
-        mode: '0600'
+    - name: Check host capabilities using the hardened Go-QEMU configuration
+      ansible.builtin.command:
+        argv: [/opt/kata/bin/kata-runtime, --kata-config, /etc/kata-containers/configuration-qemu.toml, check, --no-network-checks]
+      changed_when: false
     - name: Confirm containerd has no unguarded Kata handler
       ansible.builtin.command: /usr/local/bin/containerd config dump
       changed_when: false
       register: containerd_configuration
-      failed_when: "'io.containerd.kata' in containerd_configuration.stdout"
+      failed_when: "containerd_configuration.rc != 0 or 'io.containerd.kata' in containerd_configuration.stdout"
+    - name: Record artifact installation only after all checks pass
+      ansible.builtin.copy:
+        content: "{{ sandbox_installation.artifact_lock.artifacts['kata-go'].sha256 }}\n"
+        dest: /opt/kata/.sandbox-4.2.0-files-installed
+        owner: root
+        group: root
+        mode: '0600'
