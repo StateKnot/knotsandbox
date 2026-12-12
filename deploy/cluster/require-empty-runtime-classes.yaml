@@ -1,0 +1,21 @@
+---
+- name: Read RuntimeClasses from the trusted control plane
+  ansible.builtin.command:
+    argv: [/usr/local/bin/kubectl, --kubeconfig=/etc/kubernetes/admin.conf, --request-timeout=15s, get, runtimeclasses, -o, json]
+  delegate_to: '{{ groups.kube_control_plane[0] }}'
+  changed_when: false
+  timeout: 20
+  check_mode: false
+  register: runtime_classes
+
+- name: Require an empty Kubernetes RuntimeClass collection
+  vars:
+    collection: '{{ runtime_classes.stdout | from_json }}'
+  ansible.builtin.assert:
+    that:
+      - collection is mapping
+      - >-
+        (collection.get('apiVersion'), collection.get('kind')) in
+        [('v1', 'List'), ('node.k8s.io/v1', 'RuntimeClassList')]
+      - collection.get('items') == []
+    fail_msg: A verified empty RuntimeClass collection is required for bootstrap or Nodeguard installation

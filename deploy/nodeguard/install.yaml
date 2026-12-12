@@ -24,19 +24,14 @@
       delegate_to: '{{ groups.kube_control_plane[0] }}'
       changed_when: false
       register: guard_node
-    - name: Fetch existing runtime classes before enabling a host handler
-      ansible.builtin.command:
-        argv: [/usr/local/bin/kubectl, --kubeconfig=/etc/kubernetes/admin.conf, get, runtimeclasses, -o, json]
-      delegate_to: '{{ groups.kube_control_plane[0] }}'
-      changed_when: false
-      register: guard_runtime_classes
+    - name: Verify the cluster has no existing sandbox runtime
+      ansible.builtin.import_tasks: ../cluster/require-empty-runtime-classes.yaml
     - name: Require exact Node UID, private address and no running tenant runtime
       ansible.builtin.assert:
         that:
           - (guard_node.stdout | from_json).metadata.uid == sandbox_enrollment_node_uid
           - (guard_node.stdout | from_json).metadata.labels['sandbox.platform/node-pool'] == 'kata'
           - ((guard_node.stdout | from_json).spec.taints | selectattr('key','equalto','sandbox.platform/unverified') | selectattr('value','equalto','true') | selectattr('effect','equalto','NoSchedule') | list | length) == 1
-          - (guard_runtime_classes.stdout | from_json).items | length == 0
           - ((guard_node.stdout | from_json).status.addresses | selectattr('type','equalto','InternalIP') | map(attribute='address') | list) == [ip]
     - name: Refuse existing enrollment and implicit replacement
       ansible.builtin.stat:

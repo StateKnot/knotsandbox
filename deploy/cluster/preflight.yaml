@@ -4,6 +4,7 @@
   become: true
   gather_facts: true
   any_errors_fatal: true
+  strategy: linear
   tasks:
     - name: Require exact reviewed Ubuntu host profile
       ansible.builtin.assert:
@@ -57,28 +58,13 @@
         that:
           - metadata_identity.results[0].content | trim == ecs_instance_id
           - metadata_identity.results[1].content | trim == sandbox_installation.settings.host_image_id
-    - name: Verify KVM device on the dedicated pool
-      ansible.builtin.stat:
-        path: /dev/kvm
-      register: kvm_device
-      when: inventory_hostname in groups.kata
-    - name: Require hardware virtualization
-      ansible.builtin.assert:
-        that:
-          - kvm_device.stat.exists
-          - kvm_device.stat.ischr
-      when: inventory_hostname in groups.kata
-    - name: Refuse upgrade of a cluster already carrying a sandbox runtime
-      ansible.builtin.command:
-        argv: [/usr/local/bin/kubectl, --kubeconfig=/etc/kubernetes/admin.conf, get, runtimeclasses, -o, json]
-      register: runtime_classes
+    - name: Require a usable KVM VM on each dedicated host
+      ansible.builtin.script: "{{ (playbook_dir ~ '/check-kvm.py') | quote }}"
+      args:
+        executable: /usr/bin/python3 -I
       changed_when: false
-      failed_when: false
-      when: inventory_hostname == groups.kube_control_plane[0]
-    - name: Keep this bootstrap upgrade path out of active sandbox clusters
-      ansible.builtin.assert:
-        that: (runtime_classes.stdout | from_json).items | length == 0
-        fail_msg: Active runtime classes require the future certified nodeguard-aware maintenance path; stop here
-      when:
-        - inventory_hostname == groups.kube_control_plane[0]
-        - runtime_classes.rc == 0
+      check_mode: false
+      timeout: 10
+      when: inventory_hostname in groups.kata
+    - name: Check cluster state before bootstrap maintenance
+      ansible.builtin.import_tasks: bootstrap-runtime-preflight.yaml

@@ -1,0 +1,43 @@
+---
+- name: Require a known bootstrap operation
+  ansible.builtin.assert:
+    that: sandbox_bootstrap_command in ['install-control-plane', 'upgrade']
+
+- name: Inspect host registration and control plane state before maintenance
+  ansible.builtin.stat:
+    path: '{{ item }}'
+    follow: false
+    get_attributes: false
+    get_checksum: false
+    get_mime: false
+  loop:
+    - /var/lib/sandbox-nodeguard
+    - /etc/sandbox-nodeguard
+    - /var/lib/kubelet/config.yaml
+    - /etc/kubernetes/admin.conf
+    - /etc/kubernetes/bootstrap-kubelet.conf
+    - /etc/kubernetes/kubelet.conf
+    - /etc/kubernetes/kubelet-config.yaml
+    - /etc/kubernetes/manifests/kube-apiserver.yaml
+    - /var/lib/etcd/member
+  register: bootstrap_host_paths
+
+- name: Refuse bootstrap maintenance of nodes claimed by Nodeguard
+  ansible.builtin.assert:
+    that: >-
+      bootstrap_host_paths.results | selectattr('stat.exists') | map(attribute='item')
+      | intersect(['/var/lib/sandbox-nodeguard', '/etc/sandbox-nodeguard'])
+      | length == 0
+    fail_msg: An enrolled or partially configured Nodeguard host requires fenced maintenance
+
+- name: Record whether this host has existing cluster state
+  ansible.builtin.set_fact:
+    bootstrap_host_initialized: "{{ bootstrap_host_paths.results | selectattr('stat.exists') | list | length > 0 }}"
+
+- name: Verify RuntimeClasses on upgrades and previously initialized clusters
+  ansible.builtin.import_tasks: require-empty-runtime-classes.yaml
+  when:
+    - inventory_hostname == groups.kube_control_plane[0]
+    - >-
+      sandbox_bootstrap_command == 'upgrade' or
+      groups.k8s_cluster | map('extract', hostvars, 'bootstrap_host_initialized') | select | list | length > 0

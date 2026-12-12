@@ -9,7 +9,7 @@
 | Kubespray | 2.32.0官方源码SHA256 | 原版与派生安装playbook、升级playbook实际Ansible语法检查 | SSH到目标九台以上机器安装、扩容、滚动维护 |
 | Kubernetes/etcd/containerd/runc | 1.36.4 / 3.6.14 / 2.3.5 / 1.4.3；上游源码内置下载hash | 使用上游实际变量；containerd config v4、systemd cgroup设置 | 节点、证书、三AZ仲裁、恢复演练；所有最终镜像身份纳入实云release证据 |
 | Cilium | 1.20.2 chart及CCNP CRD SHA256；官方chart默认镜像digest | 先策略后CNI的插入顺序；CCNP官方schema | Kata首包、重启、策略溢出、host firewall、MTU、IMDS隔离 |
-| Kata | 4.2.0 `kata-go-static` amd64官方asset SHA256 | 配置硬化工具与安装语法；不会发布未受控handler | 完整1.26GB制品的目标机安装、KVM、guest/VMM身份、资源开销、nodeguard门禁 |
+| Kata | 4.2.0 `kata-go-static` amd64官方asset SHA256 | 完整官方包在隔离 Linux 中解包并核对 159 个 Kata 成员、CLI 版本及硬化配置的启动文件 | 目标机安装、KVM、guest/VMM身份、资源开销、nodeguard门禁 |
 | CSI | v1.37.2源码SHA256；其中chart元数据仍为1.36.2；八个driver/sidecar镜像digest | 实际chart渲染、结构化身份修改、24个资源的K8s/CRD schema检查 | OIDC到STS刷新、标签权限、跨AZ拓扑、卷挂载、快照、分区不双写 |
 | 工具 | Python3.12、Ansible12.3.0/core2.19.8、Helm3.22.0 | 真实工具运行与完整hash锁 | 企业受控制品镜像与离线包复制验证 |
 
@@ -77,11 +77,19 @@ cp deploy/cluster/settings.template.json .local/production-cluster-settings.json
 
 安装先验证实际ECS instance ID/image ID、操作系统/kernel、cgroup v2、NTP、KVM；Kubespray独占containerd与Cilium配置。安装器对锁定的上游playbook做结构化派生，只插入“控制面已建立、CNI尚未开始”阶段的官方Cilium CRD和受信策略，锚点变化立即失败。Cilium CLI使用本地已验hash的chart。策略不全放行 `reserved:init` 或租户namespace；管理来源还受IaC安全组限制。API、gateway、admission等业务和身份服务不由本包安装。
 
+Kata 专用节点的安装预检会以安装器已有的执行身份打开 `/dev/kvm`，核对打开的字符设备与路径身份，要求 KVM API 12，并创建后释放一个空 VM。脚本使用固定 5 秒超时，Ansible 任务使用固定 10 秒超时。错误回执给出失败阶段和 errno 或固定原因。空 VM 成功只完成主机准入检查，后续还需验证 Kata 来宾启动、任务执行与资源清理。
+
+每次运行 Kata 安装 playbook 都会校验传输包的 SHA256。解包仅选取 `./opt/kata` 子树，宿主机继续使用自身的根目录和 `/opt` 权限。已有标记只用于跳过重复解包。安装器在执行 Kata 二进制前逐项比对归档成员，发现缺失或变化时停止。随后能力检查显式加载硬化后的 QEMU 配置。只有能力检查通过、containerd 配置读取成功且未声明未受控的 Kata handler，才写入或更新安装标记。
+
 CSI仅磁盘驱动开启；WFFC、加密KMS、Retain、创建盘和快照时带Deployment标签。controller固定平台池，node固定Kata池。两者使用不同精确SA投射600秒token；只有实际cloud driver挂载该token，sidecar不继承RAM凭据。Kubernetes API token仍用于CSI正常控制器权限。移除上游通用chart中未使用的Secret创建/读取、NAS/OSS/CNFS和group-snapshot权限，node不具备PV/PVC/VolumeAttachment写权限，只保留磁盘发现需要的节点patch和事件。关闭ACK托管token/长期AK/凭据IMDS回退；实例地域和ID的只读元数据发现仍保留。controller/节点RAM权限来自IaC；收紧后的合法磁盘操作同样须在目标云实测，拒绝时不自动扩大权限。
 
 ## 升级及恢复
 
-本版本 `upgrade` 是**相同候选版本的受信bootstrap集群重配置/维护入口**，不是任意N→N+1升级器。准备新版本时先更新lock、镜像和上游变量适配，重跑离线检查与预生产升级/回退演练，再交付对应版本。存在任何RuntimeClass或已安装 guarded-plan 所有权标记时该入口拒绝，避免旧流程重写 kubelet 前门或 drain/delete 影响已有VM；必须由后续nodeguard感知的维护流程接管。
+本版本的 `upgrade` 用于相同候选版本的集群维护。跨版本升级须先更新组件锁和镜像，在预生产环境演练升级及回退。
+
+安装器先检查所有库存节点。部署目录有 `nodeguard-plan.json`，或任一节点已出现 Nodeguard 专用配置目录或数据目录时，保留现场，转入带 fencing 的节点维护流程。
+
+仅当所有节点都没有 kubelet、API Server 或 etcd 的初始化痕迹时，`install-control-plane` 可作为首次安装继续。对部分安装或已有集群，以及每一次 `upgrade`，安装器都要求第一台控制节点实时读到空的 RuntimeClass 列表。查询失败时先恢复 API 连接、管理 kubeconfig 或读取权限，再用原部署输入重试。
 
 ```sh
 .local/cluster-venv/bin/python deploy/cluster/cluster.py upgrade \

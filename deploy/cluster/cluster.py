@@ -436,7 +436,9 @@ def main():
         execution_vars = ["-e", json.dumps({"sandbox_deployment_dir": str(deployment), "sandbox_artifact_cache": str(cache)})]
         require((cache / LOCK["artifacts"]["kata-go"]["filename"]).is_file(), "run prepare --include-kata before live installation")
         require(digest(cache / LOCK["artifacts"]["kata-go"]["filename"]) == LOCK["artifacts"]["kata-go"]["sha256"], "Kata cache mismatch")
-        ansible(cache, deployment, ROOT / "preflight.yaml", installation=snapshot, require_rendered=True)
+        ansible(cache, deployment, ROOT / "preflight.yaml",
+                ["-e", json.dumps({"sandbox_bootstrap_command": args.command})],
+                installation=snapshot, require_rendered=True)
         if args.command == "upgrade":
             ansible(cache, deployment, ROOT / "backup-etcd.yaml", installation=snapshot, require_rendered=True)
             ansible(cache, deployment, ROOT / "early-policies.yaml", execution_vars, installation=snapshot, require_rendered=True)
