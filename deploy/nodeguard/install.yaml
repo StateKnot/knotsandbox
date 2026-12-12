@@ -49,25 +49,81 @@
     - name: Ensure kubelet has observed this exact boot
       ansible.builtin.assert:
         that: guard_boot.content | b64decode | trim == (guard_node.stdout | from_json).status.nodeInfo.bootID
+    - name: Inspect the existing Kata installation parent
+      ansible.builtin.stat:
+        path: /opt
+        follow: false
+      register: guard_opt
+    - name: Require a trusted binary parent before creating private directories
+      ansible.builtin.assert:
+        that:
+          - guard_opt.stat.isdir | default(false)
+          - guard_opt.stat.uid == 0
+          - not guard_opt.stat.wgrp and not guard_opt.stat.woth
+        fail_msg: Nodeguard requires an existing root-owned /opt without group or other write access
   tasks:
-    - name: Create private configuration and binary directories
+    - name: Inspect any prior Nodeguard executable directory
+      ansible.builtin.stat:
+        path: /opt/sandbox-nodeguard
+        follow: false
+      register: guard_binary_dir
+    - name: Admit only a new directory or a previous private installation directory
+      ansible.builtin.assert:
+        that: >-
+          not guard_binary_dir.stat.exists or
+          (guard_binary_dir.stat.isdir and guard_binary_dir.stat.uid == 0 and
+           guard_binary_dir.stat.gid == 0 and guard_binary_dir.stat.mode == '0700')
+        fail_msg: An existing /opt/sandbox-nodeguard must be a root-owned private directory (0700)
+    - name: Create private executable directory before staging node configuration
+      ansible.builtin.file:
+        path: /opt/sandbox-nodeguard
+        state: directory
+        owner: root
+        group: root
+        mode: '0700'
+        follow: false
+    - name: Inspect the final executable path before copying the release
+      ansible.builtin.stat:
+        path: /opt/sandbox-nodeguard/sandbox-nodeguard
+        follow: false
+        checksum_algorithm: sha256
+      register: prior_guard_binary
+    - name: Allow reuse only of the same privately installed release
+      ansible.builtin.assert:
+        that: >-
+          not prior_guard_binary.stat.exists or
+          (prior_guard_binary.stat.isreg and prior_guard_binary.stat.nlink == 1 and
+           prior_guard_binary.stat.uid == 0 and prior_guard_binary.stat.gid == 0 and
+           prior_guard_binary.stat.mode == '0700' and
+           prior_guard_binary.stat.checksum == sandbox_nodeguard_settings.binary_sha256)
+        fail_msg: The existing Nodeguard executable path does not match the reviewed release
+    - name: Create private configuration and journal directories
       ansible.builtin.file:
         path: '{{ item }}'
         state: directory
         owner: root
         group: root
         mode: '0700'
-      loop: [/etc/sandbox-nodeguard, /etc/sandbox-nodeguard/tls, /var/lib/sandbox-nodeguard, /usr/local/libexec]
+        follow: false
+      loop: [/etc/sandbox-nodeguard, /var/lib/sandbox-nodeguard]
+    - name: Create certificate directory after verifying its private parent
+      ansible.builtin.file:
+        path: /etc/sandbox-nodeguard/tls
+        state: directory
+        owner: root
+        group: root
+        mode: '0700'
+        follow: false
     - name: Install reviewed Linux amd64 nodeguard binary
       ansible.builtin.copy:
         src: '{{ sandbox_nodeguard_settings.binary_file }}'
-        dest: /usr/local/libexec/sandbox-nodeguard
+        dest: /opt/sandbox-nodeguard/sandbox-nodeguard
         owner: root
         group: root
         mode: '0700'
     - name: Verify transferred release binary before execution
       ansible.builtin.stat:
-        path: /usr/local/libexec/sandbox-nodeguard
+        path: /opt/sandbox-nodeguard/sandbox-nodeguard
         checksum_algorithm: sha256
       register: guard_binary
     - name: Require release checksum
@@ -135,7 +191,7 @@
         argv: [python3, /etc/sandbox-nodeguard/host_profile.py, --request, /etc/sandbox-nodeguard/collection-request.json]
     - name: Initialize durable launch coverage before accepting managed requests
       ansible.builtin.command:
-        argv: [/usr/local/libexec/sandbox-nodeguard, --initialize-journal]
+        argv: [/opt/sandbox-nodeguard/sandbox-nodeguard, --initialize-journal]
     - name: Install dedicated native host service
       ansible.builtin.copy:
         src: '{{ sandbox_nodeguard_assets }}/sandbox-nodeguard.service'

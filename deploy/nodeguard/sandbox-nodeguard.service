@@ -10,7 +10,7 @@ Type=simple
 User=root
 Group=root
 UMask=0077
-ExecStart=/usr/local/libexec/sandbox-nodeguard --config /etc/sandbox-nodeguard/config.json
+ExecStart=/opt/sandbox-nodeguard/sandbox-nodeguard --config /etc/sandbox-nodeguard/config.json
 Restart=on-failure
 RestartSec=5s
 # A CRI reply or kernel observation may outlive the caller. Keep the journal

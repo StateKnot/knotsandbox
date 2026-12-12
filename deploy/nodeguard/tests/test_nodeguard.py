@@ -182,7 +182,7 @@ class NodeguardPlanTests(unittest.TestCase):
         self.assertNotIn('label nodes',serialized)
         self.assertNotIn('RuntimeClass',serialized)
         commands=[t.get('ansible.builtin.command',{}).get('argv',[]) for t in play['tasks']]
-        self.assertIn(['/usr/local/libexec/sandbox-nodeguard','--initialize-journal'],commands)
+        self.assertIn(['/opt/sandbox-nodeguard/sandbox-nodeguard','--initialize-journal'],commands)
         self.assertNotIn('PrivateMounts=yes',(ROOT/'sandbox-nodeguard.service').read_text())
         self.assertNotIn('ProtectSystem=',(ROOT/'sandbox-nodeguard.service').read_text())
 

@@ -45,6 +45,8 @@
 
 `plan` 只操作本地文件，拒绝覆盖已有计划；`check` 执行固定上游的 Ansible 语法检查，不连接主机；只有 `install --execute` 连接 inventory 已配置且验证 host key 的主机。它逐节点验证实际 Node UID、InternalIP、boot ID 和隔离状态，安装校验后的二进制与证书，以固定上游重写受控 handler/两个 kubelet endpoint，再从实际配置读取 QEMU/virtiofs 路径并计算七个文件摘要。
 
+首次安装要求宿主已有 root 所有、组和其他用户均不可写的真实 `/opt` 目录。安装器把 Nodeguard 写入专属目录 `/opt/sandbox-nodeguard/`，目录和程序均为 `root:root`、`0700`。若首次安装中断，重试时已有程序须为单硬链接的普通文件，且匹配本次发行摘要。初始化 journal 和 systemd 启动使用同一文件。已登记节点沿用原 unit 和程序路径，目录迁移须走节点维护流程。
+
 CRI runtime 前门为 `/run/sandbox-nodeguard/cri.sock`，image endpoint 仍直接使用 `/run/containerd/containerd.sock`。host profile 验证没有其他 runtime handler、默认系统 runc、显式 systemd cgroups、禁用 Kata VM cache/template/annotation，以及 kubelet 无旁路 endpoint。任何不匹配、符号链接二进制或额外 handler 都拒绝安装，需要按认证配置处理，不能忽略。
 
 当前安装组合固定 Linux amd64、containerd 2.3.5 的 v4 配置、`/var/lib/containerd`、`/run/containerd` 和本地 Unix socket。生成器显式配置默认 `overlayfs`，并通过锁定上游模板生成以下 image handler 映射；collector 要求唯一的 `kata-qemu` 映射，拒绝缺失、旧拼写、其他平台或 snapshotter 冲突：
@@ -95,3 +97,5 @@ CRI 与镜像观察现在复用固定 UDS 身份算法，但分别持有 binding
 该命令只校验报告/登记回执/原始文件摘要/精确节点身份，不宣称节点仍在线；上线前必须重新执行实时登记核验。当前 `enable` 接受同样参数并完成这些校验后，因缺少云 fencing release capability 而拒绝；输入里没有 `skip_verify`、`force` 或绕过开关。
 
 验证命令：`.local/cluster-venv/bin/python -m unittest discover -s deploy/nodeguard/tests -v`。当前已完成离线配置/证书/证据负测、Ansible 语法和 Rust Linux nodeguard 测试；尚未执行任何公有云主机安装。
+
+要复验安装路径，在装有 `deploy/cluster/requirements.lock.txt` 锁定依赖的一次性 Linux 容器中，以容器内 root 在仓库根目录运行 `python3 deploy/nodeguard/tests/binary_install_cli.py`。确保同一 Python 环境的 `ansible-playbook` 在 PATH 中。测试在临时文件树执行安装清单中的目录创建、复制、摘要检查和初始化任务，用测试程序核对 systemd 配置的启动路径。
