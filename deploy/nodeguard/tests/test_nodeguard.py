@@ -31,7 +31,17 @@ def settings():
 
 
 def configs():
-    kata={'hypervisor':{'qemu':{'enable_annotations':[],'enable_debug':False,'shared_fs':'virtio-fs','path':'/opt/kata/bin/qemu-system-x86_64','virtio_fs_daemon':'/opt/kata/libexec/virtiofsd'}},'runtime':{'sandbox_cgroup_only':True,'disable_new_netns':False},'factory':{'enable_template':False,'vm_cache_number':0}}
+    kata = {
+        'hypervisor': {'qemu': {
+            'enable_annotations': [], 'enable_debug': False, 'shared_fs': 'virtio-fs',
+            'path': '/opt/kata/bin/qemu-system-x86_64', 'virtio_fs_daemon': '/opt/kata/libexec/virtiofsd',
+            'kernel': '/opt/kata/share/kata-containers/vmlinux.container',
+            'image': '/opt/kata/share/kata-containers/kata-containers.img',
+        }},
+        'runtime': {'sandbox_cgroup_only': True, 'disable_new_netns': False, 'enable_debug': False},
+        'agent': {'kata': {'enable_debug': False, 'debug_console_enabled': False}},
+        'factory': {'enable_template': False, 'vm_cache_number': 0},
+    }
     containerd={'version':4,'root':'/var/lib/containerd','state':'/run/containerd','disabled_plugins':['io.containerd.monitor.container.v1.restart'],'plugins':{'io.containerd.cri.v1.runtime':{'containerd':{'default_runtime_name':'runc','runtimes':{'runc':{'options':{'SystemdCgroup':True}},'kata-qemu':{'runtime_type':'io.containerd.kata.v2','options':{'ConfigPath':str(host_profile.KATA_CONFIG)}}}}},'io.containerd.cri.v1.images':{'snapshotter':'overlayfs','runtime_platforms':{'kata-qemu':{'platform':'linux/amd64','snapshotter':'overlayfs'}}},'io.containerd.nri.v1.nri':{'disable':True}}}
     kubelet='containerRuntimeEndpoint: unix:///run/sandbox-nodeguard/cri.sock\nimageServiceEndpoint: unix:///run/containerd/containerd.sock\ncgroupDriver: systemd\n'
     return kata,containerd,kubelet
@@ -93,6 +103,31 @@ class NodeguardPlanTests(unittest.TestCase):
             with self.assertRaises(ValueError):host_profile.validate_configurations(k,c,kubelet)
         for altered in [kubelet.replace(host_profile.RUNTIME_ENDPOINT,host_profile.IMAGE_ENDPOINT),kubelet+'containerRuntimeEndpoint: unix:///other.sock\n',kubelet.replace('imageServiceEndpoint','missingEndpoint')]:
             with self.assertRaises(ValueError):host_profile.validate_configurations(kata,containerd,altered)
+
+    def test_enrollment_requires_locked_cpu_guest_and_disabled_debug_interfaces(self):
+        kata, containerd, kubelet = configs()
+        host_profile.validate_configurations(kata, containerd, kubelet)
+        for section, key, values in [
+            ('hypervisor.qemu', 'kernel', [None, '/opt/kata/share/kata-containers/vmlinux-debug.container']),
+            ('hypervisor.qemu', 'image', [None, '/opt/kata/share/kata-containers/kata-containers-nvidia-gpu.img']),
+            ('hypervisor.qemu', 'initrd', ['/opt/kata/share/kata-containers/kata-containers-initrd.img']),
+            ('runtime', 'enable_debug', [None, True, 0]),
+            ('agent.kata', 'enable_debug', [None, True, 0]),
+            ('agent.kata', 'debug_console_enabled', [None, True, 0]),
+            ('factory', 'vm_cache_number', [False, 0.0, 1]),
+        ]:
+            for value in values:
+                with self.subTest(section=section, key=key, value=value):
+                    changed = copy.deepcopy(kata)
+                    table = changed
+                    for name in section.split('.'):
+                        table = table[name]
+                    if value is None:
+                        del table[key]
+                    else:
+                        table[key] = value
+                    with self.assertRaises(ValueError):
+                        host_profile.validate_configurations(changed, containerd, kubelet)
 
     def test_actual_configuration_requires_the_explicit_kata_image_platform_mapping(self):
         kata, containerd, kubelet = configs()

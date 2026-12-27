@@ -40,8 +40,10 @@ CASES = {'valid', 'missing-mapping', 'runtime-conflict', 'legacy-mapping', 'impo
          'wrong-platform', 'root-override', 'symlink-file', 'symlink-parent', 'fifo',
          'oversized-config', 'group-writable', 'destination-untrusted-parent',
          'output-existing', 'runtime-path', 'server-endpoint', 'snapshotter-root',
-         'stream-processor', 'nri-enabled', 'config-race'}
-LIVE_EXPORT = r'''
+         'stream-processor', 'nri-enabled', 'config-race', 'guest-kernel', 'guest-image',
+         'guest-initrd', 'runtime-debug', 'agent-debug', 'agent-console'}
+EXPECTED_LOGS = {case + suffix for case in CASES for suffix in ('.stdout', '.stderr')}
+LIVE_EXPORT = f'MAX_LOG_COUNT = {len(EXPECTED_LOGS)}\n' + r'''
 import base64, hashlib, json, os, re, stat
 
 result = {'version': 1, 'record': None, 'logs': {}, 'errors': []}
@@ -102,7 +104,7 @@ try:
         with os.scandir(logs) as entries:
             for entry in entries:
                 count += 1
-                if count > 40:
+                if count > MAX_LOG_COUNT:
                     result['errors'].append('LOG_COUNT_LIMIT')
                     break
                 if not re.fullmatch(r'[a-z0-9-]{1,64}\.(stdout|stderr)', entry.name):
@@ -231,11 +233,10 @@ def run(args, evidence, record):
                     and type(envelope['version']) is int and envelope['version'] == 1,
                     'EXACT_LIVE_EXPORT_ENVELOPE_REQUIRED')
             errors, logs = envelope['errors'], envelope['logs']
-            require(isinstance(errors, list) and len(errors) <= 42
+            require(isinstance(errors, list) and len(errors) <= len(EXPECTED_LOGS) + 2
                     and all(isinstance(error, str) and re.fullmatch(r'[A-Z_]{1,64}', error) for error in errors)
-                    and isinstance(logs, dict) and len(logs) <= 40, 'BOUNDED_EXPORT_METADATA_REQUIRED')
-            allowed_logs = {case + suffix for case in CASES for suffix in ('.stdout', '.stderr')}
-            require(set(logs) <= allowed_logs, 'FIXED_LOG_NAMES_REQUIRED')
+                    and isinstance(logs, dict) and len(logs) <= len(EXPECTED_LOGS), 'BOUNDED_EXPORT_METADATA_REQUIRED')
+            require(set(logs) <= EXPECTED_LOGS, 'FIXED_LOG_NAMES_REQUIRED')
             def decode(value, limit):
                 require(isinstance(value, dict) and set(value) == {'bytes', 'sha256', 'base64'}
                         and type(value['bytes']) is int and 0 <= value['bytes'] <= limit
@@ -382,17 +383,17 @@ def run(args, evidence, record):
         require((evidence / 'inside-record.json').is_file()
                 and json.loads((evidence / 'inside-record.json').read_bytes()) == summary,
                 'PRESERVED_LIVE_RECORD_MUST_MATCH_ACTUAL_STDOUT')
-        require(record.get('exported_log_count') == 40 and not record.get('live_export_errors'),
-                'ALL_FORTY_CLOSED_CLI_LOGS_REQUIRED')
+        require(record.get('exported_log_count') == len(EXPECTED_LOGS) and not record.get('live_export_errors'),
+                'ALL_CLOSED_CLI_LOGS_REQUIRED')
         require(summary['status'] == 'PASS' and summary['collector_sha256'] == source_before['deploy/nodeguard/host_profile.py']['sha256'],
                 'ACTUAL_COLLECTOR_AND_CLI_SUMMARY_REQUIRED')
         cases = summary['cases']
-        require(len(cases) == 20 and {case['case'] for case in cases} == CASES
+        require(len(cases) == len(CASES) and {case['case'] for case in cases} == CASES
                 and all(case['status'] == 'PASS' and not case['timed_out'] and case['owned_inputs_removed']
                         and case['expected'] == ('success' if case['case'] == 'valid' else 'reject')
                         and (case['exit_code'] == 0 if case['case'] == 'valid'
                              else case['exit_code'] != 0 and not case['enrollment_exists']) for case in cases),
-                'ALL_TWENTY_ACTUAL_CLI_CASES_REQUIRED')
+                'ALL_ACTUAL_CLI_CASES_REQUIRED')
         race = next(case for case in cases if case['case'] == 'config-race')
         require(race['race_barrier']['observed_qemu_fd'] and race['race_barrier']['config_fd_still_open'],
                 'ACTUAL_RETAINED_CONFIG_FD_RACE_BARRIER_REQUIRED')

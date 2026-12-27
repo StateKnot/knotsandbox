@@ -146,8 +146,19 @@ def validate_configurations(kata, containerd, kubelet):
     hyper = kata['hypervisor']['qemu']
     require(hyper['enable_annotations'] == [] and hyper['enable_debug'] is False, 'unsafe Kata annotation/debug configuration')
     require(hyper['shared_fs'] == 'virtio-fs', 'certified observer requires virtio-fs')
+    # The installer verifies the archive bytes. Only its CPU guest paths
+    # are covered by this profile, even if other images are installed too.
+    require(hyper.get('kernel') == '/opt/kata/share/kata-containers/vmlinux.container'
+            and hyper.get('image') == '/opt/kata/share/kata-containers/kata-containers.img'
+            and hyper.get('initrd', '') == '', 'unexpected Kata guest boot configuration')
+    agent = kata.get('agent', {}).get('kata', {})
+    require(kata['runtime'].get('enable_debug') is False
+            and agent.get('enable_debug') is False and agent.get('debug_console_enabled') is False,
+            'Kata runtime and guest debug interfaces must be explicitly disabled')
     require(kata['runtime']['sandbox_cgroup_only'] is True and kata['runtime']['disable_new_netns'] is False, 'Kata host namespace/cgroup isolation differs')
-    require(kata['factory']['enable_template'] is False and kata['factory']['vm_cache_number'] == 0, 'Kata VM reuse is forbidden')
+    cache_size = kata['factory'].get('vm_cache_number')
+    require(kata['factory']['enable_template'] is False and type(cache_size) is int and cache_size == 0,
+            'Kata VM reuse is forbidden')
     require(type(containerd.get('version')) is int and containerd['version'] == 4,
             'containerd configuration must be v4')
     require(containerd.get('imports', []) == [] and not containerd.get('plugin_dir')

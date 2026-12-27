@@ -49,6 +49,10 @@
 
 CRI runtime 前门为 `/run/sandbox-nodeguard/cri.sock`，image endpoint 仍直接使用 `/run/containerd/containerd.sock`。host profile 验证没有其他 runtime handler、默认系统 runc、显式 systemd cgroups、禁用 Kata VM cache/template/annotation，以及 kubelet 无旁路 endpoint。任何不匹配、符号链接二进制或额外 handler 都拒绝安装，需要按认证配置处理，不能忽略。
 
+当前 CPU 节点登记只接受 Kata Go 4.2.0 标准 QEMU 来宾配置。`kernel` 必须为 `/opt/kata/share/kata-containers/vmlinux.container`，`image` 必须为 `/opt/kata/share/kata-containers/kata-containers.img`，`initrd` 应留空或省略。运行时与来宾代理的 `enable_debug`、来宾代理的 `debug_console_enabled` 必须显式为布尔值 `false`，`vm_cache_number` 必须为整数 `0`。调试内核、GPU 镜像和其他启动盘需要单独认证。
+
+安装阶段由 `kata-files.yaml` 比对锁定归档成员。登记阶段只检查上述配置值并记录配置文件摘要，不会重新读取来宾磁盘内容。登记被拒时应先比对节点上的安装包和配置，按原安装流程恢复并重新验收。已经登记的节点仍需单独复核。
+
 当前安装组合固定 Linux amd64、containerd 2.3.5 的 v4 配置、`/var/lib/containerd`、`/run/containerd` 和本地 Unix socket。生成器显式配置默认 `overlayfs`，并通过锁定上游模板生成以下 image handler 映射；collector 要求唯一的 `kata-qemu` 映射，拒绝缺失、旧拼写、其他平台或 snapshotter 冲突：
 
 ```toml

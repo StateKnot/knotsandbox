@@ -30,7 +30,8 @@ CASES = ('valid', 'missing-mapping', 'runtime-conflict', 'legacy-mapping',
          'symlink-parent', 'fifo', 'oversized-config', 'group-writable',
          'destination-untrusted-parent', 'output-existing', 'runtime-path',
          'server-endpoint', 'snapshotter-root', 'stream-processor', 'nri-enabled',
-         'config-race')
+         'config-race', 'guest-kernel', 'guest-image', 'guest-initrd',
+         'runtime-debug', 'agent-debug', 'agent-console')
 REQUEST = {
     'cluster_epoch': '11111111-1111-4111-8111-111111111111',
     'node_uid': '22222222-2222-4222-8222-222222222222',
@@ -43,10 +44,16 @@ REQUEST = {
 KATA_BYTES = b'''[hypervisor.qemu]
 path = "/opt/kata/bin/qemu-system-x86_64"
 virtio_fs_daemon = "/opt/kata/bin/virtiofsd"
+kernel = "/opt/kata/share/kata-containers/vmlinux.container"
+image = "/opt/kata/share/kata-containers/kata-containers.img"
 enable_annotations = []
 enable_debug = false
 shared_fs = "virtio-fs"
+[agent.kata]
+enable_debug = false
+debug_console_enabled = false
 [runtime]
+enable_debug = false
 sandbox_cgroup_only = true
 disable_new_netns = false
 [factory]
@@ -274,7 +281,20 @@ def one_case(case, collector):
     try:
         for path, data in INPUTS.items():
             owned.write(path, data, 0o555 if path in (QEMU, VIRTIOFS, SHIM) else 0o600)
-        if case == 'missing-mapping':
+        if case == 'guest-kernel':
+            owned.replace(KATA, KATA_BYTES.replace(b'vmlinux.container', b'vmlinux-debug.container'))
+        elif case == 'guest-image':
+            owned.replace(KATA, KATA_BYTES.replace(b'kata-containers.img', b'kata-containers-nvidia-gpu.img'))
+        elif case == 'guest-initrd':
+            owned.replace(KATA, KATA_BYTES.replace(
+                b'[hypervisor.qemu]', b'[hypervisor.qemu]\ninitrd = "/opt/kata/share/kata-containers/kata-containers-initrd.img"'))
+        elif case in ('runtime-debug', 'agent-debug'):
+            section = b'[runtime]' if case == 'runtime-debug' else b'[agent.kata]'
+            owned.replace(KATA, KATA_BYTES.replace(
+                section + b'\nenable_debug = false', section + b'\nenable_debug = true'))
+        elif case == 'agent-console':
+            owned.replace(KATA, KATA_BYTES.replace(b'debug_console_enabled = false', b'debug_console_enabled = true'))
+        elif case == 'missing-mapping':
             owned.replace(CONTAINERD, CONTAINERD_BYTES.split(b'[plugins."io.containerd.cri.v1.images".runtime_platforms.')[0])
         elif case == 'runtime-conflict':
             owned.replace(CONTAINERD, CONTAINERD_BYTES.replace(
