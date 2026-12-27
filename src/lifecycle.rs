@@ -328,14 +328,7 @@ impl Database {
         let mut epoch = None;
         if matches!(action, InstanceAction::Start | InstanceAction::Restart) {
             epoch = Some(runnable_epoch(&mut tx).await?);
-            let approved: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM template_versions WHERE tenant_id=$1 AND id=$2 AND status='APPROVED') AND EXISTS(SELECT 1 FROM security_policy_versions WHERE tenant_id=$1 AND id=$3 AND status='APPROVED')")
-                .bind(actor.tenant_id).bind(instance.template_version_id).bind(instance.security_policy_version_id).fetch_one(&mut *tx).await?;
-            if !approved {
-                return Err(ApiError::conflict(
-                    "RUNTIME_POLICY_REVOKED",
-                    "The template and security profile must remain approved before starting compute",
-                ));
-            }
+            crate::db::require_runtime_approval(&mut tx, &instance).await?;
         }
         if action == InstanceAction::Start {
             let workspace_status: String = workspace.try_get("status")?;
@@ -472,6 +465,9 @@ impl Database {
             202,
         )
         .await?;
+        if matches!(action, InstanceAction::Start | InstanceAction::Restart) {
+            crate::db::require_runtime_approval(&mut tx, &result.body.resource).await?;
+        }
         tx.commit().await?;
         Ok(result)
     }

@@ -269,6 +269,9 @@ impl Database {
             now,
         )
         .await?;
+        // Audit and outbox inserts may have waited for a concurrent change.
+        // A failed check rolls back the receipt, quota, operation and slot.
+        crate::db::require_runtime_approval(&mut tx, &instance).await?;
         tx.commit().await?;
         Ok(result)
     }
@@ -569,7 +572,8 @@ impl Database {
             claim.operation_id,
             execution.resource.version + 1,
             "executions:dispatch",
-            json!({"dispatch_attempt_id":attempt,"runtime_generation":identity.runtime_generation}),
+            json!({"dispatch_attempt_id":attempt,"runtime_generation":identity.runtime_generation,
+                "runtime_approval":crate::db::runtime_approval_ref(&instance)}),
         )
         .await?;
         let remaining =
@@ -830,6 +834,7 @@ pub(crate) async fn ready_identity(
             "Ready evidence does not match the current launch, epoch or workspace",
         ));
     }
+    crate::db::require_runtime_approval(tx, instance).await?;
     Ok(current)
 }
 async fn assert_activity(
@@ -893,7 +898,21 @@ async fn finish(
         .public();
     let instance = load_instance(tx, actor.tenant_id, resource.instance_id, false).await?;
     let op = load_operation(tx, actor.tenant_id, operation).await?;
-    event(tx,actor,execution,resource.project_id,operation,resource.version,action,json!({"instance_id":instance.id,"status":resource.status,"termination_status":resource.termination_status})).await?;
+    let mut details = json!({"instance_id":instance.id,"status":resource.status,"termination_status":resource.termination_status});
+    if action == "executions:create" {
+        details["runtime_approval"] = crate::db::runtime_approval_ref(&instance);
+    }
+    event(
+        tx,
+        actor,
+        execution,
+        resource.project_id,
+        operation,
+        resource.version,
+        action,
+        details,
+    )
+    .await?;
     let body = AcceptedExecution {
         resource,
         operation: op,

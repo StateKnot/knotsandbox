@@ -52,3 +52,7 @@ RETURNING id, revoked_at;
 ## 验收范围
 
 本地使用签名 HTTPS/WSS、PostgreSQL 和 Kubernetes 协议测试端验证准入及回收。Linux Runner 单独在离线非特权容器中运行 `python3 scripts/test-port-runner.py /usr/local/bin/sandbox-runner`，要求 UID/GID 1000、空工作区及可用的本机回环。上线前仍需在目标 Kata 集群检查真实 v5 半关闭、镜像常驻服务、节点替换、停机证明和并发容量。浏览器终端仅使用 PTY 协议。
+
+## 审计与排错
+
+用同一项目与实例筛选[项目审计与事件](history.md#historical-runtime-approvals)。签发、兑换、退出和中断记录可按会话 ID 和请求 ID 关联，事件流支持相同实例范围的补读。签发和兑换记录中的 `runtime_approval` 保存当时的版本依据。撤销模板或策略也会使活动会话在授权复核时中断。若触发整机停机，最终回收证明沿用共享交互账本的 `terminal.vm_terminated` 事件，须核对会话 ID 和停机操作 ID。

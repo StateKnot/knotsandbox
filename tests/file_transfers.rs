@@ -1287,3 +1287,60 @@ async fn signed_microservice_api_upload_commit_and_verified_download_use_real_tc
     jwks_task.abort();
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL and current version approvals"]
+async fn file_acceptance_preserves_approval_history_but_withdrawal_blocks_new_transfers()
+-> anyhow::Result<()> {
+    use sandbox_platform::history::{CursorSigner, HistoryQuery};
+    let _serial = support::serial().await;
+    let r = Ready::new(3, 4096).await?;
+    let (f, i) = (&r.f, &r.instance);
+    let receipt = r
+        .create(&download(), "approved-download")
+        .await
+        .map_err(api_failure)?;
+    let mut tx = f.owner_transaction().await?;
+    sqlx::query("INSERT INTO grants(tenant_id,project_id,principal_id,action) VALUES($1,$2,$3,'audit:read') ON CONFLICT DO NOTHING")
+        .bind(i.tenant_id).bind(i.project_id).bind(f.actor.principal_id).execute(&mut *tx).await?;
+    sqlx::query(
+        "UPDATE security_policy_versions SET status='REVOKED' WHERE tenant_id=$1 AND id=$2",
+    )
+    .bind(i.tenant_id)
+    .bind(i.security_policy_version_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    for request in [upload(b"sample"), download()] {
+        assert!(
+            matches!(r.create(&request,"withdrawn-file").await,Err(e) if e.code=="RUNTIME_POLICY_REVOKED")
+        );
+    }
+    let signer = CursorSigner::from_json(include_str!("fixtures/history/cursor-keys.json"))?;
+    let query = HistoryQuery {
+        project_id: i.project_id,
+        instance_id: Some(i.id),
+        limit: Some(100),
+        cursor: None,
+    };
+    let history = f
+        .database
+        .list_audit_records(&f.actor, &query, &signer)
+        .await
+        .map_err(api_failure)?;
+    let record = history
+        .items
+        .iter()
+        .find(|a| a.action == "files:create" && a.resource_id == Some(receipt.body.resource.id))
+        .context("expected file acceptance")?;
+    let approval = record
+        .runtime_approval
+        .as_ref()
+        .context("file approval missing")?;
+    assert_eq!(
+        approval.security_policy_version_id,
+        i.security_policy_version_id
+    );
+    assert_eq!(approval.template_version_id, i.template_version_id);
+    Ok(())
+}

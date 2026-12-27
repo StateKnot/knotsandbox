@@ -236,7 +236,8 @@ impl Database {
         }
         let row = load(&mut tx, actor.tenant_id, id, false).await?;
         let current = load_instance(&mut tx, actor.tenant_id, instance.id, false).await?;
-        event(&mut tx,actor,&row,"files:create",json!({"direction":direction,"instance_id":instance.id,"byte_limit":spec.byte_limit,"on_timeout":"HARD_STOP_INSTANCE"})).await?;
+        event(&mut tx,actor,&row,"files:create",json!({"direction":direction,"instance_id":instance.id,"byte_limit":spec.byte_limit,"on_timeout":"HARD_STOP_INSTANCE",
+            "runtime_approval":crate::db::runtime_approval_ref(&instance)})).await?;
         let body = FileTransferAccepted {
             resource: row.public()?,
             operation: load_operation(&mut tx, actor.tenant_id, operation).await?,

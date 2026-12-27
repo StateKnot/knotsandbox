@@ -880,7 +880,7 @@ export interface paths {
         };
         /**
          * List project audit-records
-         * @description Requires audit:read in the requested project and live enabled tenant/principal/project/grant on every page. Inaccessible or unknown project/instance scope returns 404. Optional instance_id filters records directly attached to the instance or through its operation. Newest first, ordered by time then UUID; page size 1..100 (default 50). Keep all request scope and limit values unchanged for the signed next_cursor. Cursors expire after 24 hours and cannot authorize access after grant revocation. Cursor tampering, expiration, wrong scope or changed page size returns 400 INVALID_CURSOR. cutoff fixes the first-page time upper bound; this is a read view, not a repeatable-read snapshot or an event delivery acknowledgement. Concurrent late commits and retention may change membership across pages. Reads project-scoped audit envelopes; arbitrary details and identity credentials are withheld. Tenant-level records without a project are not included.
+         * @description Requires audit:read in the requested project and live enabled tenant/principal/project/grant on every page. Inaccessible or unknown project/instance scope returns 404. Optional instance_id filters records directly attached to the instance or through its operation. Newest first, ordered by time then UUID; page size 1..100 (default 50). Keep all request scope and limit values unchanged for the signed next_cursor. Cursors expire after 24 hours and cannot authorize access after grant revocation. Cursor tampering, expiration, wrong scope or changed page size returns 400 INVALID_CURSOR. cutoff fixes the first-page time upper bound; this is a read view, not a repeatable-read snapshot or an event delivery acknowledgement. Concurrent late commits and retention may change membership across pages. Instance filters include terminal and port sessions. The optional runtime_approval records the immutable versions approved at acceptance. It cannot establish current authorization, workload readiness or a verified guest. Arbitrary details, identity credentials and tenant-level records are withheld.
          */
         get: operations["listAuditRecords"];
         put?: never;
@@ -2278,6 +2278,19 @@ export interface components {
             /** Format: date-time */
             cutoff: string;
         };
+        /** @description Immutable version metadata bound to the accepted activity, including after withdrawal. */
+        RuntimeApproval: {
+            /** Format: uuid */
+            template_version_id: string;
+            /** Format: uuid */
+            security_policy_version_id: string;
+            /** Format: int64 */
+            template_version: number;
+            /** Format: int64 */
+            security_policy_version: number;
+            image_digest: string;
+            runner_version: string;
+        };
         AuditRecord: {
             /** Format: uuid */
             id: string;
@@ -2298,6 +2311,7 @@ export interface components {
             outcome: "ACCEPTED" | "DENIED" | "SUCCEEDED" | "FAILED" | "UNKNOWN";
             /** Format: date-time */
             occurred_at: string;
+            runtime_approval?: components["schemas"]["RuntimeApproval"];
         };
         AuditRecordPage: {
             items: components["schemas"]["AuditRecord"][];

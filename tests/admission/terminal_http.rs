@@ -879,10 +879,96 @@ async fn port_round_trip() -> anyhow::Result<()> {
         Message::Binary(b"tail".to_vec().into())
     );
     assert!(matches!(socket.next().await, Some(Ok(Message::Close(_)))));
-    verify_slot_returned(&mut server).await
+    verify_slot_returned(&mut server).await?;
+    verify_port_history(
+        &server,
+        Uuid::parse_str(receipt["session_id"].as_str().unwrap())?,
+    )
+    .await
+}
+
+async fn verify_port_history(server: &Server, id: Uuid) -> anyhow::Result<()> {
+    use sandbox_platform::{
+        event_stream::{EventStreamQuery, Replay},
+        history::{CursorSigner, HistoryQuery},
+    };
+    let f = &server.runtime.f;
+    let i = &server.runtime.instance;
+    let mut tx = f.owner_transaction().await?;
+    for action in ["audit:read", "events:read"] {
+        sqlx::query("INSERT INTO grants(tenant_id,project_id,principal_id,action) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING")
+            .bind(i.tenant_id).bind(i.project_id).bind(f.actor.principal_id).bind(action).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    let signer = CursorSigner::from_json(include_str!("../fixtures/history/cursor-keys.json"))?;
+    let q = HistoryQuery {
+        project_id: i.project_id,
+        instance_id: Some(i.id),
+        limit: Some(100),
+        cursor: None,
+    };
+    let audit = f
+        .database
+        .list_audit_records(&f.actor, &q, &signer)
+        .await
+        .map_err(api_failure)?;
+    let events = f
+        .database
+        .list_events(&f.actor, &q, &signer)
+        .await
+        .map_err(api_failure)?;
+    let stream = EventStreamQuery {
+        project_id: i.project_id,
+        instance_id: Some(i.id),
+        replay: Replay::All,
+    };
+    let pos = f
+        .database
+        .open_event_stream(&f.actor, &stream, None, &signer)
+        .await
+        .map_err(api_failure)?;
+    let batch = f
+        .database
+        .read_event_batch(&f.actor, &stream, &pos)
+        .await
+        .map_err(api_failure)?;
+    for name in ["port.ticket_issued", "port.redeemed", "port.exited"] {
+        let row = audit
+            .items
+            .iter()
+            .find(|r| r.action == name && r.resource_id == Some(id))
+            .ok_or_else(|| anyhow::anyhow!("missing {name} in the instance audit"))?;
+        if name != "port.exited" {
+            let approval = row
+                .runtime_approval
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("missing runtime approval"))?;
+            assert_eq!(approval.template_version_id, i.template_version_id);
+            assert_eq!(
+                approval.security_policy_version_id,
+                i.security_policy_version_id
+            );
+        }
+        let event = events
+            .items
+            .iter()
+            .find(|v| v.event_type == name && v.aggregate_id == id)
+            .ok_or_else(|| anyhow::anyhow!("missing {name} in the instance events"))?;
+        assert_eq!(event.request_id, row.request_id);
+        assert_eq!(
+            batch
+                .iter()
+                .filter_map(|v| v.event.as_ref())
+                .filter(|v| v.id == event.id)
+                .count(),
+            1
+        );
+    }
+    Ok(())
 }
 
 enum Loss {
+    Template,
     Approval,
     Pod,
     Node,
@@ -900,6 +986,19 @@ async fn lost_port_authority(loss: Loss) -> anyhow::Result<()> {
     assert_eq!(socket.next().await.unwrap()?, frame);
     match loss {
         Loss::Approval => server.revoke(approval).await?,
+        Loss::Template => {
+            let f = &server.runtime.f;
+            let mut tx = f.owner_transaction().await?;
+            let changed = sqlx::query(
+                "UPDATE template_versions SET status='REVOKED' WHERE tenant_id=$1 AND id=$2",
+            )
+            .bind(f.actor.tenant_id)
+            .bind(server.runtime.instance.template_version_id)
+            .execute(&mut *tx)
+            .await?;
+            assert_eq!(changed.rows_affected(), 1);
+            tx.commit().await?;
+        }
         Loss::Pod => server.replaced.store(true, Ordering::SeqCst),
         Loss::Node => server.replaced_node.store(true, Ordering::SeqCst),
     }
@@ -951,6 +1050,17 @@ async fn port_closes_on_node_loss_without_releasing_the_slot() -> anyhow::Result
     tokio::time::timeout(
         Duration::from_secs(12),
         Box::pin(lost_port_authority(Loss::Node)),
+    )
+    .await?
+}
+
+#[tokio::test]
+#[ignore = "active approved port against disposable PostgreSQL and Kubernetes peer"]
+async fn port_closes_on_template_withdrawal_without_releasing_the_slot() -> anyhow::Result<()> {
+    let _serial = support::serial().await;
+    tokio::time::timeout(
+        Duration::from_secs(12),
+        Box::pin(lost_port_authority(Loss::Template)),
     )
     .await?
 }

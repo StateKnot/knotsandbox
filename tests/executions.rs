@@ -957,6 +957,63 @@ async fn signed_s2s_http_create_get_and_cancel_follow_execution_etag_and_receipt
     let public = std::str::from_utf8(&body)?;
     assert!(!public.contains("ordinary-environment-marker"));
     assert!(!public.contains("ordinary-argument-marker"));
+    let i = &ready.instance;
+    let mut tx = ready.fixture.owner_transaction().await?;
+    sqlx::query("INSERT INTO grants(tenant_id,project_id,principal_id,action) VALUES($1,$2,$3,'audit:read')")
+        .bind(i.tenant_id).bind(i.project_id).bind(ready.fixture.actor.principal_id).execute(&mut *tx).await?;
+    sqlx::query("UPDATE template_versions SET status='REVOKED' WHERE tenant_id=$1 AND id=$2")
+        .bind(i.tenant_id)
+        .bind(i.template_version_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    // A historical acceptance is still readable after withdrawal. It must
+    // never claim that the selected image is currently approved or running.
+    let audit = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            format!(
+                "/v1/audit-records?project_id={}&instance_id={}",
+                i.project_id, i.id
+            ),
+            Value::Null,
+            None,
+            None,
+        )?)
+        .await?;
+    assert_eq!(audit.status(), StatusCode::OK);
+    let audit: Value = serde_json::from_slice(&audit.into_body().collect().await?.to_bytes())?;
+    let rows = audit["items"].as_array().context("project audit page")?;
+    for action in ["instances:create", "executions:create"] {
+        let row = rows
+            .iter()
+            .find(|v| v["action"] == action)
+            .context("missing acceptance")?;
+        assert_eq!(
+            row["runtime_approval"],
+            json!({
+                "template_version_id":i.template_version_id,"security_policy_version_id":i.security_policy_version_id,
+                "template_version":1,"security_policy_version":1,
+                "image_digest":format!("sha256:{}","a".repeat(64)),"runner_version":"integration"
+            })
+        );
+        assert!(row.get("details").is_none());
+    }
+    assert!(!audit.to_string().contains("ordinary-"));
+    let replay = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            format!("/v1/instances/{}/executions", i.id),
+            serde_json::to_value(command())?,
+            Some(format!("\"{}\"", i.spec_version)),
+            Some("http-command"),
+        )?)
+        .await?;
+    assert_eq!(replay.status(), StatusCode::ACCEPTED);
+    let replay: Value = serde_json::from_slice(&replay.into_body().collect().await?.to_bytes())?;
+    assert_eq!(replay["resource"]["id"], execution);
     let cancelled = app
         .oneshot(request(
             "POST",
@@ -1310,5 +1367,119 @@ async fn tenant_membership_disable_denies_old_receipts_and_new_dispatch_without_
     .await?;
     assert!(not_sent);
     tx.commit().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL with mutable approval fixture"]
+async fn ready_launch_requires_current_approval_before_accepting_a_command() -> anyhow::Result<()> {
+    let _serial = support::serial().await;
+    for template in [true, false] {
+        let ready = Ready::new(2).await?;
+        let i = &ready.instance;
+        let f = &ready.fixture;
+        let mut tx = f.owner_transaction().await?;
+        let (change, id) = if template {
+            (
+                "UPDATE template_versions SET status='REVOKED' WHERE tenant_id=$1 AND id=$2",
+                i.template_version_id,
+            )
+        } else {
+            (
+                "UPDATE security_policy_versions SET status='DRAFT' WHERE tenant_id=$1 AND id=$2",
+                i.security_policy_version_id,
+            )
+        };
+        assert_eq!(
+            sqlx::query(change)
+                .bind(i.tenant_id)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected(),
+            1
+        );
+        tx.commit().await?;
+        assert!(
+            matches!(ready.create("stale-approval").await,Err(e) if e.code=="RUNTIME_POLICY_REVOKED")
+        );
+        let current = f
+            .database
+            .get_instance(&f.actor, i.id)
+            .await
+            .map_err(api_failure)?;
+        assert_eq!(current.spec_version, i.spec_version);
+        assert!(!current.slot_held);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL, storage lock timing and both role credentials"]
+async fn approval_loss_while_waiting_for_the_event_rolls_back_execution_and_allows_same_key()
+-> anyhow::Result<()> {
+    use tokio::time::{Duration, sleep, timeout};
+    let _serial = support::serial().await;
+    let ready = Ready::new(1).await?;
+    let (f, i) = (&ready.fixture, &ready.instance);
+    let mut blocker = f.owner_transaction().await?;
+    let pid: i32 = sqlx::query_scalar(
+        "SELECT pg_backend_pid() FROM event_stream_heads
+        WHERE tenant_id=$1 AND project_id=$2 FOR UPDATE",
+    )
+    .bind(i.tenant_id)
+    .bind(i.project_id)
+    .fetch_one(&mut *blocker)
+    .await?;
+    let withdraw = async {
+        timeout(Duration::from_secs(2),async {
+            loop {
+                let waiting:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))")
+                    .bind(pid).fetch_one(&f.owner).await?;
+                if waiting {break;}
+                sleep(Duration::from_millis(10)).await;
+            }
+            Ok::<_,anyhow::Error>(())
+        }).await??;
+        sqlx::query(
+            "UPDATE security_policy_versions SET status='DRAFT' WHERE tenant_id=$1 AND id=$2",
+        )
+        .bind(i.tenant_id)
+        .bind(i.security_policy_version_id)
+        .execute(&mut *blocker)
+        .await?;
+        blocker.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (accepted, withdrawn) = tokio::join!(ready.create("approval-wait"), withdraw);
+    withdrawn?;
+    assert!(matches!(accepted,Err(e) if e.code=="RUNTIME_POLICY_REVOKED"));
+    let current = f
+        .database
+        .get_instance(&f.actor, i.id)
+        .await
+        .map_err(api_failure)?;
+    assert!(!current.slot_held);
+    assert_eq!(current.spec_version, i.spec_version);
+    // Exactly one command fits. Retrying the original key and ETag after
+    // approval must reserve a fresh slot without a stale receipt or quota leak.
+    let mut tx = f.owner_transaction().await?;
+    sqlx::query(
+        "UPDATE security_policy_versions SET status='APPROVED' WHERE tenant_id=$1 AND id=$2",
+    )
+    .bind(i.tenant_id)
+    .bind(i.security_policy_version_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    let accepted = ready.create("approval-wait").await.map_err(api_failure)?;
+    assert_eq!(accepted.body.instance_spec_version, i.spec_version + 1);
+    assert!(
+        f.database
+            .get_instance(&f.actor, i.id)
+            .await
+            .map_err(api_failure)?
+            .slot_held
+    );
     Ok(())
 }

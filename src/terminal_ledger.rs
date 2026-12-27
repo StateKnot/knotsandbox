@@ -166,6 +166,8 @@ async fn recheck(
     let live:bool=sqlx::query_scalar("SELECT EXISTS(
         SELECT 1 FROM terminal_sessions s
         JOIN instances i ON (i.tenant_id,i.project_id,i.id)=(s.tenant_id,s.project_id,s.instance_id)
+        JOIN template_versions t ON (t.tenant_id,t.id)=(i.tenant_id,i.template_version_id) AND t.status='APPROVED'
+        JOIN security_policy_versions p ON (p.tenant_id,p.id)=(i.tenant_id,i.security_policy_version_id) AND p.status='APPROVED'
         JOIN platform_configuration c ON c.singleton AND NOT c.safe_mode AND c.cluster_epoch=i.cluster_epoch
         JOIN sandbox_resolve_identity($5,$6,$7) r ON r.enabled AND r.kind IN ('USER','SERVICE')
             AND (r.principal_id,r.authz_version,r.binding_generation)=(s.principal_id,s.principal_version,s.binding_generation)
@@ -332,7 +334,8 @@ impl Database {
             .bind(expires_at)
             .bind(hash)
             .bind(&key);
-        let mut details = json!({"instance_id":id,"expires_at":expires_at});
+        let mut details = json!({"instance_id":id,"expires_at":expires_at,
+            "runtime_approval":crate::db::runtime_approval_ref(&instance)});
         let insert = if let Some(t) = target {
             let allowed:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM instance_port_approvals
                 WHERE tenant_id=$1 AND id=$2 AND project_id=$3 AND instance_id=$4 AND principal_id=$5
@@ -442,7 +445,7 @@ impl Database {
             } else {
                 "terminal.redeemed"
             },
-            json!({"instance_id":id,"attempt_id":attempt}),
+            json!({"instance_id":id,"attempt_id":attempt,"runtime_approval":crate::db::runtime_approval_ref(&instance)}),
         )
         .await?;
         ready(&mut tx, &instance).await?;

@@ -414,6 +414,7 @@ impl Database {
             idempotency_expires_at: now + chrono::Duration::days(7),
         };
         idempotency.persist(&mut tx, &body, 202, now).await?;
+        require_runtime_approval(&mut tx, &body.resource).await?;
         tx.commit().await?;
         Ok(MutationResult { status: 202, body })
     }
@@ -508,6 +509,33 @@ pub async fn insert_operation(
     Ok(())
 }
 
+/// Ready evidence identifies the launch. It cannot authorize a version
+/// that was withdrawn after the workload started.
+pub(crate) async fn require_runtime_approval(
+    tx: &mut Transaction<'_, Postgres>,
+    instance: &Instance,
+) -> Result<(), ApiError> {
+    let approved: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM template_versions WHERE tenant_id=$1 AND id=$2 AND status='APPROVED')
+            AND EXISTS(SELECT 1 FROM security_policy_versions WHERE tenant_id=$1 AND id=$3 AND status='APPROVED')"
+    ).bind(instance.tenant_id).bind(instance.template_version_id).bind(instance.security_policy_version_id)
+     .fetch_one(&mut **tx).await?;
+    if !approved {
+        return Err(ApiError::conflict(
+            "RUNTIME_POLICY_REVOKED",
+            "The template and security profile must remain approved for this activity",
+        ));
+    }
+    Ok(())
+}
+
+/// Pin the two immutable version identities at acceptance. The public
+/// audit projection resolves them independently of today's approval status.
+pub(crate) fn runtime_approval_ref(instance: &Instance) -> Value {
+    json!({"template_version_id":instance.template_version_id,
+        "security_policy_version_id":instance.security_policy_version_id})
+}
+
 pub async fn record_acceptance(
     tx: &mut Transaction<'_, Postgres>,
     actor: &Actor,
@@ -515,8 +543,16 @@ pub async fn record_acceptance(
     operation: &Operation,
     action: &str,
 ) -> Result<(), ApiError> {
-    sqlx::query("INSERT INTO audit_events(tenant_id,project_id,actor_principal_id,request_id,operation_id,resource_id,action,outcome) VALUES($1,$2,$3,$4,$5,$6,$7,'ACCEPTED')")
-        .bind(actor.tenant_id).bind(resource.project_id).bind(actor.principal_id).bind(actor.request_id).bind(operation.id).bind(resource.id).bind(action).execute(&mut **tx).await?;
+    let details = if matches!(
+        action,
+        "instances:create" | "instances:start" | "instances:restart"
+    ) {
+        json!({"runtime_approval":runtime_approval_ref(resource)})
+    } else {
+        json!({})
+    };
+    sqlx::query("INSERT INTO audit_events(tenant_id,project_id,actor_principal_id,request_id,operation_id,resource_id,action,outcome,details) VALUES($1,$2,$3,$4,$5,$6,$7,'ACCEPTED',$8)")
+        .bind(actor.tenant_id).bind(resource.project_id).bind(actor.principal_id).bind(actor.request_id).bind(operation.id).bind(resource.id).bind(action).bind(details).execute(&mut **tx).await?;
     sqlx::query("INSERT INTO domain_events(tenant_id,project_id,aggregate_id,aggregate_version,event_type,operation_id,request_id,payload) VALUES($1,$2,$3,$4,$5,$6,$7,$8)")
         .bind(actor.tenant_id).bind(resource.project_id).bind(resource.id).bind(resource.spec_version).bind(format!("{action}.accepted")).bind(operation.id).bind(actor.request_id).bind(json!({"desired_state":resource.desired_state,"operation_id":operation.id})).execute(&mut **tx).await?;
     Ok(())

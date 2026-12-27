@@ -8,13 +8,21 @@ The implemented endpoints read existing PostgreSQL records. They do not publish 
 | `GET /v1/events` | `events:read` | Domain event envelopes, including unpublished outbox records |
 | `GET /v1/audit-records` | `audit:read` | Audit envelopes; arbitrary details withheld |
 
-Each request requires an OAuth access token, `X-Tenant-ID`, and `project_id`. Optional `instance_id` selects records attached directly to that instance or through an operation. Unavailable tenant, principal, grant, project or instance scope returns the same resource-not-found response. Tenant-wide audit records whose `project_id` is null are outside these project views.
+Each request requires an OAuth access token, `X-Tenant-ID`, and `project_id`. Optional `instance_id` selects records attached directly to that instance, through an operation, or through its terminal and port sessions. The same session filter applies to event stream replay. Unavailable tenant, principal, grant, project or instance scope returns the same resource-not-found response. Tenant-wide audit records whose `project_id` is null are outside these project views.
 
 Use `limit=1..100` (default 50). Results are newest first, ordered by `(created_at,id)` for operations and `(occurred_at,id)` for events/audit. Each response has `items`, `next_cursor` and `cutoff`. Follow `next_cursor` using the same endpoint, token subject, tenant, project, instance filter and page size. Every page rechecks database authorization; possessing a cursor never substitutes for a grant. Empty pages and the last page have a null cursor.
 
 Cursors are HMAC-SHA256 signed and expire 24 hours after the first page. Malformed, tampered, expired or differently scoped cursors return `400 INVALID_CURSOR`. Their time cutoff excludes newer records, but a cursor is not a database snapshot: a transaction that commits late or a retention job can change which records are visible while paging. Use the separate outbox delivery mechanism, when deployed, for acknowledged consumption; polling these views does not establish exactly-once delivery.
 
 Only typed envelope fields are returned. The API excludes command arguments, environment values, operation requests/raw errors, event payload JSON and audit details JSON. This keeps operational correlation useful without copying arbitrary workload or provider data into a broad history permission. Actor principal IDs are product identifiers, not IdP credentials or user profiles.
+
+## Historical runtime approvals
+
+For a specific instance, call `GET /v1/audit-records?project_id=<project>&instance_id=<instance>` with the project audit grant. The optional `runtime_approval` object identifies the approved template and security policy used for that decision. It contains the two version UUIDs, both numeric versions, the pinned image digest and the declared Runner version. Use the request and operation IDs to trace acceptance and dispatch. Policy rules, image registry paths, session credentials and input bytes stay private.
+
+New instance create, start and restart acceptances, execution acceptance and dispatch, file transfer acceptance, and terminal or port ticket issuance and redemption record the immutable version IDs in the same transaction. The history reader resolves their immutable metadata within the original tenant. Withdrawal preserves these records. Older records without a binding and unrelated actions omit the field. Do not infer an approval from the instance's current configuration or use historical approval as a readiness check.
+
+New activity requires both versions to remain approved, even if the instance still shows Ready. A withdrawal detected during acceptance rolls back its receipt and reservations. A previously committed idempotency receipt can still be read by an authorized caller. Replay does not authorize another dispatch. Cancellation and safety stops remain available. A failed active session authorization check interrupts the relay and preserves its slot pending termination evidence. A recorded Runner version alone cannot attest the binary installed inside the guest.
 
 ## Signing keys and rotation
 

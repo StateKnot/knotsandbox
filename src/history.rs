@@ -327,8 +327,21 @@ impl HistoryRow for EventRecord {
         self.id
     }
 }
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RuntimeApproval {
+    pub template_version_id: Uuid,
+    pub security_policy_version_id: Uuid,
+    pub template_version: i64,
+    pub security_policy_version: i64,
+    pub image_digest: String,
+    pub runner_version: String,
+}
+
 #[derive(Debug, Serialize, Deserialize, sqlx::FromRow)]
 pub struct AuditRecord {
+    #[sqlx(json(nullable))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime_approval: Option<RuntimeApproval>,
     pub id: Uuid,
     pub tenant_id: Uuid,
     pub project_id: Uuid,
@@ -373,7 +386,7 @@ impl Database {
         let mut tx = self.begin(actor.tenant_id).await?;
         let window = authorize_window(&mut tx, actor, query, "events:read", signer).await?;
         let rows=sqlx::query_as::<_,EventRecord>("SELECT e.id,e.tenant_id,e.project_id,e.aggregate_id,e.aggregate_version,e.event_type,e.schema_version,e.operation_id,e.request_id,e.occurred_at FROM domain_events e WHERE e.tenant_id=$1 AND e.project_id=$2 AND ($3::uuid IS NULL OR e.aggregate_id=$3 OR EXISTS(SELECT 1 FROM operations o WHERE o.tenant_id=e.tenant_id AND o.id=e.operation_id AND o.instance_id=$3)
-                OR (e.event_type LIKE 'terminal.%' AND EXISTS(SELECT 1 FROM terminal_sessions s
+                OR ((e.event_type LIKE 'terminal.%' OR e.event_type LIKE 'port.%') AND EXISTS(SELECT 1 FROM terminal_sessions s
                     WHERE s.tenant_id=e.tenant_id AND s.project_id=e.project_id AND s.id=e.aggregate_id AND s.instance_id=$3))) AND e.occurred_at<=$4 AND ($5::timestamptz IS NULL OR (e.occurred_at,e.id)<($5,$6)) ORDER BY e.occurred_at DESC,e.id DESC LIMIT $7")
             .bind(actor.tenant_id).bind(query.project_id).bind(query.instance_id).bind(window.cutoff).bind(window.after_time).bind(window.after_id).bind(window.limit+1).fetch_all(&mut *tx).await?;
         let result = window.page(rows, query, actor, "events:read", signer)?;
@@ -388,8 +401,23 @@ impl Database {
     ) -> Result<HistoryPage<AuditRecord>, ApiError> {
         let mut tx = self.begin(actor.tenant_id).await?;
         let window = authorize_window(&mut tx, actor, query, "audit:read", signer).await?;
-        let rows=sqlx::query_as::<_,AuditRecord>("SELECT a.id,a.tenant_id,a.project_id,a.actor_principal_id,a.request_id,a.operation_id,a.resource_id,a.action,a.outcome,a.occurred_at FROM audit_events a WHERE a.tenant_id=$1 AND a.project_id=$2 AND ($3::uuid IS NULL OR a.resource_id=$3 OR EXISTS(SELECT 1 FROM operations o WHERE o.tenant_id=a.tenant_id AND o.id=a.operation_id AND o.instance_id=$3)
-                OR (a.action LIKE 'terminal.%' AND EXISTS(SELECT 1 FROM terminal_sessions s
+        let rows=sqlx::query_as::<_,AuditRecord>("SELECT a.id,a.tenant_id,a.project_id,a.actor_principal_id,a.request_id,a.operation_id,a.resource_id,a.action,a.outcome,a.occurred_at,
+            CASE WHEN a.outcome='ACCEPTED' AND a.action IN
+              ('instances:create','instances:start','instances:restart','executions:create','executions:dispatch','files:create',
+               'terminal.ticket_issued','terminal.redeemed','port.ticket_issued','port.redeemed')
+            THEN (
+              SELECT jsonb_build_object('template_version_id',t.id,'security_policy_version_id',p.id,
+                       'template_version',t.version,'security_policy_version',p.version,
+                       'image_digest',t.image_digest,'runner_version',t.runner_version)
+              FROM template_versions t JOIN security_policy_versions p ON p.tenant_id=t.tenant_id
+              WHERE t.tenant_id=a.tenant_id
+              AND t.id=CASE WHEN pg_input_is_valid(a.details#>>'{runtime_approval,template_version_id}','uuid')
+                  THEN (a.details#>>'{runtime_approval,template_version_id}')::uuid END
+              AND p.id=CASE WHEN pg_input_is_valid(a.details#>>'{runtime_approval,security_policy_version_id}','uuid')
+                  THEN (a.details#>>'{runtime_approval,security_policy_version_id}')::uuid END
+            ) END AS runtime_approval
+            FROM audit_events a WHERE a.tenant_id=$1 AND a.project_id=$2 AND ($3::uuid IS NULL OR a.resource_id=$3 OR EXISTS(SELECT 1 FROM operations o WHERE o.tenant_id=a.tenant_id AND o.id=a.operation_id AND o.instance_id=$3)
+                OR ((a.action LIKE 'terminal.%' OR a.action LIKE 'port.%') AND EXISTS(SELECT 1 FROM terminal_sessions s
                     WHERE s.tenant_id=a.tenant_id AND s.project_id=a.project_id AND s.id=a.resource_id AND s.instance_id=$3))) AND a.occurred_at<=$4 AND ($5::timestamptz IS NULL OR (a.occurred_at,a.id)<($5,$6)) ORDER BY a.occurred_at DESC,a.id DESC LIMIT $7")
             .bind(actor.tenant_id).bind(query.project_id).bind(query.instance_id).bind(window.cutoff).bind(window.after_time).bind(window.after_id).bind(window.limit+1).fetch_all(&mut *tx).await?;
         let result = window.page(rows, query, actor, "audit:read", signer)?;

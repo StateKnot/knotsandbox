@@ -270,6 +270,29 @@ class ApiContract(unittest.TestCase):
                 invalid["points"][0]["value"] = -1
                 self.assertTrue(list(validator.iter_errors(invalid)))
 
+    def test_runtime_approval_is_optional_typed_and_free_of_private_fields(self):
+        schema = SCHEMAS["AuditRecord"]
+        self.assertNotIn("runtime_approval", schema["required"])
+        self.assertNotIn("details", schema["properties"])
+        validator = Draft202012Validator(
+            {**schema["properties"]["runtime_approval"], "components": DOCUMENT["components"]},
+            format_checker=FormatChecker(),
+        )
+        approval = {
+            "template_version_id": "0b5f6173-a76a-43d4-8694-01aa71f0ba87",
+            "security_policy_version_id": "f40f7e40-3b74-43ff-b81c-0b3414d776f2",
+            "template_version": 7, "security_policy_version": 9,
+            "image_digest": "sha256:" + "a" * 64, "runner_version": "1.0.0",
+        }
+        validator.validate(approval)
+        for field in approval:
+            with self.subTest(missing=field):
+                self.assertFalse(validator.is_valid({k: v for k, v in approval.items() if k != field}))
+        for invalid in ({"image_digest": "latest"}, {"template_version": 0},
+                        {"runner_version": ""}, {"security_policy_version_id": "invalid"},
+                        {"rules": {}}, {"command": "private"}, {"ticket": "private"}):
+            self.assertFalse(validator.is_valid({**approval, **invalid}))
+
     def test_tenant_audit_projection_rejects_project_records_and_private_details(self):
         page = json.loads((ROOT / "sdk/typescript/test/fixtures/tenant-audit-page.json").read_text())
         validator = Draft202012Validator(

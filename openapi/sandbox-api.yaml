@@ -1970,9 +1970,10 @@ paths:
         changed page size returns 400 INVALID_CURSOR. cutoff fixes the first-page
         time upper bound; this is a read view, not a repeatable-read snapshot or an
         event delivery acknowledgement. Concurrent late commits and retention may
-        change membership across pages. Reads project-scoped audit envelopes; arbitrary
-        details and identity credentials are withheld. Tenant-level records without
-        a project are not included.
+        change membership across pages. Instance filters include terminal and port sessions.
+        The optional runtime_approval records the immutable versions approved at acceptance.
+        It cannot establish current authorization, workload readiness or a verified guest.
+        Arbitrary details, identity credentials and tenant-level records are withheld.
       parameters:
       - name: project_id
         in: query
@@ -5563,6 +5564,18 @@ components:
         cutoff:
           type: string
           format: date-time
+    RuntimeApproval:
+      description: Immutable version metadata bound to the accepted activity, including after withdrawal.
+      type: object
+      additionalProperties: false
+      required: [template_version_id, security_policy_version_id, template_version, security_policy_version, image_digest, runner_version]
+      properties:
+        template_version_id: { type: string, format: uuid }
+        security_policy_version_id: { type: string, format: uuid }
+        template_version: { type: integer, format: int64, minimum: 1 }
+        security_policy_version: { type: integer, format: int64, minimum: 1 }
+        image_digest: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+        runner_version: { type: string, minLength: 1, maxLength: 64 }
     AuditRecord:
       type: object
       required:
@@ -5617,6 +5630,8 @@ components:
         occurred_at:
           type: string
           format: date-time
+        runtime_approval:
+          "$ref": "#/components/schemas/RuntimeApproval"
     AuditRecordPage:
       type: object
       required:
