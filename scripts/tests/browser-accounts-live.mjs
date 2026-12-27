@@ -245,7 +245,7 @@ export async function accountConsole(page, config, coordinate) {
   const subject = created[0].principal_id;
   await grant.getByLabel('授权主体 UUID', { exact: true }).fill(subject);
   await grant.getByLabel('授权动作', { exact: true }).selectOption('sessions:create');
-  await grant.getByText(/instances:hard_stop.*当前版本尚未开放终端连接/).waitFor();
+  await grant.getByText(/instances:hard_stop.*控制台暂不支持连接，微服务须使用独立终端网关/).waitFor();
   await grant.getByLabel('授权无到期时间', { exact: true }).uncheck();
   const until = new Date(Date.now() + 120000);
   const localTime = new Date(until.getTime() - until.getTimezoneOffset() * 60000);

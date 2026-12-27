@@ -39,7 +39,7 @@ ADDITIONAL = [
     ("lifecycle_authorization", "lifecycle_authorization", "", 1, "生命周期操作的实时授权"),
     ("gateway_ledger", "gateway_ledger", "", 9, "执行网关、单次连接与输出账本"),
     ("terminal_ledger", "sandbox_platform", "terminal_ledger::tests::", 6, "终端单次兑换、授权复核、活动槽、断线停机与可信回收"),
-    ("admission", "admission", "", 10, "运行授权、准入和会话撤权"),
+    ("admission", "admission", "", 13, "运行授权、准入和会话撤权"),
     ("history", "history", "", 4, "操作记录、审计分页与权限撤回"),
     ("diagnostics", "diagnostics", "", 8, "健康诊断、范围隔离与有界锁等待"),
     ("instance_security", "instance_security", "", 8, "实例安全报告、脱敏与真实 Node SDK 调用"),
@@ -86,7 +86,7 @@ BASE_FEATURES = {
 }
 UNTESTED = [
     "公有云部署、Kata 来宾隔离和真实 CSI/Cilium 运行效果",
-    "交互终端与公开恢复 API/listener（尚未交付）",
+    "真实集群交互终端、控制台终端和公开恢复 API/listener",
     "真实云运行结果、完整灾备、72 小时稳定性与容量认证",
     "完整历史升级与回退认证、滚动发布与统一签名发布产物",
     "实际自动化执行与真实 OIDC/BFF 浏览器验收（单独运行）",

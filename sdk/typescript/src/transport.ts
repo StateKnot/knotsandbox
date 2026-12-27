@@ -117,7 +117,7 @@ export function createSandboxFetch(options: TransportOptions): (request: Request
   const basePath = base.pathname.replace(/\/+$/, "");
   const requestMs = boundedInteger(options.requestTimeoutMs ?? 5000, 1, 20000);
   const totalMs = boundedInteger(options.totalTimeoutMs ?? 20000, requestMs, 60000);
-  const attempts = boundedInteger(options.maxAttempts ?? 4, 1, 4);
+  const configuredAttempts = boundedInteger(options.maxAttempts ?? 4, 1, 4);
   const responseLimit = boundedInteger(options.maxResponseBytes ?? 2 * 1024 * 1024, 1024, 16 * 1024 * 1024);
   const send = options.fetch ?? globalThis.fetch;
 
@@ -125,6 +125,8 @@ export function createSandboxFetch(options: TransportOptions): (request: Request
     const url = new URL(request.url);
     const path = url.pathname.slice(basePath.length);
     const mutation = MUTATIONS.has(request.method);
+    // A single-use secret is never replayed by the issuing server.
+    const attempts = path.endsWith("/terminal-sessions") ? 1 : configuredAttempts;
     const key = request.headers.get("idempotency-key");
     const fail = (code: string, unknown = false) => new SandboxTransportError(code, unknown, key);
     if (url.origin !== base.origin || url.username || url.password || url.hash ||
@@ -132,6 +134,9 @@ export function createSandboxFetch(options: TransportOptions): (request: Request
       throw fail("REQUEST_OUTSIDE_CONFIGURED_API");
     }
     if (!["GET", "HEAD", ...MUTATIONS].includes(request.method)) throw fail("UNSUPPORTED_METHOD");
+    if (request.headers.has("x-terminal-ticket") || path.includes("/terminal-sessions/")) {
+      throw fail("STREAMING_TRANSPORT_REQUIRED");
+    }
     if (path === "/v1/events/stream" || /^\/v1\/executions\/[0-9a-f-]{36}\/output\/stream$/i.test(path)) throw fail("STREAMING_TRANSPORT_REQUIRED");
     if (/^\/v1\/file-transfers\/[0-9a-f-]{36}\/content(?:\/\d+)?$/i.test(path)) throw fail("FILE_DATA_TRANSPORT_REQUIRED");
     if (path.startsWith("/v1/") && request.headers.has("x-tenant-id") &&

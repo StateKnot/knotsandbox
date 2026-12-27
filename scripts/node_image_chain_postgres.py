@@ -3,6 +3,8 @@
 The caller runs the real Rust fixture; this module never replays schema SQL.
 Only the returned child environment contains credentials. Receipts are public.
 """
+from __future__ import annotations
+
 from contextlib import contextmanager
 import hashlib
 import importlib.util
@@ -55,12 +57,23 @@ def _identity(path):
     return values
 
 
+def validate_fixture_roles(roles):
+    # A count alone cannot detect two credentials wired to the wrong process.
+    expected = {"TEST_MIGRATION_DATABASE_URL": "sandbox_owner", "TEST_DATABASE_URL": "sandbox_app"}
+    for role in ("worker", "admission", "gateway", "terminal", "termination", "fencing",
+                 "volume_deleter", "backup", "automation"):
+        expected[f"TEST_{role.upper()}_DATABASE_URL"] = f"sandbox_{role}"
+    if roles != expected:
+        raise RuntimeError("unexpected ordinary fixture database role mapping")
+
+
 @contextmanager
 def owned_postgres(evidence_dir: Path, identity_env_file: Path | None = None):
     """Yield ``(child_environment, mutable_public_receipt)``; always verify cleanup."""
     spec = importlib.util.spec_from_file_location("node_image_chain_fixture", ROOT / "scripts/test-automation.py")
     fixture = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(fixture)
+    validate_fixture_roles(fixture.ROLES)
     evidence = Path(evidence_dir).resolve() / "postgres"
     fixture.private_directory(evidence)
     receipt = {"postgresImage": None, "ownedContainerName": None, "schemaLedger": None,
@@ -82,8 +95,8 @@ def owned_postgres(evidence_dir: Path, identity_env_file: Path | None = None):
         expected = [{"version": int(path.name.split("_", 1)[0]), "success": True,
                      "sha384": hashlib.sha384(path.read_bytes()).hexdigest()}
                     for path in sorted((ROOT / "migrations").glob("*.sql"))]
-        if [entry["version"] for entry in expected] != [*range(1, 38), *range(39, 56)]:
-            raise RuntimeError("chain fixture requires exact formal migrations 1..37+39..55")
+        if [entry["version"] for entry in expected] != [*range(1, 38), *range(39, 57)]:
+            raise RuntimeError("chain fixture requires exact formal migrations 1..37+39..56")
         image = fixture.approved_image()
         receipt["postgresImage"] = image
         docker, environment = fixture.local_docker()
@@ -126,9 +139,6 @@ def owned_postgres(evidence_dir: Path, identity_env_file: Path | None = None):
                 if time.monotonic() >= deadline:
                     raise RuntimeError("owned PostgreSQL exceeded its existing startup window") from None
                 time.sleep(0.2)
-        if (len(fixture.ROLES) != 10 or len(set(fixture.ROLES.values())) != 10
-                or any(not re.fullmatch(r"sandbox_[a-z_]+", role) for role in fixture.ROLES.values())):
-            raise RuntimeError("exactly ten ordinary fixture roles are required")
         passwords = {role: secrets.token_hex(32) for role in fixture.ROLES.values()}
         database = "sandbox_node_images_" + uuid.uuid4().hex + "_test"
         sql = ["SET password_encryption='scram-sha-256';"]
@@ -164,7 +174,7 @@ def owned_postgres(evidence_dir: Path, identity_env_file: Path | None = None):
                 ledger = json.loads(invoke(command, env=owner_env, text=(
                     "SELECT coalesce(jsonb_agg(jsonb_build_object('version',version,'success',success,"
                     "'sha384',encode(substring(checksum FOR 49),'hex')) ORDER BY version),'[]'::jsonb) "
-                    "FROM (SELECT version,success,checksum FROM _sqlx_migrations ORDER BY version LIMIT 55) bounded;")))
+                    "FROM (SELECT version,success,checksum FROM _sqlx_migrations ORDER BY version LIMIT 56) bounded;")))
                 receipt["schemaLedger"] = ledger
                 receipt["migrationLedgerMatchesSources"] = ledger == expected
                 if ledger != expected:

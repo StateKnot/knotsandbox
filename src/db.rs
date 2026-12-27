@@ -140,7 +140,7 @@ impl Database {
                     OR EXISTS (SELECT 1 FROM pg_class c WHERE c.relnamespace='public'::regnamespace
                         AND pg_has_role(r.oid,c.relowner,'MEMBER'))
                     OR EXISTS (SELECT 1 FROM pg_roles peer
-                        WHERE peer.rolname IN('sandbox_app','sandbox_worker','sandbox_gateway','sandbox_admission','sandbox_termination','sandbox_fencing','sandbox_volume_deleter','sandbox_backup','sandbox_automation')
+                        WHERE peer.rolname IN('sandbox_app','sandbox_worker','sandbox_gateway','sandbox_terminal','sandbox_admission','sandbox_termination','sandbox_fencing','sandbox_volume_deleter','sandbox_backup','sandbox_automation')
                           AND peer.oid<>r.oid
                           AND (pg_has_role(r.oid,peer.oid,'MEMBER') OR pg_has_role(peer.oid,r.oid,'MEMBER'))))
             )

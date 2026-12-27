@@ -16,6 +16,18 @@ use uuid::Uuid;
 
 type Tx<'a> = Transaction<'a, Postgres>;
 
+#[path = "terminal_runtime.rs"]
+mod runtime;
+
+fn ticket_digest(secret: &str) -> Result<String, ApiError> {
+    token_hash(
+        secret
+            .strip_prefix("kst1.")
+            .ok_or_else(ApiError::not_found)?,
+    )
+    .map_err(|_| ApiError::not_found())
+}
+
 /// Neither Debug nor Serialize. Return the secret only on the authenticated
 /// issuing connection. Never include it in URLs, receipts or history.
 pub struct TerminalTicket {
@@ -178,6 +190,19 @@ impl Database {
         expected: i64,
         seconds: i64,
     ) -> Result<TerminalTicket, ApiError> {
+        self.issue_ticket(actor, id, expected, seconds, None).await
+    }
+
+    pub(crate) async fn issue_ticket(
+        &self,
+        actor: &Actor,
+        id: Uuid,
+        expected: i64,
+        seconds: i64,
+        request_key: Option<&str>,
+    ) -> Result<TerminalTicket, ApiError> {
+        use sha2::{Digest, Sha256};
+        let key = request_key.map(|s| Sha256::digest(s.as_bytes()).to_vec());
         if !(1..=3600).contains(&seconds) {
             return Err(ApiError::invalid(
                 "A terminal lasts between 1 and 3600 seconds",
@@ -197,6 +222,24 @@ impl Database {
             ));
         }
         let runtime = ready(&mut tx, &instance).await?;
+        // The instance lock serializes issuance across replicas. Bound unused
+        // tickets independently of the one active PTY slot.
+        let outstanding: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM terminal_sessions
+            WHERE tenant_id=$1 AND instance_id=$2 AND dispatch_attempt_id IS NULL
+                AND ticket_expires_at>clock_timestamp()",
+        )
+        .bind(actor.tenant_id)
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if outstanding >= 8 {
+            return Err(ApiError::new(
+                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                "TERMINAL_TICKET_LIMIT",
+                "Too many outstanding tickets",
+            ));
+        }
         let issued = now(&mut tx).await?;
         let expires_at = issued + Duration::seconds(seconds);
         let ticket_expires_at = expires_at.min(issued + Duration::seconds(30));
@@ -216,20 +259,25 @@ impl Database {
         let sid = Uuid::new_v4();
         let inserted=sqlx::query("INSERT INTO terminal_sessions(tenant_id,project_id,instance_id,id,principal_id,
             identity_issuer,identity_subject,identity_client_id,principal_version,binding_generation,grant_versions,
-            instance_version,runtime_generation,launch_id,pod_uid,cluster_epoch,issued_at,ticket_expires_at,expires_at,ticket_hash)
-            SELECT $1,$2,$3,$4,$5,$6,$7,$8,r.authz_version,r.binding_generation,g.versions,$9,$10,$11,$12,$13,$14,$15,$16,$17
+            instance_version,runtime_generation,launch_id,pod_uid,cluster_epoch,issued_at,ticket_expires_at,expires_at,ticket_hash,request_key_hash)
+            SELECT $1,$2,$3,$4,$5,$6,$7,$8,r.authz_version,r.binding_generation,g.versions,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18
             FROM sandbox_resolve_identity($6,$7,$8) r
             CROSS JOIN (SELECT jsonb_object_agg(id::text,version) AS versions FROM grants
                 WHERE tenant_id=$1 AND (project_id=$2 OR project_id IS NULL) AND principal_id=$5
                 AND action IN ('*','sessions:create','instances:hard_stop') AND enabled AND revoked_at IS NULL
                 AND (expires_at IS NULL OR expires_at>=$16)
                 HAVING bool_or(action='*') OR count(DISTINCT action)=2) g
-            WHERE r.enabled AND r.principal_id=$5 AND r.kind IN ('USER','SERVICE')")
+            WHERE r.enabled AND r.principal_id=$5 AND r.kind IN ('USER','SERVICE')
+            ON CONFLICT (tenant_id,principal_id,instance_id,request_key_hash) WHERE request_key_hash IS NOT NULL DO NOTHING")
             .bind(actor.tenant_id).bind(instance.project_id).bind(id).bind(sid).bind(actor.principal_id)
             .bind(&auth.issuer).bind(&auth.subject).bind(&auth.client_id).bind(expected)
             .bind(runtime.runtime_generation).bind(runtime.launch_id).bind(runtime.pod_uid).bind(runtime.cluster_epoch)
-            .bind(issued).bind(ticket_expires_at).bind(expires_at).bind(hash).execute(&mut *tx).await?;
+            .bind(issued).bind(ticket_expires_at).bind(expires_at).bind(hash).bind(&key).execute(&mut *tx).await?;
         if inserted.rows_affected() != 1 {
+            if key.is_some() && sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM terminal_sessions WHERE tenant_id=$1 AND principal_id=$2 AND instance_id=$3 AND request_key_hash=$4)")
+                .bind(actor.tenant_id).bind(actor.principal_id).bind(id).bind(key).fetch_one(&mut *tx).await? {
+                return Err(ApiError::conflict("TERMINAL_TICKET_ALREADY_ISSUED","A ticket cannot be disclosed twice"));
+            }
             return Err(stale());
         }
         event(
@@ -260,12 +308,7 @@ impl Database {
         sid: Uuid,
         secret: &str,
     ) -> Result<TerminalLease, ApiError> {
-        let hash = token_hash(
-            secret
-                .strip_prefix("kst1.")
-                .ok_or_else(ApiError::not_found)?,
-        )
-        .map_err(|_| ApiError::not_found())?;
+        let hash = ticket_digest(secret)?;
         let mut tx = self.begin(actor.tenant_id).await?;
         let instance = lock(&mut tx, actor, id).await?;
         let identity = ready(&mut tx, &instance).await?;

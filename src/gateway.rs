@@ -343,44 +343,7 @@ impl Gateway {
         snapshot: &Snapshot,
     ) -> Result<KnownRuntimeResources, ApiError> {
         let mut tx = self.engine.database.begin(claim.tenant_id).await?;
-        let rows:Vec<(String,String,String,i64,Uuid)>=sqlx::query_as("SELECT kind,provider_id,status,generation,owner_id FROM external_resources WHERE tenant_id=$1 AND instance_id=$2 AND workspace_id=$3 AND provider='kubernetes' AND ((kind='POD' AND generation=$4) OR kind IN ('PVC','CILIUM_POLICY'))")
-            .bind(claim.tenant_id).bind(snapshot.context.instance_id).bind(snapshot.context.workspace_id).bind(snapshot.context.generation).fetch_all(&mut *tx).await?;
-        let mut known = BTreeMap::new();
-        for (kind, uid, status, generation, owner) in rows {
-            let expected_owner = if kind == "PVC" {
-                snapshot.context.workspace_id
-            } else {
-                snapshot.context.instance_id
-            };
-            let expected_generation = if kind == "POD" {
-                snapshot.context.generation
-            } else {
-                1
-            };
-            if status != "ACTIVE"
-                || generation != expected_generation
-                || owner != expected_owner
-                || uid.is_empty()
-                || known.insert(kind, uid).is_some()
-            {
-                return Err(blocked("RESOURCE_LEDGER_INVALID"));
-            }
-        }
-        let pod = snapshot
-            .pod_uid
-            .ok_or_else(|| blocked("RESOURCE_LEDGER_INVALID"))?;
-        if known.get("POD") != Some(&pod.to_string()) {
-            return Err(blocked("RESOURCE_LEDGER_INVALID"));
-        }
-        let resources = KnownRuntimeResources {
-            pod_uid: pod,
-            pvc_uid: known
-                .remove("PVC")
-                .ok_or_else(|| blocked("RESOURCE_LEDGER_INVALID"))?,
-            policy_uid: known
-                .remove("CILIUM_POLICY")
-                .ok_or_else(|| blocked("RESOURCE_LEDGER_INVALID"))?,
-        };
+        let resources = known_resources(&mut tx, &snapshot.context, snapshot.pod_uid).await?;
         tx.commit().await?;
         Ok(resources)
     }
@@ -535,6 +498,48 @@ impl Gateway {
         *raw = 0;
         Ok(())
     }
+}
+
+/// Every interactive and batch dispatch requires the same three active
+/// resource identities from the durable launch ledger.
+pub(crate) async fn known_resources(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    context: &RuntimeManifestContext,
+    pod_uid: Option<Uuid>,
+) -> Result<KnownRuntimeResources, ApiError> {
+    let rows:Vec<(String,String,String,i64,Uuid)>=sqlx::query_as("SELECT kind,provider_id,status,generation,owner_id FROM external_resources WHERE tenant_id=$1 AND instance_id=$2 AND workspace_id=$3 AND provider='kubernetes' AND ((kind='POD' AND generation=$4) OR kind IN ('PVC','CILIUM_POLICY'))")
+            .bind(context.tenant_id).bind(context.instance_id).bind(context.workspace_id).bind(context.generation).fetch_all(&mut **tx).await?;
+    let mut known = BTreeMap::new();
+    for (kind, uid, status, generation, owner) in rows {
+        let expected_owner = if kind == "PVC" {
+            context.workspace_id
+        } else {
+            context.instance_id
+        };
+        let expected_generation = if kind == "POD" { context.generation } else { 1 };
+        if status != "ACTIVE"
+            || generation != expected_generation
+            || owner != expected_owner
+            || uid.is_empty()
+            || known.insert(kind, uid).is_some()
+        {
+            return Err(blocked("RESOURCE_LEDGER_INVALID"));
+        }
+    }
+    let pod = pod_uid.ok_or_else(|| blocked("RESOURCE_LEDGER_INVALID"))?;
+    if known.get("POD") != Some(&pod.to_string()) {
+        return Err(blocked("RESOURCE_LEDGER_INVALID"));
+    }
+    let resources = KnownRuntimeResources {
+        pod_uid: pod,
+        pvc_uid: known
+            .remove("PVC")
+            .ok_or_else(|| blocked("RESOURCE_LEDGER_INVALID"))?,
+        policy_uid: known
+            .remove("CILIUM_POLICY")
+            .ok_or_else(|| blocked("RESOURCE_LEDGER_INVALID"))?,
+    };
+    Ok(resources)
 }
 
 fn blocked(code: &'static str) -> ApiError {

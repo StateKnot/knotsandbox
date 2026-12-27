@@ -6,7 +6,7 @@ use crate::resource_accounting_schema::{verify_table_structure, verify_trigger};
 const MIGRATION: &str = include_str!("../migrations/0047_installation_operator_authorization.sql");
 const NODE_MIGRATION: &str = include_str!("../migrations/0014_trusted_termination.sql");
 const BINDING_MIGRATION: &str = include_str!("../migrations/0048_operator_node_image_binding.sql");
-const RUNTIME_ROLES: &str = "'sandbox_app','sandbox_worker','sandbox_gateway','sandbox_admission','sandbox_termination','sandbox_fencing','sandbox_volume_deleter','sandbox_backup','sandbox_automation','sandbox_browser','sandbox_restore','sandbox_restore_admission','sandbox_restore_gc','sandbox_restore_gc_admission'";
+const RUNTIME_ROLES: &str = "'sandbox_app','sandbox_worker','sandbox_gateway','sandbox_terminal','sandbox_admission','sandbox_termination','sandbox_fencing','sandbox_volume_deleter','sandbox_backup','sandbox_automation','sandbox_browser','sandbox_restore','sandbox_restore_admission','sandbox_restore_gc','sandbox_restore_gc_admission'";
 
 pub(crate) async fn verify(pool: &PgPool) -> anyhow::Result<()> {
     let shapes: serde_json::Value =

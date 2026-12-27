@@ -29,6 +29,7 @@ ROLES = {
     "TEST_WORKER_DATABASE_URL": "sandbox_worker",
     "TEST_ADMISSION_DATABASE_URL": "sandbox_admission",
     "TEST_GATEWAY_DATABASE_URL": "sandbox_gateway",
+    "TEST_TERMINAL_DATABASE_URL": "sandbox_terminal",
     "TEST_TERMINATION_DATABASE_URL": "sandbox_termination",
     "TEST_FENCING_DATABASE_URL": "sandbox_fencing",
     "TEST_VOLUME_DELETER_DATABASE_URL": "sandbox_volume_deleter",
@@ -67,7 +68,8 @@ PROCESS_ASSERTIONS = (
       "Process test requires formal 1..37+39..52 and no invented migration38",
       "Process test requires formal 1..37+39..53 and no invented migration38",
       "Process test requires formal 1..37+39..54 and no invented migration38",
-      "Process test requires formal 1..37+39..55 and no invented migration38"),
+      "Process test requires formal 1..37+39..55 and no invented migration38",
+      "Process test requires formal 1..37+39..56 and no invented migration38"),
      "The strict process-test migration set differs from the normally migrated database."),
     ("STARTUP_LOCK_WINDOW", "tests/automation_process.rs",
      "Actual connected startup blocker was not observed within original window",
@@ -492,7 +494,7 @@ def run(args):
         expected_ledger = [{"version": int(path.name.split("_", 1)[0]), "success": True,
                             "checksum": hashlib.sha384(path.read_bytes()).hexdigest()}
                            for path in sorted((ROOT / "migrations").glob("*.sql"))]
-        if [row["version"] for row in expected_ledger] != [*range(1, 38), *range(39, 56)]:
+        if [row["version"] for row in expected_ledger] != [*range(1, 38), *range(39, 57)]:
             raise RuntimeError("formal automation requires the complete real migration ledger without 0038")
         for database in (DATABASE, PROCESS_DATABASE) if process_migrated else (DATABASE,):
             psql_env["PGDATABASE"] = database

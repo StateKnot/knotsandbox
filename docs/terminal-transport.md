@@ -1,12 +1,27 @@
 # 交互终端传输协议
 
-当前提供 Rust 传输模块、来宾 Runner、数据库会话账本、CONNECT 准入和会话监督器。公开能力 `terminal_sessions` 保持关闭。测试中的回环路径仅用于协议验收，暂未接入产品 HTTP 路由，也未在真实集群完成验收。
+微服务使用独立的 `sandboxd --role terminal` 进程申请票据和建立交互连接。管理 API 的 `terminal_sessions=false` 只描述该监听器。控制台目前只管理项目授权。真实集群、来宾隔离和生产负载仍待验收。
+
+## 微服务接入
+
+1. DBA 预先创建独立的 `sandbox_terminal` 登录角色，禁止继承其他角色、建库、建角色、复制和绕过 RLS。通过迁移专用身份运行 `sandboxd --role migrate`，安装迁移 0056 和按角色授权的 SQL。后补登录角色时重新执行同一迁移入口。不能把管理 API 数据库口令交给网关。
+2. 在独立进程部署 `sandboxd --role terminal`。为 `SANDBOX_DATABASE_URL` 配置该登录角色及 `sslmode=verify-full`，设置数据库 CA。配置 `SANDBOX_OIDC_ISSUER`、`SANDBOX_OIDC_JWKS_URL` 和 `SANDBOX_OIDC_AUDIENCE`。作用域模式与管理端一致。启用 `SANDBOX_OIDC_SCOPE_PROFILE=action-scopes` 时需包含基础作用域和下文两项动作。不要挂载浏览器会话、OSS、签名或迁移凭据。
+3. 设置 `SANDBOX_LISTEN` 与 `SANDBOX_API_TLS_CERT_FILE`、`SANDBOX_API_TLS_KEY_FILE`、`SANDBOX_API_TLS_CA_FILE`、`SANDBOX_API_TLS_SERVER_NAME`。只在明确的本机开发模式允许回环明文。入口必须支持 HTTP/1.1 升级，禁用重试、重定向、请求头和正文采集，关闭连接缓冲。终端票据和授权头不得进入代理日志。限制允许访问该入口的服务。
+4. 为 `SANDBOX_DEPLOYMENT_CERTIFICATION_ID` 配置已审查的目标集群证据引用。网关使用现有 CONNECT 准入所绑定的 Kubernetes 网关身份，配置与执行网关完全一致的 RuntimeClass、DNS、存储和安全策略。正式启用前验证节点、Pod、PVC、PV、网络策略读取、CONNECT 准入和可信停机回收。不能给管理 API 新增 exec 权限。集群内须按其他进程的部署方式注入 `SANDBOX_PROCESS_POD_UID`。默认每副本最多 4 个并发连接，`SANDBOX_GATEWAY_CONCURRENCY` 可设置为 1 至 32。
+5. 通过 `/health/live`、`/health/ready` 检查进程与平台安全模式。就绪并不证明任意实例可连接。发布或回滚前停止接收新连接，等待已有会话正常结束。强制摘除可能导致整机停机。回滚需保留当前数据库账本和兼容 Worker，待活动结清后再按迁移策略处理。
+
+### 请求顺序
+
+- 从管理 API 读取实例强 ETag。向受信任的独立网关发送 `POST /v1/instances/{id}/terminal-sessions`。携带 `Authorization: Bearer …`、`X-Tenant-ID`、`If-Match`、`Idempotency-Key` 和 JSON 正文 `{"duration_seconds":45}`。请求体上限 1024 字节。每实例同时最多 8 张未过期且未兑换的票据。
+- 201 响应包含 `session_id`、`ticket`、`ticket_expires_at` 和 `expires_at`。同一租户、主体、实例和请求键只签发一次，重放不会拿到密钥。若响应不明，检查事件与实例状态，等原票据失效后由调用方明确决定是否重新申请。遇到 412 重新读取版本，遇到 429 等待未用票据失效或网关容量恢复。
+- 使用支持自定义请求头的 WSS 客户端访问同一网关的 `/v1/instances/{id}/terminal-sessions/{session_id}/connect`。再次提供同一身份的有效 Bearer 凭据、相同租户及 `X-Terminal-Ticket`。只声明 `knotsandbox.terminal.v1`。不接受查询串、Origin、Cookie 或升级请求体。101 仅确认 WebSocket 升级，远端执行还要经过 CONNECT 准入。不得自动重连。连接关闭后用事件和实例状态核对结果。
+- 目标身份不符时，在兑换前拒绝，不占槽。兑换提交后即使丢失升级响应也保留派发记录，按安全停机路径处理。详见[正式接口](../openapi/sandbox-api.yaml)和[SDK 调用说明](../sdk/typescript/README.md#terminal-tickets)。
 
 ## 会话与回收
 
-顺序应用迁移 0053 至 0055，并同步应用 `scripts/sql/` 下的 `roles.sql`、`admission-role.sql`、`worker-role.sql` 和 `termination-role.sql`。升级前应暂停派发并排空旧版本 Worker，确认新版本的租户策略、角色授权与回收测试通过后再启用内部调用。迁移不创建用户授权，现有项目通配授权仍然匹配新动作。
+顺序应用迁移 0053 至 0056，并同步应用 `scripts/sql/` 下的 `roles.sql`、`terminal-role.sql`、`admission-role.sql`、`worker-role.sql` 和 `termination-role.sql`。升级前应暂停派发并排空旧版本 Worker，确认新版本的租户策略、角色授权与回收测试通过后再启用内部调用。迁移不创建用户授权，现有项目通配授权仍然匹配新动作。
 
-管理员可通过[项目授权 API](grants.md#interactive-terminal-access)或控制台的「账户与授权」为已登记的主体创建、停用、恢复或撤销 `sessions:create`。此操作不附带 `instances:hard_stop`。两种权限须分别审核，授权版本变化后旧票据或活动会话不能恢复使用。调用方仍需检查 `terminal_sessions` 能力。
+管理员可通过[项目授权 API](grants.md#interactive-terminal-access)或控制台的「账户与授权」为已登记的主体创建、停用、恢复或撤销 `sessions:create`。此操作不附带 `instances:hard_stop`。两种权限须分别审核，授权版本变化后旧票据或活动会话不能恢复使用。微服务须由部署方提供受信任的终端网关地址。
 
 1. 已认证的调用方通过 `Database::issue_terminal_ticket` 申请票据，须具备项目的 `sessions:create` 与 `instances:hard_stop`。请求时长为 1 至 3600 秒，且须完全落在身份、授权及计算租约有效期内。票据最长 30 秒可兑换。只在签发响应中返回一次随机凭证，库内只存摘要。签发不占用活动槽。
 2. `redeem_terminal_ticket` 同时验证凭证、已认证身份、授权版本、实例版本和本次启动身份。工作区和实例加锁后，同一事务内消费凭证、占用排他槽、写事件和审计。提交后 `TerminalLease::take_attempt` 仅返回一次传输参数。响应丢失时不能重发派发请求。
@@ -43,4 +58,4 @@ python3 -B /pty-test.py /usr/local/bin/sandbox-runner
 /test-terminal --include-ignored --nocapture
 ```
 
-测试通过两个真实回环 WebSocket 和 Linux 伪终端验证收发。Kubernetes API 和 kubelet 由协议测试端代替。账本用 `scripts/test-local-acceptance.py` 中的 `terminal_ledger` 组独立验证。`grants` 组覆盖签名 API 和实际 Node SDK，`admission` 组通过独立数据库角色和回环连接覆盖并发准入、管理撤权、退出与断线。生产开放仍需完成终端连接 API、客户端和真实集群验证。
+测试通过两个真实回环 WebSocket 和 Linux 伪终端验证收发。Kubernetes API 和 kubelet 由协议测试端代替。账本用 `scripts/test-local-acceptance.py` 中的 `terminal_ledger` 组独立验证。`grants` 组覆盖签名 API 和实际 Node SDK，`admission` 组通过独立数据库角色和回环连接覆盖并发准入、管理撤权、退出与断线。同组的三个 HTTP 专项从正式终端进程出发，经双向 WebSocket 验证连接，另覆盖 Pod 身份不符、正常退出再申请、网关关停和票据重放。生产开放前仍需客户端和真实集群验证。

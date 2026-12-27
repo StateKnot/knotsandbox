@@ -20,7 +20,7 @@ def main():
     values = dict(line.strip().split('=', 1) for line in env_path.read_text().splitlines()
                   if line.strip() and not line.startswith('#'))
     commands = ['BEGIN;']
-    for role in ('worker', 'admission', 'gateway', 'termination', 'fencing', 'volume_deleter', 'backup', 'restore_gc'):
+    for role in ('worker', 'admission', 'gateway', 'terminal', 'termination', 'fencing', 'volume_deleter', 'backup', 'restore_gc'):
         password = values.get(f'SANDBOX_{role.upper()}_DB_PASSWORD', '')
         if not re.fullmatch('[0-9a-f]{64}', password):
             raise SystemExit('Missing or invalid generated development role credential.')

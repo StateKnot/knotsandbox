@@ -373,6 +373,45 @@ outcome, reuse the original key and parameters. Read again after a replay to
 obtain the current version. The receipt describes the original mutation.
 
 This grant does not include `instances:hard_stop` or open a connection.
-The `terminal_sessions` capability stays disabled pending the public terminal
-transport. See [project grants](../../docs/grants.md#interactive-terminal-access)
+The management API keeps its own `terminal_sessions` capability disabled.
+See [project grants](../../docs/grants.md#interactive-terminal-access)
 for scope, expiry and whole-instance stop implications.
+
+## Terminal tickets
+
+Create a separate client with the **trusted terminal gateway URL**. Its
+bearer identity and tenant must match the management client. Never accept
+a destination from a ticket, a guest, or another tenant. Ensure the instance
+can tolerate a whole-VM stop on disconnect. Read the current strong instance
+ETag first and persist the request key, never the returned secret.
+
+```ts
+const terminal = createSandboxClient({
+  baseUrl: terminalGatewayUrl, tenantId, tokenProvider,
+});
+const { data, response } = await terminal.POST(
+  "/v1/instances/{id}/terminal-sessions",
+  {
+    params: {
+      path: { id: instanceId },
+      header: {
+        "X-Tenant-ID": tenantId,
+        "If-Match": instanceETag,
+        "Idempotency-Key": intent.key,
+      },
+    },
+    body: { duration_seconds: 45 },
+  },
+);
+if (!data || response.status !== 201) throw new Error("Reconcile the terminal intent");
+```
+
+The transport sends this POST only once. A lost secret cannot be retrieved
+through replay. Check instance history and allow the original ticket to expire
+before deciding on a fresh intent. Pass the ticket in memory to a WebSocket
+client capable of setting private headers. Use the same trusted origin over
+WSS, the documented connection path and `knotsandbox.terminal.v1`. Set
+`Authorization`, `X-Tenant-ID` and `X-Terminal-Ticket` on the handshake.
+Do not send query parameters, cookies or Origin. Disable redirects and retries.
+The JSON transport rejects ordinary GETs on this streaming route. There is no
+SDK stream wrapper or browser terminal yet. See [terminal transport](../../docs/terminal-transport.md).

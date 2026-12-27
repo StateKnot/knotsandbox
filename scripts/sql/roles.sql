@@ -67,7 +67,7 @@ GRANT EXECUTE ON FUNCTION sandbox_reclamation_grants(uuid,uuid,uuid,timestamptz)
 GRANT SELECT,INSERT,UPDATE ON file_transfers,file_transfer_parts TO sandbox_app;
 GRANT SELECT,INSERT(tenant_id,project_id,instance_id,id,principal_id,identity_issuer,identity_subject,
     identity_client_id,principal_version,binding_generation,grant_versions,instance_version,
-    runtime_generation,launch_id,pod_uid,cluster_epoch,issued_at,ticket_expires_at,expires_at,ticket_hash),
+    runtime_generation,launch_id,pod_uid,cluster_epoch,issued_at,ticket_expires_at,expires_at,ticket_hash,request_key_hash),
     UPDATE(ticket_hash,redeemed_at,dispatch_attempt_id,supervisor_until,interrupted_at,process_exited_at,process_exit_code) ON terminal_sessions TO sandbox_app;
 COMMIT;
 

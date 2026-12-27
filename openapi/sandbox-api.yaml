@@ -6,7 +6,7 @@ info:
   description: |
     Contract for the routes implemented in this build. The API durably accepts lifecycle operations. A 202 receipt does not mean that
     a VM exists, is ready, or has stopped. Query the operation and observed state.
-    Runtime metric queries require a configured reader. Cold backup endpoints require an independently certified and enabled profile; their presence does not declare production capability. File endpoints and browser identity require their optional configuration and formal database migrations. Automation APIs require formal migration 0039 and their dedicated grants; execution requires the independent worker. Interactive terminal sessions, alerting and restore remain unavailable until their full delivery paths are enabled.
+    Runtime metric queries require a configured reader. Cold backup endpoints require an independently certified and enabled profile; their presence does not declare production capability. File endpoints and browser identity require their optional configuration and formal database migrations. Automation APIs require formal migration 0039 and their dedicated grants; execution requires the independent worker. Terminal endpoints require the independent terminal gateway and migration 0056. Alerting and restore remain unavailable.
 
     Protected requests require an RS256 OAuth access token with sandbox-api
     audience (deployment configurable), the configured required scopes (default
@@ -31,6 +31,7 @@ security:
 - bearerAuth: []
 tags:
 - name: Health
+- name: Terminals
 - name: Instances
 - name: Operations
 - name: Executions
@@ -1055,6 +1056,135 @@ paths:
           application/json:
             schema:
               "$ref": "#/components/schemas/RenewInstance"
+  "/v1/instances/{id}/terminal-sessions":
+    parameters:
+    - "$ref": "#/components/parameters/TenantId"
+    - "$ref": "#/components/parameters/ResourceId"
+    post:
+      tags: [Terminals]
+      operationId: issueTerminalTicket
+      summary: Request a single-use PTY ticket from the independent terminal gateway
+      description: |
+        Use the configured terminal listener, with a direct bearer token only. No query,
+        Cookie or Origin. Both sessions:create and instances:hard_stop are required.
+        The duration must fit the identity, product grants and compute lease. An unused
+        ticket reserves no activity slot. Save the request key before submission.
+        A successful ticket is disclosed once. Never log the reply. A repeated key
+        cannot issue another ticket, even if the response was lost. An ambiguous
+        result requires reconciliation. Never automatically replace the key.
+        Disconnecting after redemption may stop the entire instance.
+      parameters:
+      - "$ref": "#/components/parameters/IdempotencyKey"
+      - "$ref": "#/components/parameters/IfMatch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [duration_seconds]
+              properties:
+                duration_seconds:
+                  type: integer
+                  minimum: 1
+                  maximum: 3600
+      responses:
+        '201':
+          description: Secret sent once. Redeem within 30 seconds and before the earlier session expiry.
+          headers:
+            X-Request-ID:
+              "$ref": "#/components/headers/RequestId"
+            Cache-Control:
+              schema: { type: string, const: no-store }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [session_id, ticket, ticket_expires_at, expires_at]
+                properties:
+                  session_id: { type: string, format: uuid }
+                  ticket:
+                    type: string
+                    pattern: '^kst1\.[A-Za-z0-9_-]{43}$'
+                  ticket_expires_at: { type: string, format: date-time }
+                  expires_at: { type: string, format: date-time }
+        '400':
+          "$ref": "#/components/responses/BadRequest"
+        '401':
+          "$ref": "#/components/responses/Unauthenticated"
+        '403':
+          "$ref": "#/components/responses/Forbidden"
+        '404':
+          "$ref": "#/components/responses/NotFound"
+        '409':
+          description: Key already used, activity slot busy, or authority or runtime changed.
+          content:
+            application/problem+json:
+              schema:
+                "$ref": "#/components/schemas/Problem"
+        '412':
+          "$ref": "#/components/responses/VersionMismatch"
+        '413':
+          description: Ticket request exceeds 1024 bytes.
+        '415':
+          description: JSON body required.
+        '422':
+          description: Invalid ticket request schema.
+        '428':
+          "$ref": "#/components/responses/PreconditionRequired"
+        '429':
+          description: Outstanding ticket limit reached.
+        '503':
+          "$ref": "#/components/responses/Unavailable"
+  "/v1/instances/{id}/terminal-sessions/{session_id}/connect":
+    parameters:
+    - "$ref": "#/components/parameters/TenantId"
+    - "$ref": "#/components/parameters/ResourceId"
+    - name: session_id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    get:
+      tags: [Terminals]
+      operationId: connectTerminal
+      summary: Upgrade a direct HTTP/1.1 connection to an interactive WebSocket
+      description: |
+        WSS on the separate terminal listener. Present a fresh bearer token for
+        the original identity plus the ticket in a private header. No browser
+        credentials, Origin, request body, query, redirects or reconnects.
+        Use the knotsandbox.terminal.v1 subprotocol. Send binary input or JSON
+        resize controls. Receive binary output. A close does not prove process
+        exit. After a lost handshake or disconnect check instance history and state.
+      parameters:
+      - name: X-Terminal-Ticket
+        in: header
+        required: true
+        schema: { type: string, pattern: '^kst1\.[A-Za-z0-9_-]{43}$' }
+      - name: Sec-WebSocket-Protocol
+        in: header
+        required: true
+        schema: { type: string, const: knotsandbox.terminal.v1 }
+      responses:
+        '101':
+          description: WebSocket accepted. The remote process may still fail admission.
+          headers:
+            Sec-WebSocket-Protocol:
+              schema: { type: string, const: knotsandbox.terminal.v1 }
+        '400':
+          "$ref": "#/components/responses/BadRequest"
+        '401':
+          "$ref": "#/components/responses/Unauthenticated"
+        '403':
+          "$ref": "#/components/responses/Forbidden"
+        '404':
+          "$ref": "#/components/responses/NotFound"
+        '409':
+          description: Session, launch, grants or activity changed.
+        '429':
+          description: Terminal connection limit reached.
+        '503':
+          "$ref": "#/components/responses/Unavailable"
   "/v1/instances/{id}/executions":
     parameters:
     - "$ref": "#/components/parameters/TenantId"
@@ -5472,6 +5602,7 @@ components:
           type: boolean
         terminal_sessions:
           type: boolean
+          description: Whether this control API listener hosts terminals. Separate terminal listeners require explicit configuration.
         execution_output_download:
           type: boolean
           description: Bounded verified output pagination is implemented and a separate

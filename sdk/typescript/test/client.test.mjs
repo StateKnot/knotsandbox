@@ -256,3 +256,24 @@ test('real HTTP redirect is never followed and receives only the bound tenant', 
   await assert.rejects(send(new Request(`${url}/v1/instances`)), SandboxTransportError);
   assert.equal(received, 1); assert.equal(leaks, 0);
 });
+
+test('terminal credentials cannot be forwarded through ordinary HTTP and lost tickets are never automatically reissued', async () => {
+  let attempts = 0;
+  const client = createSandboxClient(options({ fetch: async () => {
+    attempts++;
+    throw new TypeError('response lost');
+  } }));
+  const path = { id: operationId, session_id: tenant };
+  const header = { 'X-Tenant-ID': tenant, 'X-Terminal-Ticket': 'private-test-ticket' };
+  await assert.rejects(client.GET('/v1/instances/{id}/terminal-sessions/{session_id}/connect', {
+    params: { path, header },
+  }), { code: 'STREAMING_TRANSPORT_REQUIRED' });
+  assert.equal(attempts, 0);
+  await assert.rejects(client.POST('/v1/instances/{id}/terminal-sessions', {
+    params: { path: { id: operationId }, header: {
+      'X-Tenant-ID': tenant, 'Idempotency-Key': 'original-request', 'If-Match': '"7"',
+    } },
+    body: { duration_seconds: 45 },
+  }), { outcomeUnknown: true });
+  assert.equal(attempts, 1);
+});

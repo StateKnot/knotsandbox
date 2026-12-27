@@ -277,8 +277,15 @@ async fn verify_identity(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<VerifiedIdentity, ApiError> {
+    verify_bearer(&state.auth, headers).await
+}
+
+pub(crate) async fn verify_bearer(
+    auth: &JwtAuthenticator,
+    headers: &HeaderMap,
+) -> Result<VerifiedIdentity, ApiError> {
     let token = request::bearer(headers)?;
-    state.auth.verify(token).await.map_err(|e| match e {
+    auth.verify(token).await.map_err(|e| match e {
         AuthError::JwksUnavailable | AuthError::InvalidJwks => ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "IDENTITY_UNAVAILABLE",

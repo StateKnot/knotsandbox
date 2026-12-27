@@ -33,7 +33,7 @@ async fn main() -> anyhow::Result<()> {
     sandbox_platform::logging::init()?;
     let config = Config::parse();
     config.validate()?;
-    let api_tls = if matches!(config.role, Role::Api) {
+    let api_tls = if matches!(config.role, Role::Api | Role::Terminal) {
         config
             .api_tls_files()?
             .map(|files| files.load())
@@ -45,6 +45,7 @@ async fn main() -> anyhow::Result<()> {
         Role::Api => DatabaseProcessRole::Api,
         Role::Worker => DatabaseProcessRole::Worker,
         Role::Gateway => DatabaseProcessRole::Gateway,
+        Role::Terminal => DatabaseProcessRole::Terminal,
         Role::Termination => DatabaseProcessRole::Termination,
         Role::Fencing => DatabaseProcessRole::Fencing,
         Role::VolumeDeleter => DatabaseProcessRole::VolumeDeleter,
@@ -101,6 +102,10 @@ async fn run_connected(
             (
                 "sandbox_gateway",
                 include_str!("../../scripts/sql/gateway-role.sql"),
+            ),
+            (
+                "sandbox_terminal",
+                include_str!("../../scripts/sql/terminal-role.sql"),
             ),
             (
                 "sandbox_admission",
@@ -396,6 +401,54 @@ async fn run_connected(
             let result = controller.run(cancellation).await;
             signal_task.abort();
             let _ = signal_task.await;
+            result?;
+        }
+        Role::Terminal => {
+            let auth = JwtAuthenticator::new(config.auth_config()?)?;
+            let (key, value) = config
+                .dns_label
+                .split_once('=')
+                .ok_or_else(|| anyhow::anyhow!("SANDBOX_DNS_LABEL must be key=value"))?;
+            let certification = config.deployment_certification_id.ok_or_else(|| {
+                anyhow::anyhow!("SANDBOX_DEPLOYMENT_CERTIFICATION_ID is required")
+            })?;
+            let manifests = sandbox_platform::runtime_manifest::RuntimeManifestConfig {
+                runtime_class_name: "kata-qemu".into(),
+                dns_namespace: config.dns_namespace,
+                dns_labels: [(key.to_owned(), value.to_owned())].into(),
+                ephemeral_storage_mib: 1024,
+                tmp_size_mib: 256,
+            };
+            let runtime = sandbox_platform::runtime::KubernetesRuntime::connect().await?;
+            runtime.verify_runtime_class().await?;
+            let cancellation = tokio_util::sync::CancellationToken::new();
+            let service = Arc::new(
+                sandbox_platform::terminal_api::TerminalGateway::new(
+                    database,
+                    auth,
+                    runtime,
+                    manifests,
+                    certification,
+                    config.gateway_concurrency,
+                    cancellation.clone(),
+                )
+                .await?,
+            );
+            let listener = tokio::net::TcpListener::bind(config.listen).await?;
+            tracing::info!(address=%config.listen,tls=api_tls.is_some(),"terminal gateway listening");
+            let signal = cancellation.clone();
+            let signal_task = tokio::spawn(async move {
+                shutdown().await;
+                signal.cancel();
+            });
+            let result =
+                sandbox_platform::api_tls::serve(listener, api_tls, service.router(), cancellation)
+                    .await;
+            signal_task.abort();
+            let _ = signal_task.await;
+            tokio::time::timeout(std::time::Duration::from_secs(30), service.drain())
+                .await
+                .map_err(|_| anyhow::anyhow!("Terminal supervisor drain timed out"))?;
             result?;
         }
         Role::Gateway => {

@@ -465,6 +465,69 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/instances/{id}/terminal-sessions": {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Tenant selection UUID; the verified principal must have current product grants. */
+                "X-Tenant-ID": components["parameters"]["TenantId"];
+            };
+            path: {
+                id: components["parameters"]["ResourceId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Request a single-use PTY ticket from the independent terminal gateway
+         * @description Use the configured terminal listener, with a direct bearer token only. No query,
+         *     Cookie or Origin. Both sessions:create and instances:hard_stop are required.
+         *     The duration must fit the identity, product grants and compute lease. An unused
+         *     ticket reserves no activity slot. Save the request key before submission.
+         *     A successful ticket is disclosed once. Never log the reply. A repeated key
+         *     cannot issue another ticket, even if the response was lost. An ambiguous
+         *     result requires reconciliation. Never automatically replace the key.
+         *     Disconnecting after redemption may stop the entire instance.
+         */
+        post: operations["issueTerminalTicket"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/instances/{id}/terminal-sessions/{session_id}/connect": {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Tenant selection UUID; the verified principal must have current product grants. */
+                "X-Tenant-ID": components["parameters"]["TenantId"];
+            };
+            path: {
+                id: components["parameters"]["ResourceId"];
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        /**
+         * Upgrade a direct HTTP/1.1 connection to an interactive WebSocket
+         * @description WSS on the separate terminal listener. Present a fresh bearer token for
+         *     the original identity plus the ticket in a private header. No browser
+         *     credentials, Origin, request body, query, redirects or reconnects.
+         *     Use the knotsandbox.terminal.v1 subprotocol. Send binary input or JSON
+         *     resize controls. Receive binary output. A close does not prove process
+         *     exit. After a lost handshake or disconnect check instance history and state.
+         */
+        get: operations["connectTerminal"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/instances/{id}/executions": {
         parameters: {
             query?: never;
@@ -2237,6 +2300,7 @@ export interface components {
             domain_event_history: boolean;
             audit_history: boolean;
             file_transfer: boolean;
+            /** @description Whether this control API listener hosts terminals. Separate terminal listeners require explicit configuration. */
             terminal_sessions: boolean;
             /** @description Bounded verified output pagination is implemented and a separate read-only object-store identity is configured. This does not assert live dependency health or grant output permission to the caller. */
             execution_output_download: boolean;
@@ -4550,6 +4614,141 @@ export interface operations {
             428: components["responses"]["PreconditionRequired"];
             503: components["responses"]["Unavailable"];
             default: components["responses"]["Problem"];
+        };
+    };
+    issueTerminalTicket: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Tenant selection UUID; the verified principal must have current product grants. */
+                "X-Tenant-ID": components["parameters"]["TenantId"];
+                /** @description Persist and reuse the same key and body after an ambiguous submission result. */
+                "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Exactly one strong quoted positive integer ETag from the latest read of the target resource. Weak tags, lists and * are rejected. Missing header returns 428; mismatched version returns 412. Replays with the original idempotency key use the original precondition. */
+                "If-Match": components["parameters"]["IfMatch"];
+            };
+            path: {
+                id: components["parameters"]["ResourceId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    duration_seconds: number;
+                };
+            };
+        };
+        responses: {
+            /** @description Secret sent once. Redeem within 30 seconds and before the earlier session expiry. */
+            201: {
+                headers: {
+                    "X-Request-ID": components["headers"]["RequestId"];
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** Format: uuid */
+                        session_id: string;
+                        ticket: string;
+                        /** Format: date-time */
+                        ticket_expires_at: string;
+                        /** Format: date-time */
+                        expires_at: string;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            /** @description Key already used, activity slot busy, or authority or runtime changed. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            412: components["responses"]["VersionMismatch"];
+            /** @description Ticket request exceeds 1024 bytes. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description JSON body required. */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid ticket request schema. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            428: components["responses"]["PreconditionRequired"];
+            /** @description Outstanding ticket limit reached. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    connectTerminal: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Tenant selection UUID; the verified principal must have current product grants. */
+                "X-Tenant-ID": components["parameters"]["TenantId"];
+                "X-Terminal-Ticket": string;
+                "Sec-WebSocket-Protocol": "knotsandbox.terminal.v1";
+            };
+            path: {
+                id: components["parameters"]["ResourceId"];
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description WebSocket accepted. The remote process may still fail admission. */
+            101: {
+                headers: {
+                    "Sec-WebSocket-Protocol"?: "knotsandbox.terminal.v1";
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            /** @description Session, launch, grants or activity changed. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Terminal connection limit reached. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            503: components["responses"]["Unavailable"];
         };
     };
     createExecution: {

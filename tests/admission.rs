@@ -987,6 +987,7 @@ impl ExecutionConnectFixture {
             pod_uid,
             instance,
             gateway_url,
+            ..
         } = connect_runtime(certified_until).await?;
         let (generation, launch, epoch) =
             (context.generation, context.launch_id, context.cluster_epoch);
@@ -1263,6 +1264,7 @@ mod terminal;
 mod terminal_socket;
 
 struct ConnectRuntime {
+    objects: std::collections::BTreeMap<String, Value>,
     f: Fixture,
     service: Arc<AdmissionService>,
     context: RuntimeManifestContext,
@@ -1394,6 +1396,7 @@ async fn connect_runtime(
             json!({"apiVersion":"v1","kind":"Node","metadata":{"name":"kata-ready","uid":Uuid::new_v4(),"labels":{"sandbox.platform/worker-pool":"kata"}},"status":{"conditions":[{"type":"Ready","status":"True"}]}}),
         ),
     ]);
+    let runtime_objects = objects.clone();
     let service_fn = tower::service_fn(move |request: Request<KubeBody>| {
         let found = objects.get(request.uri().path()).cloned();
         async move {
@@ -1403,6 +1406,7 @@ async fn connect_runtime(
     let database = Database::connect(&admission_url, 8).await?;
     database.verify_runtime_role().await?;
     Ok(ConnectRuntime {
+        objects: runtime_objects,
         f,
         service: Arc::new(AdmissionService {
             database,

@@ -1,4 +1,6 @@
 use super::*;
+#[path = "terminal_http.rs"]
+mod http;
 use sandbox_platform::{
     auth::{ScopeProfile, VerifiedIdentity},
     db::Actor,

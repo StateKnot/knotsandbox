@@ -74,7 +74,7 @@ with open(sys.argv[1], 'r+', encoding='utf-8') as env:
     if not port.isdigit() or not 1 <= int(port) <= 65535:
         raise SystemExit('Invalid local PostgreSQL port.')
     additions = {}
-    for role in ('WORKER', 'ADMISSION', 'GATEWAY', 'TERMINATION', 'FENCING', 'VOLUME_DELETER', 'BACKUP', 'RESTORE_GC'):
+    for role in ('WORKER', 'ADMISSION', 'GATEWAY', 'TERMINAL', 'TERMINATION', 'FENCING', 'VOLUME_DELETER', 'BACKUP', 'RESTORE_GC'):
         key = f'SANDBOX_{role}_DB_PASSWORD'
         password = values.get(key)
         if password is None:

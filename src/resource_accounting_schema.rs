@@ -60,7 +60,7 @@ pub(crate) async fn verify(pool: &PgPool) -> anyhow::Result<()> {
         );
         let unsafe_access: bool = sqlx::query_scalar(r#"
           SELECT EXISTS(SELECT 1 FROM pg_roles r WHERE r.rolname IN
-            ('sandbox_app','sandbox_worker','sandbox_gateway','sandbox_admission','sandbox_termination',
+            ('sandbox_app','sandbox_worker','sandbox_gateway','sandbox_terminal','sandbox_admission','sandbox_termination',
              'sandbox_fencing','sandbox_volume_deleter','sandbox_backup','sandbox_automation',
              'sandbox_browser','sandbox_restore','sandbox_restore_admission','sandbox_restore_gc','sandbox_restore_gc_admission')
             AND (has_table_privilege(r.oid,('public.'||$1)::regclass,'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
@@ -92,7 +92,7 @@ pub(crate) async fn verify(pool: &PgPool) -> anyhow::Result<()> {
             NOT EXISTS(SELECT 1 FROM aclexplode(COALESCE(p.proacl,acldefault('f',p.proowner))) a
               WHERE a.grantee=0 AND a.privilege_type='EXECUTE') AS public_closed,
             NOT EXISTS(SELECT 1 FROM pg_roles runtime WHERE runtime.rolname IN
-              ('sandbox_app','sandbox_worker','sandbox_gateway','sandbox_admission','sandbox_termination',
+              ('sandbox_app','sandbox_worker','sandbox_gateway','sandbox_terminal','sandbox_admission','sandbox_termination',
                'sandbox_fencing','sandbox_volume_deleter','sandbox_backup','sandbox_automation',
                'sandbox_browser','sandbox_restore','sandbox_restore_admission','sandbox_restore_gc','sandbox_restore_gc_admission')
               AND has_function_privilege(runtime.oid,p.oid,'EXECUTE')) AS runtime_closed

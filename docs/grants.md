@@ -69,8 +69,9 @@ The manager needs `grants:write` and `sessions:create` for that project.
 With action-scoped access tokens both scopes are required to create or re-enable
 the grant. A token cannot extend the manager's database permissions.
 
-Before allowing a connection, check `terminal_sessions` in the capability
-response. It remains false in this release. An authorized terminal also needs
+The management API reports `terminal_sessions=false` on its own listener.
+Direct bearer clients can use the separately deployed terminal gateway after
+migration 0056 and deployment validation. An authorized terminal also needs
 the independent `instances:hard_stop` permission and both action scopes in
 action-scoped mode. A disconnect or loss of either permission can trigger a
 whole-instance stop, including other processes. Grant those permissions only on

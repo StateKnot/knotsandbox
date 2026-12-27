@@ -117,6 +117,7 @@ pub enum Role {
     Api,
     Worker,
     Gateway,
+    Terminal,
     Termination,
     Fencing,
     VolumeDeleter,
@@ -488,8 +489,18 @@ impl Config {
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
-        if matches!(self.role, Role::Api) {
+        if matches!(self.role, Role::Api | Role::Terminal) {
             self.api_tls_files()?;
+        }
+        if matches!(self.role, Role::Terminal) {
+            anyhow::ensure!(
+                (1..=32).contains(&self.gateway_concurrency),
+                "Terminal concurrency must be 1..=32"
+            );
+            anyhow::ensure!(
+                self.browser_config_file.is_none(),
+                "The terminal gateway only accepts direct bearer clients"
+            );
         }
         self.validate_database_url()?;
         anyhow::ensure!(

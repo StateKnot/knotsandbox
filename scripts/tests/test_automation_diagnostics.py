@@ -12,6 +12,26 @@ runner = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(runner)
 
 
+class FixtureRoleContract(unittest.TestCase):
+    def test_node_image_fixture_accepts_the_shared_roles_and_rejects_role_substitution(self):
+        spec = importlib.util.spec_from_file_location(
+            "node_image_chain_postgres", runner.ROOT / "scripts/node_image_chain_postgres.py")
+        node = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(node)
+        node.validate_fixture_roles(runner.ROLES)
+        without_terminal = dict(runner.ROLES)
+        del without_terminal["TEST_TERMINAL_DATABASE_URL"]
+        for invalid in (
+            without_terminal,
+            dict(runner.ROLES, TEST_TERMINAL_DATABASE_URL="sandbox_gateway"),
+            dict(runner.ROLES, TEST_TERMINAL_DATABASE_URL="sandbox_owner",
+                 TEST_MIGRATION_DATABASE_URL="sandbox_terminal"),
+            dict(runner.ROLES, TEST_EXTRA_DATABASE_URL="sandbox_extra"),
+        ):
+            with self.assertRaises(RuntimeError):
+                node.validate_fixture_roles(invalid)
+
+
 class AutomationDiagnosticsTest(unittest.TestCase):
     def diagnostic(self, text, group="worker_process", code=0, timed_out=False):
         with tempfile.TemporaryDirectory() as directory:
@@ -54,7 +74,7 @@ class AutomationDiagnosticsTest(unittest.TestCase):
         self.assertEqual(self.diagnostic(text, code=101)["classification"], "FORMAL_SCHEMA_MISMATCH")
 
     def test_current_and_previous_formal_contract_failures_remain_diagnosable(self):
-        for version in (47, 48, 49, 50, 51, 52, 53, 54, 55):
+        for version in (47, 48, 49, 50, 51, 52, 53, 54, 55, 56):
             with self.subTest(version=version):
                 text = self.process("test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;")
                 text += f"Error: Process test requires formal 1..37+39..{version} and no invented migration38\n"
