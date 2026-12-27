@@ -16,7 +16,13 @@ Worker启动立即扫描积压操作。每个select轮次最多领取一个，�
 
 PostgreSQL通知队列满会使发送事务COMMIT失败；空hint不是“零提交成本”的承诺。运维必须监控`pg_notification_queue_usage()`、长事务、监听重连日志和durable积压，保留幂等重试及变更回执恢复。提示容量故障不能伪造业务成功。[PostgreSQL NOTIFY](https://www.postgresql.org/docs/current/sql-notify.html)、[LISTEN提交和初始扫描](https://www.postgresql.org/docs/current/sql-listen.html)。
 
-当前原claim函数只检查最老64个候选并SKIP LOCKED；若这64个操作均被长期锁住，后项仍可能延后。本批只改善唤醒与并发填充，不承诺解决任意锁积压的跨租户公平性；定时器0041公平扫描是另一份合同。
+### 队首被锁时的领取行为
+
+正常迁移到 0049 后，六条队列仍通过各自的领取函数调用。每次先按 `(eligible_at, operation_id)` 检查队首 64 项。若这一页没有可领取项且已满，再用相同索引检查后续最多 64 项。租约仍为 30 秒，每次最多授予一个。锁解除后，下一次领取立即重新检查队首。
+
+两页都满且无人可领时，数据库保存该队列的末项和本轮截止时间。后续调用从记录的位置继续扫描第二页。遇到队尾或领取成功时重置位置。并发领取者使用 `SKIP LOCKED` 和原值比较更新位置；某一轮未能保存位置时，后续轮次可以重试。每个角色只有一条私有位置记录，普通运行账号通过原有入口领取。Worker 的空返回表示本轮没有取得租约，调用方应保留现有定时扫描。此机制按就绪时间和操作 ID 排队，租户之间的权重与吞吐 SLO 需另行定义和实测。
+
+更新位置不会改动操作的到期时间。领取前仍核对操作种类、状态、就绪时间及已有租约，备份和卷删除还在锁定操作的同一条 SQL 中复核当前集群代际。升级已有数据库时，0049 新建六条空的位置记录并替换内部领取函数，保留现有操作、已发租约与角色入口。先用迁移账号执行 `sandboxd --role migrate`，再启动对应版本的服务。
 
 ## 调用观测
 
@@ -37,6 +43,8 @@ PostgreSQL通知队列满会使发送事务COMMIT失败；空hint不是“零提
 OK表示该调用返回Ok，ERROR表示返回固定错误码，CANCELLED_UNKNOWN表示已经开始的future被取消/丢弃，远程副作用结果未知。未被poll的future不产生假样本。已有阶段返回值与实际未Ready/错误的等待语义不改变；同租约连续调谐只消除成功提交的三个登记阶段间的固定等待，合同见[持久阶段](worker-runtime.md#持久阶段)。缺少事件不是零耗时；这些是控制面调用耗时，不是精确queue latency、PVC provisioning、VMM boot或首次正确执行时间。调用时长相互包含，不能直接相加；pending还可能经历多次调谐，统计启动SLO必须按全部尝试和真实可用证据另算。
 
 ## 验收边界
+
+`tests/worker_dispatch.rs` 的 `worker_claims_past_locked_pages_without_duplicates_and_revisits_head` 在测试数据库中持有 192 个操作行锁。两个 Worker 同时领取第 65、66 项，再跨多轮取出尾部两项。锁释放后的首次领取应返回原队首。尚未就绪的 CREATE 和应由终止角色处理的 STOP 在此过程中保持排队。
 
 `tests/worker_dispatch.rs`使用正式迁移、实际TLS PostgreSQL及独立worker登录，覆盖提交/回滚、空payload、伪/重复hint不能越过due/lease、并发槽、启动积压、物理断线重新LISTEN、禁用测试hint后的未来工作恢复、单连接到期租约和旧token拒绝。原worker崩溃/UID恢复/撤权/可信Ready及实际worker进程ACL漂移、timer竞争和物理连接排空继续回归。Kubernetes是明确的自有传输probe，没有启动真实VM。`worker_observation`四项测试记录真实异步成功、错误、取消及未poll，检查返回值保留和日志脱敏。
 

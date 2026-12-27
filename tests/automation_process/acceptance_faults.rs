@@ -175,13 +175,19 @@ async fn trial(
                 AcceptanceFault::FinalSafeMode => (value["status"] == "OUTCOME_UNKNOWN" && value["failure_code"] == "AUTOMATION_FENCE_CHANGED")
                     || (value["status"] == "DISPATCHING" && value["failure_code"].is_null()),
             };
-            let response = probe.get(format!("http://{address}/health/ready")).send().await?;
-            if recorded && response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
-                // A DISPATCHING snapshot alone is insufficient in SafeMode:
-                // the real acceptor must also no longer wait for quota and
-                // actual finish must release its routing lease normally.
-                let queue = queue_after_finish(f, automation).await?;
-                if queue["queue"]["lease_owner"].is_null() && queue["queue"]["lease_until"].is_null() { break; }
+            if recorded {
+                // finish commits the lease release before the controller marks
+                // itself unready. Probe the refusal only after that commit.
+                let queue = tokio::time::timeout_at(failure_deadline, queue_after_finish(f, automation))
+                    .await.context("Queue finish was not observed within the refusal deadline")??;
+                if queue["queue"].get("lease_owner") == Some(&Value::Null)
+                    && queue["queue"].get("lease_until") == Some(&Value::Null) {
+                    let response = tokio::time::timeout_at(failure_deadline,
+                        probe.get(format!("http://{address}/health/ready")).send())
+                        .await.context("Readiness probe exceeded the refusal deadline")??;
+                    ensure!(Instant::now() < failure_deadline, "Acceptance refusal observer ACK was late");
+                    if response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE { break; }
+                }
             }
             ensure!(Instant::now() < failure_deadline, "Acceptance refusal observer ACK was late");
             tokio::time::sleep(Duration::from_millis(20)).await;

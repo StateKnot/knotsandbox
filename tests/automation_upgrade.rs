@@ -380,9 +380,9 @@ async fn snapshot(owner: &PgPool, scopes: &[Scope]) -> anyhow::Result<Snapshot> 
     .fetch_one(owner)
     .await?;
     facts.insert("platform_configuration".to_owned(), config);
-    // Exclude only additive 0042/0045/0046/0047 relations. Every historical relation's
+    // Exclude only additive 0042/0045/0046/0047/0049 relations. Every historical relation's
     // RLS flags and complete policy rows remain in the exact comparison.
-    let rls: Value = sqlx::query_scalar("SELECT coalesce(jsonb_agg(to_jsonb(r) ORDER BY r.relname),'[]'::jsonb) FROM (SELECT c.relname,c.relrowsecurity,c.relforcerowsecurity,(SELECT jsonb_agg(to_jsonb(p) ORDER BY p.polname) FROM pg_policy p WHERE p.polrelid=c.oid) AS policies FROM pg_class c WHERE c.relnamespace='public'::regnamespace AND c.relkind IN('r','p') AND c.relname NOT IN('automation_notifications','launch_resource_contracts','quota_resource_receipts','launch_quota_bindings','quota_resource_legacy_baseline','launch_pod_resource_observations','launch_registration_legacy_baseline','node_image_reader_grants','node_image_reader_audit')) r").fetch_one(owner).await?;
+    let rls: Value = sqlx::query_scalar("SELECT coalesce(jsonb_agg(to_jsonb(r) ORDER BY r.relname),'[]'::jsonb) FROM (SELECT c.relname,c.relrowsecurity,c.relforcerowsecurity,(SELECT jsonb_agg(to_jsonb(p) ORDER BY p.polname) FROM pg_policy p WHERE p.polrelid=c.oid) AS policies FROM pg_class c WHERE c.relnamespace='public'::regnamespace AND c.relkind IN('r','p') AND c.relname NOT IN('automation_notifications','launch_resource_contracts','quota_resource_receipts','launch_quota_bindings','quota_resource_legacy_baseline','launch_pod_resource_observations','launch_registration_legacy_baseline','node_image_reader_grants','node_image_reader_audit','operation_dispatch_scan_positions')) r").fetch_one(owner).await?;
     facts.insert("existing_rls_policies".to_owned(), rls);
     // A trigger name alone is not its identity: append_only already protects
     // older tables. Match each new 0045/0046/0047 trigger by its exact relation and name.
@@ -444,6 +444,44 @@ async fn snapshot(owner: &PgPool, scopes: &[Scope]) -> anyhow::Result<Snapshot> 
     "#).fetch_one(owner).await?;
     facts.insert("existing_function_security".to_owned(), functions);
     Ok(facts)
+}
+
+async fn assert_dispatch_upgrade(owner: &PgPool) -> anyhow::Result<()> {
+    // Scheduling hints are owner-private even after the ordinary grant scripts.
+    let initial_positions: bool = sqlx::query_scalar(
+        r#"
+        SELECT array_agg(queue_role ORDER BY queue_role) =
+               ARRAY['BACKUP','FILE_TRANSFER','GATEWAY','TERMINATION','VOLUME','WORKER']::text[]
+           AND bool_and(after_eligible_at IS NULL AND after_operation_id IS NULL AND scan_until IS NULL)
+        FROM public.operation_dispatch_scan_positions
+        "#,
+    )
+    .fetch_one(owner)
+    .await?;
+    let private: bool = sqlx::query_scalar(
+        r#"
+        SELECT c.relowner = current_user::regrole AND f.proowner = c.relowner
+           AND f.prosecdef AND f.proconfig = ARRAY['search_path=pg_catalog']::text[]
+           AND NOT EXISTS (
+               SELECT FROM aclexplode(COALESCE(c.relacl, acldefault('r', c.relowner)))
+               WHERE grantee <> c.relowner
+           )
+           AND NOT EXISTS (
+               SELECT FROM aclexplode(COALESCE(f.proacl, acldefault('f', f.proowner)))
+               WHERE grantee <> f.proowner
+           )
+        FROM pg_class c, pg_proc f
+        WHERE c.oid = 'public.operation_dispatch_scan_positions'::regclass
+          AND f.oid = 'public.sandbox_claim_routed_operation(text,text)'::regprocedure
+        "#,
+    )
+    .fetch_one(owner)
+    .await?;
+    ensure!(
+        initial_positions && private,
+        "Invalid routed claim scheduling state or privileges"
+    );
+    Ok(())
 }
 
 async fn assert_resource_accounting_upgrade(
@@ -881,6 +919,7 @@ async fn upgrade_from_v41_preserves_historical_automation_and_rejects_invalid_so
         dispatch_hint_security,
         "Migration 44 dispatch hint must have an exact owner-only fixed-path trigger contract"
     );
+    assert_dispatch_upgrade(&owner).await?;
     assert_resource_accounting_upgrade(&owner, &scopes).await?;
     assert_pod_observation_upgrade(&owner, &scopes).await?;
     let installation = assert_operator_authorization_upgrade(&owner, &app, false).await?;
@@ -900,6 +939,7 @@ async fn upgrade_from_v41_preserves_historical_automation_and_rejects_invalid_so
             == all.iter().map(|m| m.version).collect::<Vec<_>>()
     );
     all_roles(&owner).await?;
+    assert_dispatch_upgrade(&owner).await?;
     ensure!(
         assert_operator_authorization_upgrade(&owner, &app, true).await? == installation,
         "Role installation must preserve the installation identity"

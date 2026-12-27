@@ -130,6 +130,154 @@ async fn no_hint(listener: &mut PgListener) -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "Requires fresh disposable TLS PostgreSQL and exact worker login"]
+async fn worker_claims_past_locked_pages_without_duplicates_and_revisits_head() -> anyhow::Result<()>
+{
+    use sandbox_platform::{domain::InstanceAction, engine::OperationEngine, model::StartRequest};
+
+    let _serial = support::serial().await;
+    let f = worker_fixture().await?;
+    let db = worker_database(&f, 3).await?;
+    let first = OperationEngine::new(db.clone(), "fair-first".into())?;
+    let second = OperationEngine::new(db.clone(), "fair-second".into())?;
+
+    let mut ids = Vec::new();
+    for key in ["head", "65", "66", "tail-a", "tail-b", "future"] {
+        ids.push(
+            f.create(&format!("dispatch-fair-{key}"))
+                .await
+                .map_err(api_failure)?
+                .body
+                .operation
+                .id,
+        );
+    }
+    let other = f
+        .create("dispatch-fair-stop-instance")
+        .await
+        .map_err(api_failure)?
+        .body
+        .resource;
+    let stop = f
+        .database
+        .lifecycle_action(
+            &f.actor,
+            other.id,
+            InstanceAction::Stop,
+            &StartRequest::default(),
+            "dispatch-fair-stop",
+            other.spec_version,
+            300,
+            86400,
+        )
+        .await
+        .map_err(api_failure)?
+        .body
+        .operation
+        .id;
+    // Older STOP, oldest CREATE, 63 locked intents, free #65/#66, another
+    // 128 locked intents, then the two free tail CREATEs. All dates tie within
+    // each group, so operation_id is the secondary ordering key.
+    let mut setup = f.owner_transaction().await?;
+    for (rows, hours) in [
+        (&[stop][..], -1_i32),
+        (&ids[..1], 0),
+        (&ids[1..3], 2),
+        (&ids[3..5], 4),
+    ] {
+        sqlx::query("UPDATE operations SET next_attempt_at=timestamptz '2000-01-01 00:00Z' + $2::integer * interval '1 hour' WHERE id=ANY($1)")
+            .bind(rows).bind(hours).execute(&mut *setup).await?;
+    }
+    sqlx::query("UPDATE operations SET next_attempt_at=now()+interval '1 day' WHERE id=$1")
+        .bind(ids[5])
+        .execute(&mut *setup)
+        .await?;
+    // Only the lock load is synthetic. The real dispatch trigger indexes these
+    // intents, and every operation we expect a worker to acquire came from the API.
+    let mut locked: Vec<Uuid> = sqlx::query_scalar(
+        "INSERT INTO operations(tenant_id, project_id, instance_id, workspace_id, kind,
+                                request, actor_principal_id, request_id, deadline, next_attempt_at)
+         SELECT o.tenant_id, o.project_id, o.instance_id, o.workspace_id, 'RENEW',
+                '{}'::jsonb, o.actor_principal_id, gen_random_uuid(), o.deadline,
+                timestamptz '2000-01-01 00:00Z' +
+                    CASE WHEN n <= 63 THEN interval '1 hour' ELSE interval '3 hours' END
+         FROM operations o CROSS JOIN generate_series(1,191) AS n WHERE o.id=$1
+         RETURNING id",
+    )
+    .bind(ids[0])
+    .fetch_all(&mut *setup)
+    .await?;
+    locked.push(ids[0]);
+    setup.commit().await?;
+    let mut holder = f.owner_transaction().await?;
+    let held: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM operations WHERE id=ANY($1) ORDER BY id FOR UPDATE")
+            .bind(&locked)
+            .fetch_all(&mut *holder)
+            .await?;
+    ensure!(
+        held.len() == 192,
+        "expected all 192 operation row locks before dispatch"
+    );
+
+    let (a, b) = tokio::try_join!(first.claim(), second.claim()).map_err(api_failure)?;
+    let mut claimed = [
+        a.context("first worker missed free operation beyond the locked head")?
+            .operation_id,
+        b.context("second worker missed free operation beyond the locked head")?
+            .operation_id,
+    ];
+    claimed.sort();
+    ids[1..3].sort();
+    ensure!(
+        claimed == ids[1..3],
+        "workers must independently lease #65 and #66"
+    );
+
+    let mut tail = Vec::new();
+    for _ in 0..8 {
+        if let Some(claim) = first.claim().await.map_err(api_failure)? {
+            tail.push(claim.operation_id);
+            if tail.len() == 2 {
+                break;
+            }
+        }
+    }
+    ids[3..5].sort();
+    ensure!(
+        tail == ids[3..5],
+        "successive claim rounds must reach both tail operations in order"
+    );
+    ensure!(
+        second.claim().await.map_err(api_failure)?.is_none(),
+        "locked, future or routed work was leased"
+    );
+    holder.commit().await?;
+    let oldest = second
+        .claim()
+        .await
+        .map_err(api_failure)?
+        .context("unlocked head missing")?;
+    ensure!(
+        oldest.operation_id == ids[0],
+        "released head must be the next claim"
+    );
+    let mut evidence = f.owner_transaction().await?;
+    let untouched: i64 = sqlx::query_scalar("SELECT count(*) FROM operations WHERE id=ANY($1) AND status='QUEUED' AND attempts=0 AND lease_owner IS NULL")
+        .bind([ids[5], stop].as_slice()).fetch_one(&mut *evidence).await?;
+    ensure!(
+        untouched == 2,
+        "future CREATE and due termination STOP must remain queued"
+    );
+    evidence.commit().await?;
+    defer_fixture_intents(&f).await?;
+    db.pool.close().await;
+    f.database.pool.close().await;
+    f.owner.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "Requires disposable TLS PostgreSQL and explicit TEST_WORKER_DATABASE_URL"]
 async fn dispatch_hints_follow_commit_and_never_authorize_or_expose_work() -> anyhow::Result<()> {
     let _serial = support::serial().await;
