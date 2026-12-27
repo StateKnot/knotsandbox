@@ -109,6 +109,371 @@ async fn value(response: axum::response::Response) -> anyhow::Result<Value> {
     )?)
 }
 
+fn policy_request(
+    path: &str,
+    token: &str,
+    tenant: Uuid,
+    version: i64,
+    key: &str,
+    body: &Value,
+) -> anyhow::Result<Request<Body>> {
+    Ok(Request::builder()
+        .method("PUT")
+        .uri(path)
+        .header("authorization", format!("Bearer {token}"))
+        .header("x-tenant-id", tenant.to_string())
+        .header("if-match", format!("\"{version}\""))
+        .header("idempotency-key", key)
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::to_vec(body)?))?)
+}
+
+#[tokio::test]
+#[ignore = "requires disposable normally migrated TLS PostgreSQL"]
+async fn idle_policy_write_requires_bounded_delegation_and_replays_one_version()
+-> anyhow::Result<()> {
+    let _scope = support::serial().await;
+    let f = Fixture::new(10).await?;
+    let instance = f
+        .create("idle-mutate")
+        .await
+        .map_err(api_failure)?
+        .body
+        .resource;
+    let id = instance.id;
+    let tenant = f.actor.tenant_id;
+    f.seed_observed_state(id, "RUNNING").await?;
+    let mut tx = f.owner_transaction().await?;
+    sqlx::query("INSERT INTO grants(tenant_id,project_id,principal_id,action) VALUES($1,$2,$3,'automations:write')")
+        .bind(tenant).bind(instance.project_id).bind(f.actor.principal_id).execute(&mut *tx).await?;
+    tx.commit().await?;
+    let (app, token, _jwks) = app(&f).await?;
+    let path = format!("/v1/instances/{id}/idle-policy");
+    let version = instance.spec_version;
+    let enable = json!({"action":"ENABLE","timeout_seconds":60,"confirm_task_vm_stop":true,
+        "delegation_expires_at":instance.compute_lease_expires_at});
+    let put = |v, key: &str, body: &Value| policy_request(&path, &token, tenant, v, key, body);
+    let response = app
+        .clone()
+        .oneshot(put(version, "idle-enable", &enable)?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()["x-instance-etag"],
+        format!("\"{}\"", version + 1)
+    );
+    let receipt = value(response).await?;
+    assert_eq!(receipt["configuration"]["mode"], "ENABLED");
+    let replay = app
+        .clone()
+        .oneshot(put(version, "idle-enable", &enable)?)
+        .await?;
+    assert_eq!(replay.status(), StatusCode::OK);
+    assert_eq!(value(replay).await?, receipt);
+    let current = value(app.clone().oneshot(request(&path, &token, tenant)?).await?).await?;
+    assert_eq!(current["configuration"], receipt["configuration"]);
+    assert_eq!(current["idle_timeout_seconds"], "60");
+    let pause = json!({"action":"PAUSE"});
+    let conflict = app
+        .clone()
+        .oneshot(put(version, "idle-enable", &pause)?)
+        .await?;
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    let stale = app
+        .clone()
+        .oneshot(put(version, "idle-other", &enable)?)
+        .await?;
+    assert_eq!(stale.status(), StatusCode::PRECONDITION_FAILED);
+    let until = instance.compute_lease_expires_at - chrono::Duration::seconds(30);
+    let protect = json!({"action":"PROTECT","until":until});
+    let (first, second) = tokio::join!(
+        app.clone()
+            .oneshot(put(version + 1, "idle-protect", &protect)?),
+        app.clone()
+            .oneshot(put(version + 1, "idle-protect", &protect)?)
+    );
+    let first = first?;
+    assert_eq!(first.status(), StatusCode::OK);
+    let protected = value(first).await?;
+    assert_eq!(protected, value(second?).await?);
+    assert_eq!(protected["configuration"]["protected_until"], json!(until));
+    let shortened = json!({"action":"PROTECT","until":until-chrono::Duration::seconds(10)});
+    let denied = app
+        .clone()
+        .oneshot(put(version + 2, "shorten", &shortened)?)
+        .await?;
+    assert_eq!(denied.status(), StatusCode::CONFLICT);
+    for (offset, key, body, mode) in [
+        (2, "idle-pause", pause, "PAUSED"),
+        (3, "idle-resume", enable.clone(), "ENABLED"),
+        (4, "idle-exempt", json!({"action":"EXEMPT"}), "EXEMPT"),
+        (5, "idle-revoke", json!({"action":"REVOKE"}), "REVOKED"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(put(version + offset, key, &body)?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let current = value(app.clone().oneshot(request(&path, &token, tenant)?).await?).await?;
+        assert_eq!(current["configuration"]["mode"], mode);
+        assert_eq!(current["configuration"]["protected_until"], json!(until));
+        if mode != "ENABLED" {
+            assert_eq!(current["idle_status"], "DISABLED");
+            assert_eq!(current["idle_timeout_seconds"], Value::Null);
+        }
+    }
+    let replay = app
+        .clone()
+        .oneshot(put(version, "idle-enable", &enable)?)
+        .await?;
+    assert_eq!(value(replay).await?, receipt);
+    let latest = value(app.clone().oneshot(request(&path, &token, tenant)?).await?).await?;
+    assert_eq!(latest["configuration"]["mode"], "REVOKED");
+    let renewed = app
+        .clone()
+        .oneshot(put(version + 6, "idle-new-delegation", &enable)?)
+        .await?;
+    assert_eq!(renewed.status(), StatusCode::OK);
+    f.bind_client_id("idle-test-rotated").await?;
+    f.bind_client_id("resource-accounting-test").await?;
+    let rotated = value(app.oneshot(request(&path, &token, tenant)?).await?).await?;
+    assert_eq!(rotated["configuration"]["authorized"], false);
+    assert_eq!(rotated["idle_status"], "DISABLED");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires disposable TLS PostgreSQL, worker role and generated Node SDK"]
+async fn delegated_idle_stop_checks_live_authority_after_event_wait_and_tracks_real_deadlines()
+-> anyhow::Result<()> {
+    use sandbox_platform::db::Database;
+    let _scope = support::serial().await;
+    let f = Fixture::new(10).await?;
+    let tenant = f.actor.tenant_id;
+    let worker_url = url::Url::parse(&std::env::var("TEST_WORKER_DATABASE_URL")?)?;
+    let app_url = url::Url::parse(&std::env::var("TEST_DATABASE_URL")?)?;
+    ensure!(
+        worker_url.path().ends_with("_test")
+            && worker_url.path() == app_url.path()
+            && worker_url.host_str() == app_url.host_str()
+            && worker_url.port_or_known_default() == app_url.port_or_known_default()
+            && worker_url.username() == "sandbox_worker"
+    );
+    sqlx::raw_sql(include_str!("../scripts/sql/worker-role.sql"))
+        .execute(&f.owner)
+        .await?;
+    let worker = Database::connect(worker_url.as_str(), 4).await?;
+    worker.verify_runtime_role().await?;
+    let instance = f
+        .create("idle-delegated")
+        .await
+        .map_err(api_failure)?
+        .body
+        .resource;
+    let id = instance.id;
+    f.seed_observed_state(id, "RUNNING").await?;
+    let mut tx = f.owner_transaction().await?;
+    sqlx::query("UPDATE instances SET idle_since=clock_timestamp()-interval '1 hour' WHERE tenant_id=$1 AND id=$2")
+        .bind(tenant).bind(id).execute(&mut *tx).await?;
+    tx.commit().await?;
+    let (app, token, _jwks) = app(&f).await?;
+    let path = format!("/v1/instances/{id}/idle-policy");
+    let enable = json!({"action":"ENABLE","timeout_seconds":1,"confirm_task_vm_stop":true,"delegation_expires_at":instance.compute_lease_expires_at});
+    let put = |v, key: &str, body: &Value| policy_request(&path, &token, tenant, v, key, body);
+    let version = instance.spec_version;
+    let unauthorized = app
+        .clone()
+        .oneshot(put(version, "idle-live", &enable)?)
+        .await?;
+    assert_eq!(unauthorized.status(), StatusCode::FORBIDDEN);
+    let mut tx = f.owner_transaction().await?;
+    sqlx::query("INSERT INTO grants(tenant_id,project_id,principal_id,action) SELECT $1,$2,$3,unnest(ARRAY['automations:write','audit:read'])")
+        .bind(tenant).bind(instance.project_id).bind(f.actor.principal_id).execute(&mut *tx).await?;
+    sqlx::query("UPDATE grants SET expires_at=clock_timestamp()+interval '1 minute' WHERE tenant_id=$1 AND action='instances:hard_stop'")
+        .bind(tenant).execute(&mut *tx).await?;
+    tx.commit().await?;
+    let too_long = app
+        .clone()
+        .oneshot(put(version, "idle-live", &enable)?)
+        .await?;
+    assert_eq!(too_long.status(), StatusCode::FORBIDDEN);
+    let mut tx = f.owner_transaction().await?;
+    sqlx::query(
+        "UPDATE grants SET expires_at=NULL WHERE tenant_id=$1 AND action='instances:hard_stop'",
+    )
+    .bind(tenant)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    for bad in [
+        json!({"timeout_seconds":0}),
+        json!({"confirm_task_vm_stop":false}),
+        json!({"delegation_expires_at":instance.compute_lease_expires_at+chrono::Duration::seconds(1)}),
+    ] {
+        let mut invalid = enable.clone();
+        invalid
+            .as_object_mut()
+            .context("enable body")?
+            .extend(bad.as_object().context("invalid changes")?.clone());
+        assert_eq!(
+            app.clone()
+                .oneshot(put(version, "idle-live", &invalid)?)
+                .await?
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let serving = app.clone();
+    let _server = Server(tokio::spawn(async move {
+        assert!(axum::serve(listener, serving).await.is_ok());
+    }));
+    run_sdk(
+        &json!({"baseUrl":format!("http://{address}"),"tenantId":tenant,"token":token,
+        "instanceId":id,"phase":"IDLE_WRITE","enable":enable}),
+    )
+    .await?;
+    let read =
+        || async { value(app.clone().oneshot(request(&path, &token, tenant)?).await?).await };
+    let snapshot = read().await?;
+    assert_eq!(
+        snapshot["idle_since"],
+        snapshot["configuration"]["enabled_at"]
+    );
+    let mut lock = f.owner_transaction().await?;
+    sqlx::query("LOCK TABLE domain_events IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await?;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    ensure!(
+        worker
+            .due_instances()
+            .await
+            .map_err(api_failure)?
+            .contains(&(tenant, id))
+    );
+    let db = worker.clone();
+    let stopping = tokio::spawn(async move { db.accept_due_stop(tenant, id).await });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let waiting:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE usename=current_user AND wait_event_type='Lock' AND query LIKE 'INSERT INTO domain_events%')")
+            .fetch_one(&worker.pool).await?;
+        if waiting {
+            break;
+        }
+        ensure!(
+            tokio::time::Instant::now() < deadline,
+            "idle acceptance did not reach the event insert"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    sqlx::query(
+        "UPDATE grants SET enabled=false WHERE tenant_id=$1 AND action='instances:hard_stop'",
+    )
+    .bind(tenant)
+    .execute(&mut *lock)
+    .await?;
+    lock.commit().await?;
+    assert!(stopping.await?.map_err(api_failure)?.is_none());
+    assert_eq!(read().await?["configuration"]["authorized"], false);
+    assert_eq!(
+        app.clone()
+            .oneshot(put(version, "idle-live", &enable)?)
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let mut tx = f.owner_transaction().await?;
+    sqlx::query(
+        "UPDATE grants SET enabled=true WHERE tenant_id=$1 AND action='instances:hard_stop'",
+    )
+    .bind(tenant)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    assert_eq!(read().await?["configuration"]["authorized"], false);
+    assert!(
+        worker
+            .accept_due_stop(tenant, id)
+            .await
+            .map_err(api_failure)?
+            .is_none()
+    );
+    let again = app
+        .clone()
+        .oneshot(put(version + 1, "idle-again", &enable)?)
+        .await?;
+    assert_eq!(again.status(), StatusCode::OK);
+    let until = Utc::now() + chrono::Duration::seconds(3);
+    let protect = json!({"action":"PROTECT","until":until});
+    assert_eq!(
+        app.clone()
+            .oneshot(put(version + 2, "idle-hold", &protect)?)
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    let clock = read().await?;
+    assert_eq!(
+        clock["idle_deadline"],
+        clock["configuration"]["protected_until"]
+    );
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(
+        worker
+            .accept_due_stop(tenant, id)
+            .await
+            .map_err(api_failure)?
+            .is_none()
+    );
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let mut tx = f.owner_transaction().await?;
+    sqlx::query("UPDATE platform_configuration SET safe_mode=true WHERE singleton")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let safe = read().await?;
+    let mut tx = f.owner_transaction().await?;
+    sqlx::query("UPDATE platform_configuration SET safe_mode=false WHERE singleton")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    assert_eq!(safe["due_stop_reason"], Value::Null);
+    assert_eq!(read().await?["due_stop_reason"], "IDLE");
+    assert!(
+        worker
+            .accept_due_stop(tenant, id)
+            .await
+            .map_err(api_failure)?
+            .is_some()
+    );
+    assert!(
+        worker
+            .accept_due_stop(tenant, id)
+            .await
+            .map_err(api_failure)?
+            .is_none()
+    );
+    let stopped = f
+        .database
+        .get_instance(&f.actor, id)
+        .await
+        .map_err(api_failure)?;
+    assert_eq!(stopped.stop_reason.as_deref(), Some("IDLE"));
+    let audit_path = format!(
+        "/v1/audit-records?project_id={}&instance_id={id}",
+        instance.project_id
+    );
+    let audit = value(app.oneshot(request(&audit_path, &token, tenant)?).await?).await?;
+    let items = audit["items"].as_array().context("audit items")?;
+    let count = |name: &str| items.iter().filter(|item| item["action"] == name).count();
+    assert_eq!(count("instances:idle_policy"), 3);
+    assert_eq!(count("instances:idle_stop"), 1);
+    worker.pool.close().await;
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires disposable normally migrated TLS PostgreSQL and generated Node SDK"]
 async fn idle_policy_reports_disabled_and_protected_clocks_without_renewing_activity()

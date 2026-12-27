@@ -48,6 +48,26 @@ def schema_validator(name):
 
 
 class ApiContract(unittest.TestCase):
+    def test_idle_writes_need_confirmation_a_version_and_an_idempotency_key(self):
+        route = DOCUMENT["paths"]["/v1/instances/{id}/idle-policy"]
+        self.assertIn("X-Instance-ETag", route["get"]["responses"]["200"]["headers"])
+        put = route["put"]
+        self.assertEqual({p["$ref"].split("/")[-1] for p in put["parameters"]},
+                         {"IfMatch", "IdempotencyKey"})
+        validator = schema_validator("IdlePolicyChange")
+        expiry = "2026-11-01T01:00:00Z"
+        enable = dict(action="ENABLE", timeout_seconds=600, confirm_task_vm_stop=True,
+                      delegation_expires_at=expiry)
+        validator.validate(enable)
+        for action in ("PAUSE", "REVOKE", "EXEMPT"):
+            validator.validate(dict(action=action))
+            self.assertFalse(validator.is_valid(dict(enable, action=action)))
+        validator.validate(dict(action="PROTECT", until=expiry))
+        for bad in (dict(action="PROTECT"), dict(enable, confirm_task_vm_stop=False),
+                    dict(enable, timeout_seconds=0), dict(enable, timeout_seconds=86401),
+                    dict(enable, delegation_expires_at="tomorrow"), dict(enable, principal_id="x")):
+            self.assertFalse(validator.is_valid(bad))
+
     def test_idle_snapshot_requires_explicit_nulls_and_never_exposes_activity_ids(self):
         route = DOCUMENT["paths"]["/v1/instances/{id}/idle-policy"]
         response = route["get"]["responses"]["200"]["content"]["application/json"]

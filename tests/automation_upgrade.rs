@@ -380,9 +380,9 @@ async fn snapshot(owner: &PgPool, scopes: &[Scope]) -> anyhow::Result<Snapshot> 
     .fetch_one(owner)
     .await?;
     facts.insert("platform_configuration".to_owned(), config);
-    // Exclude only additive 0042/0045/0046/0047/0049 relations. Every historical relation's
+    // Exclude only additive 0042/0045/0046/0047/0049/0050 relations. Every historical relation's
     // RLS flags and complete policy rows remain in the exact comparison.
-    let rls: Value = sqlx::query_scalar("SELECT coalesce(jsonb_agg(to_jsonb(r) ORDER BY r.relname),'[]'::jsonb) FROM (SELECT c.relname,c.relrowsecurity,c.relforcerowsecurity,(SELECT jsonb_agg(to_jsonb(p) ORDER BY p.polname) FROM pg_policy p WHERE p.polrelid=c.oid) AS policies FROM pg_class c WHERE c.relnamespace='public'::regnamespace AND c.relkind IN('r','p') AND c.relname NOT IN('automation_notifications','launch_resource_contracts','quota_resource_receipts','launch_quota_bindings','quota_resource_legacy_baseline','launch_pod_resource_observations','launch_registration_legacy_baseline','node_image_reader_grants','node_image_reader_audit','operation_dispatch_scan_positions')) r").fetch_one(owner).await?;
+    let rls: Value = sqlx::query_scalar("SELECT coalesce(jsonb_agg(to_jsonb(r) ORDER BY r.relname),'[]'::jsonb) FROM (SELECT c.relname,c.relrowsecurity,c.relforcerowsecurity,(SELECT jsonb_agg(to_jsonb(p) ORDER BY p.polname) FROM pg_policy p WHERE p.polrelid=c.oid) AS policies FROM pg_class c WHERE c.relnamespace='public'::regnamespace AND c.relkind IN('r','p') AND c.relname NOT IN('automation_notifications','launch_resource_contracts','quota_resource_receipts','launch_quota_bindings','quota_resource_legacy_baseline','launch_pod_resource_observations','launch_registration_legacy_baseline','node_image_reader_grants','node_image_reader_audit','operation_dispatch_scan_positions','instance_idle_policies')) r").fetch_one(owner).await?;
     facts.insert("existing_rls_policies".to_owned(), rls);
     // A trigger name alone is not its identity: append_only already protects
     // older tables. Match each new 0045/0046/0047 trigger by its exact relation and name.
@@ -439,11 +439,61 @@ async fn snapshot(owner: &PgPool, scopes: &[Scope]) -> anyhow::Result<Snapshot> 
               'public.sandbox_grant_node_image_reader(uuid,uuid,uuid,text,text,text,timestamptz,text)',
               'public.sandbox_revoke_node_image_reader(uuid,uuid,uuid,text)',
               'public.sandbox_node_image_access(text,text,text,bigint)',
-              'public.sandbox_node_image_binding(text,text,text,bigint,uuid)'
+              'public.sandbox_node_image_binding(text,text,text,bigint,uuid)',
+              'public.sandbox_idle_grant_versions(uuid,uuid,uuid,timestamptz)',
+              'public.sandbox_idle_authorized(uuid,uuid)'
             ]::text[]) added(signature) WHERE f.oid=to_regprocedure(added.signature))) r
     "#).fetch_one(owner).await?;
     facts.insert("existing_function_security".to_owned(), functions);
     Ok(facts)
+}
+
+async fn assert_idle_policy_upgrade(owner: &PgPool, installed: bool) -> anyhow::Result<()> {
+    // Check the additive objects separately. The existing timer function and
+    // trigger remain in the historical security comparison.
+    let isolated: bool=sqlx::query_scalar(r#"
+        SELECT c.relowner=current_user::regrole AND c.relrowsecurity AND c.relforcerowsecurity
+          AND (SELECT count(*) FROM pg_policy WHERE polrelid=c.oid)=1
+          AND EXISTS(SELECT 1 FROM pg_policy p WHERE p.polrelid=c.oid
+            AND p.polname='tenant_isolation' AND p.polcmd='*' AND p.polroles=ARRAY[0::oid]
+            AND replace(replace(pg_get_expr(p.polqual,p.polrelid),'public.',''),' ','')='(tenant_id=sandbox_current_tenant_id())'
+            AND replace(replace(pg_get_expr(p.polwithcheck,p.polrelid),'public.',''),' ','')='(tenant_id=sandbox_current_tenant_id())')
+          AND NOT EXISTS(SELECT 1 FROM aclexplode(coalesce(c.relacl,acldefault('r',c.relowner))) x WHERE x.grantee=0)
+          AND NOT EXISTS(SELECT 1 FROM pg_roles r WHERE r.rolname IN
+              ('sandbox_app','sandbox_worker','sandbox_admission','sandbox_gateway','sandbox_termination',
+               'sandbox_fencing','sandbox_volume_deleter','sandbox_backup','sandbox_automation','sandbox_browser') AND r.oid<>c.relowner
+            AND (has_table_privilege(r.oid,c.oid,'DELETE,TRUNCATE,TRIGGER,REFERENCES')
+              OR has_any_column_privilege(r.oid,c.oid,'INSERT,UPDATE')<>($1 AND r.rolname='sandbox_app')
+              OR has_any_column_privilege(r.oid,c.oid,'SELECT')<>($1 AND r.rolname IN ('sandbox_app','sandbox_worker'))
+              OR (r.rolname='sandbox_worker' AND EXISTS(SELECT 1 FROM pg_attribute a
+                    WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped
+                      AND has_column_privilege(r.oid,c.oid,a.attnum,'SELECT')<>
+                       ($1 AND a.attname IN ('tenant_id','project_id','instance_id','generation','version',
+                         'mode','timeout_seconds','enabled_at','delegation_expires_at','protected_until'))))))
+        FROM pg_class c WHERE c.oid='public.instance_idle_policies'::regclass
+    "#).bind(installed).fetch_one(owner).await?;
+    ensure!(
+        isolated,
+        "Idle delegations require tenant RLS and exact role separation"
+    );
+    let functions:bool=sqlx::query_scalar(r#"
+        SELECT count(*)=2 AND bool_and(f.proowner=current_user::regrole
+          AND f.proconfig=ARRAY['search_path=pg_catalog']::text[] AND f.prosecdef=expected.definer
+          AND NOT EXISTS(SELECT 1 FROM aclexplode(coalesce(f.proacl,acldefault('f',f.proowner))) x WHERE x.grantee=0)
+          AND NOT EXISTS(SELECT 1 FROM pg_roles r WHERE r.rolname IN
+              ('sandbox_app','sandbox_worker','sandbox_admission','sandbox_gateway','sandbox_termination',
+               'sandbox_fencing','sandbox_volume_deleter','sandbox_backup','sandbox_automation','sandbox_browser') AND r.oid<>f.proowner
+            AND has_function_privilege(r.oid,f.oid,'EXECUTE') <>
+               ($1 AND (r.rolname='sandbox_app' OR (expected.definer AND r.rolname='sandbox_worker')))))
+        FROM (VALUES ('public.sandbox_idle_grant_versions(uuid,uuid,uuid,timestamptz)',false),
+                     ('public.sandbox_idle_authorized(uuid,uuid)',true)) expected(signature,definer)
+        JOIN pg_proc f ON f.oid=to_regprocedure(expected.signature)
+    "#).bind(installed).fetch_one(owner).await?;
+    ensure!(
+        functions,
+        "Idle-policy helper execution must be restricted to the intended roles"
+    );
+    Ok(())
 }
 
 async fn assert_dispatch_upgrade(owner: &PgPool) -> anyhow::Result<()> {
@@ -920,6 +970,7 @@ async fn upgrade_from_v41_preserves_historical_automation_and_rejects_invalid_so
         "Migration 44 dispatch hint must have an exact owner-only fixed-path trigger contract"
     );
     assert_dispatch_upgrade(&owner).await?;
+    assert_idle_policy_upgrade(&owner, false).await?;
     assert_resource_accounting_upgrade(&owner, &scopes).await?;
     assert_pod_observation_upgrade(&owner, &scopes).await?;
     let installation = assert_operator_authorization_upgrade(&owner, &app, false).await?;
@@ -940,6 +991,7 @@ async fn upgrade_from_v41_preserves_historical_automation_and_rejects_invalid_so
     );
     all_roles(&owner).await?;
     assert_dispatch_upgrade(&owner).await?;
+    assert_idle_policy_upgrade(&owner, true).await?;
     ensure!(
         assert_operator_authorization_upgrade(&owner, &app, true).await? == installation,
         "Role installation must preserve the installation identity"
@@ -1145,6 +1197,7 @@ async fn upgrade_from_v41_preserves_historical_automation_and_rejects_invalid_so
     let notification_before = notification_snapshot(&owner, &scopes).await?;
     all.run(&owner).await?;
     all_roles(&owner).await?;
+    assert_idle_policy_upgrade(&owner, true).await?;
     ensure!(
         assert_operator_authorization_upgrade(&owner, &app, true).await? == installation,
         "Migration/role replay must preserve installation identity and must not preauthorize readers"

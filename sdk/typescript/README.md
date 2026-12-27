@@ -96,8 +96,8 @@ Unit tests include a real local HTTP redirect, replay after a simulated lost com
 
 ### Inspect idle stopping
 
-Use the instance's project grant `instances:read`. This endpoint only reports
-the current policy. Polling leaves the activity clock and compute lease unchanged.
+Use the instance's project grant `instances:read`. GET reports the current
+policy. Polling leaves the activity clock and compute lease unchanged.
 
 ```ts
 const result = await client.GET('/v1/instances/{id}/idle-policy', {
@@ -113,6 +113,47 @@ An occupied slot, missing activity evidence or pending startup protects against
 idle stopping. Compute lease expiry can still trigger `LEASE_EXPIRED` and takes
 priority over `IDLE`. The worker rechecks under lock. Use the instance and its
 operation for stop progress and the resource ledger for actual quota release.
+
+### Change idle stopping on a task VM
+
+Use migration 0050 and apply the current API and worker role scripts before
+serving traffic. Upgrade timer workers before enabling the first policy. An old
+worker only sees the compute lease on managed instances. Revoke the policies
+before a worker downgrade. Do not edit earlier migrations or legacy clock fields.
+
+An idle stop terminates **the whole VM**, including any background jobs started
+inside the guest. Only use ENABLE for tasks whose owner has explicitly accepted
+that outcome. Use EXEMPT for persistent services. The caller needs
+`instances:read` and `automations:write`. ENABLE also needs `instances:stop`
+and `instances:hard_stop` covering the full delegation. PAUSE, EXEMPT and
+PROTECT require `instances:renew` in addition to the two base grants.
+
+```ts
+// Save the key, original X-Instance-ETag from GET and body in the job before sending.
+const change = await client.PUT('/v1/instances/{id}/idle-policy', {
+  params: {
+    header: { 'X-Tenant-ID': tenantId, 'If-Match': job.originalInstanceETag,
+              'Idempotency-Key': job.idleChangeKey },
+    path: { id: instanceId },
+  },
+  body: job.confirmedIdleChange, // IdlePolicyChange
+});
+if (!change.data) throw new Error(`Idle change failed (${change.response.status})`);
+```
+
+| Action | Additional fields and effects |
+| --- | --- |
+| ENABLE | Send integer `timeout_seconds` (1–86400), RFC 3339 `delegation_expires_at` and `confirm_task_vm_stop: true`. A full window must fit strictly before expiry, within the current compute lease and 24 hours. Counting starts no earlier than activation. |
+| PROTECT | Send RFC 3339 `until`. Protection can only extend, up to delegation expiry. It delays idle stopping without extending compute TTL. |
+| PAUSE | Keep the timeout and drop delegated authority. Send a fresh ENABLE to resume. |
+| EXEMPT / REVOKE | Remove the timeout and delegation. The returned mode records the choice. Existing protection survives all changes within the generation. |
+
+After a timeout, repeat the same body, key and original ETag. A replay returns
+the original receipt for seven days. GET shows the current decision. On 412,
+read the latest version before proposing a new change. On 410 reconcile the
+expired receipt. A changed launch generation, lost authority or service client
+rotation invalidates the delegation. A restored grant needs a fresh ENABLE.
+Safe mode suppresses delegated idle stopping. Compute TTL remains independent.
 
 ### Resource accounting
 

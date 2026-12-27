@@ -464,6 +464,7 @@ paths:
         '200':
           description: Current idle policy and decision at the database evaluation time
           headers:
+            X-Instance-ETag: { "$ref": "#/components/headers/InstanceETag" }
             X-Request-ID: { "$ref": "#/components/headers/RequestId" }
             Cache-Control: { "$ref": "#/components/headers/NoStore" }
             X-Content-Type-Options: { "$ref": "#/components/headers/NoSniff" }
@@ -474,6 +475,56 @@ paths:
         '401': { "$ref": "#/components/responses/Unauthenticated" }
         '403': { "$ref": "#/components/responses/Forbidden" }
         '404': { "$ref": "#/components/responses/NotFound" }
+        '503': { "$ref": "#/components/responses/Unavailable" }
+        default: { "$ref": "#/components/responses/Problem" }
+    put:
+      tags: [Instances]
+      operationId: changeInstanceIdlePolicy
+      summary: Change idle stopping for the current VM generation
+      description: |
+        Requires instances:read and automations:write. ENABLE also requires
+        instances:stop and instances:hard_stop through delegation_expires_at.
+        The explicit confirmation accepts whole-VM termination including guest
+        background work. Use only for task VMs, never persistent port services.
+        The instance must be stably running. The delegation must fit a full idle
+        window and expire within 24 hours and the current compute lease.
+        PAUSE, EXEMPT and PROTECT also require instances:renew. PAUSE keeps the
+        timeout and drops authority. REVOKE and EXEMPT remove both. To resume,
+        send a fresh ENABLE. PROTECT extends protection within a live delegation.
+        A policy change never shortens protection or extends the compute lease.
+        Use the X-Instance-ETag from GET as If-Match. Replay the same key,
+        original version and body to recover the original seven-day receipt.
+        Check GET for the current state after replay.
+      parameters:
+      - "$ref": "#/components/parameters/IdempotencyKey"
+      - "$ref": "#/components/parameters/IfMatch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { "$ref": "#/components/schemas/IdlePolicyChange" }
+      responses:
+        '200':
+          description: Transaction committed or original receipt replayed after authorization
+          headers:
+            X-Instance-ETag: { "$ref": "#/components/headers/InstanceETag" }
+            X-Request-ID: { "$ref": "#/components/headers/RequestId" }
+            Cache-Control: { "$ref": "#/components/headers/NoStore" }
+            X-Content-Type-Options: { "$ref": "#/components/headers/NoSniff" }
+          content:
+            application/json:
+              schema: { "$ref": "#/components/schemas/IdlePolicyReceipt" }
+        '400': { "$ref": "#/components/responses/BadRequest" }
+        '401': { "$ref": "#/components/responses/Unauthenticated" }
+        '403': { "$ref": "#/components/responses/Forbidden" }
+        '404': { "$ref": "#/components/responses/NotFound" }
+        '409': { "$ref": "#/components/responses/Problem" }
+        '410': { "$ref": "#/components/responses/Problem" }
+        '412': { "$ref": "#/components/responses/VersionMismatch" }
+        '413': { "$ref": "#/components/responses/Problem" }
+        '415': { "$ref": "#/components/responses/Problem" }
+        '422': { "$ref": "#/components/responses/Problem" }
+        '428': { "$ref": "#/components/responses/PreconditionRequired" }
         '503': { "$ref": "#/components/responses/Unavailable" }
         default: { "$ref": "#/components/responses/Problem" }
   "/v1/instances/{id}/resource-accounting":
@@ -3882,8 +3933,7 @@ components:
         type: string
         pattern: ^"[1-9][0-9]*"$
     InstanceETag:
-      description: Strong quoted instance.spec_version after execution acceptance
-        or cancellation.
+      description: Strong quoted instance.spec_version at observation or on the original mutation receipt.
       schema:
         type: string
         pattern: ^"[1-9][0-9]*"$
@@ -4279,6 +4329,53 @@ components:
           - string
           - 'null'
           format: uuid
+    IdlePolicyChange:
+      oneOf:
+      - type: object
+        additionalProperties: false
+        required: [action, timeout_seconds, delegation_expires_at, confirm_task_vm_stop]
+        properties:
+          action: { type: string, const: ENABLE }
+          timeout_seconds: { type: integer, minimum: 1, maximum: 86400 }
+          delegation_expires_at: { type: string, format: date-time }
+          confirm_task_vm_stop: { type: boolean, const: true }
+      - type: object
+        additionalProperties: false
+        required: [action, until]
+        properties:
+          action: { type: string, const: PROTECT }
+          until: { type: string, format: date-time }
+      - type: object
+        additionalProperties: false
+        required: [action]
+        properties:
+          action: { type: string, enum: [PAUSE, REVOKE, EXEMPT] }
+    IdleConfiguration:
+      type: object
+      additionalProperties: false
+      required: [version, generation, mode, timeout_seconds, enabled_at, protected_until, delegation_expires_at, authorized]
+      properties:
+        version:
+          description: Instance specification version at the time of this policy write.
+          type: string
+          pattern: '^[1-9][0-9]{0,18}$'
+        generation: { type: string, pattern: '^[1-9][0-9]{0,18}$' }
+        mode: { type: string, enum: [ENABLED, PAUSED, REVOKED, EXEMPT] }
+        timeout_seconds: { type: [integer, 'null'], minimum: 1, maximum: 86400 }
+        enabled_at: { type: [string, 'null'], format: date-time }
+        protected_until: { type: [string, 'null'], format: date-time }
+        delegation_expires_at: { type: [string, 'null'], format: date-time }
+        authorized:
+          description: Delegation was live for this generation at the time of this response or original receipt.
+          type: boolean
+    IdlePolicyReceipt:
+      type: object
+      additionalProperties: false
+      required: [instance_id, configuration, idempotency_expires_at]
+      properties:
+        instance_id: { type: string, format: uuid }
+        configuration: { "$ref": "#/components/schemas/IdleConfiguration" }
+        idempotency_expires_at: { type: string, format: date-time }
     IdlePolicySnapshot:
       type: object
       additionalProperties: false
@@ -4287,6 +4384,9 @@ components:
       properties:
         instance_id: { type: string, format: uuid }
         evaluated_at: { type: string, format: date-time }
+        configuration:
+          description: Most recent explicit instance policy. Absent until first configured. Check authorized before interpreting ENABLED.
+          "$ref": "#/components/schemas/IdleConfiguration"
         compute_lease_expires_at: { type: string, format: date-time }
         idle_timeout_seconds:
           description: Positive whole seconds as a decimal string. Null disables idle stopping by default.
@@ -4297,11 +4397,11 @@ components:
           type: [string, 'null']
           format: date-time
         idle_since:
-          description: Recorded idle clock origin. Only COUNTING and ELAPSED use it to decide a stop.
+          description: Confirmed idle origin, no earlier than activation. Only COUNTING and ELAPSED use it to decide a stop.
           type: [string, 'null']
           format: date-time
         idle_deadline:
-          description: Idle clock origin plus timeout when eligible to count. Compute lease expiry is independent.
+          description: Idle origin plus timeout, delayed to protected_until when later. Delegation and lease expiry are independent.
           type: [string, 'null']
           format: date-time
         idle_status:

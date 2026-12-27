@@ -118,7 +118,10 @@ pub fn router_with_automations(
             get(get_instance).delete(delete_instance),
         )
         .route("/v1/instances/{id}/details", get(get_instance_details))
-        .route("/v1/instances/{id}/idle-policy", get(get_idle_policy))
+        .route(
+            "/v1/instances/{id}/idle-policy",
+            get(get_idle_policy).put(set_idle_policy),
+        )
         .route(
             "/v1/instances/{id}/resource-accounting",
             get(get_resource_accounting),
@@ -813,7 +816,41 @@ async fn get_idle_policy(
 ) -> Result<Response, ApiError> {
     let Path(id) = path.map_err(|_| ApiError::invalid("Resource id must be a UUID"))?;
     let actor = actor(&state, &headers).await?;
-    Ok(Json(state.database.idle_policy(&actor, id).await?).into_response())
+    let result = state.database.idle_policy(&actor, id).await?;
+    Ok((
+        [("x-instance-etag", format!("\"{}\"", result.spec_version))],
+        Json(result),
+    )
+        .into_response())
+}
+
+async fn set_idle_policy(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    path: Result<Path<Uuid>, PathRejection>,
+    payload: Result<Json<crate::idle_policy::PolicyChange>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Path(id) = path.map_err(|_| ApiError::invalid("Resource id must be a UUID"))?;
+    let body = json_body(payload)?;
+    let actor = actor(&state, &headers).await?;
+    let result = state
+        .database
+        .change_idle_policy(
+            &actor,
+            id,
+            body,
+            request::idempotency_key(&headers)?,
+            request::expected_version(&headers)?,
+        )
+        .await?;
+    Ok((
+        [(
+            "x-instance-etag",
+            format!("\"{}\"", result.configuration.version),
+        )],
+        Json(result),
+    )
+        .into_response())
 }
 
 async fn get_resource_accounting(

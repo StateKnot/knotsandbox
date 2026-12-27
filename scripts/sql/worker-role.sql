@@ -17,6 +17,8 @@ GRANT USAGE ON SCHEMA public TO sandbox_worker;
 GRANT SELECT(version,success,checksum) ON _sqlx_migrations TO sandbox_worker;
 GRANT EXECUTE ON FUNCTION sandbox_current_tenant_id(),sandbox_principal_enabled(uuid),sandbox_claim_operation(text) TO sandbox_worker;
 GRANT EXECUTE ON FUNCTION sandbox_due_instances(integer) TO sandbox_worker;
+GRANT SELECT(tenant_id,project_id,instance_id,generation,version,mode,timeout_seconds,enabled_at,delegation_expires_at,protected_until) ON instance_idle_policies TO sandbox_worker;
+GRANT EXECUTE ON FUNCTION sandbox_idle_authorized(uuid,uuid) TO sandbox_worker;
 GRANT SELECT ON tenants,projects,grants,template_versions,security_policy_versions,platform_configuration TO sandbox_worker;
 GRANT SELECT,UPDATE ON instances,workspaces,operations,executions,quota_reservations TO sandbox_worker;
 GRANT INSERT ON operations TO sandbox_worker;

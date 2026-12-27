@@ -221,7 +221,23 @@ export interface paths {
          *     A missing instance and a project without read access both return 404.
          */
         get: operations["getInstanceIdlePolicy"];
-        put?: never;
+        /**
+         * Change idle stopping for the current VM generation
+         * @description Requires instances:read and automations:write. ENABLE also requires
+         *     instances:stop and instances:hard_stop through delegation_expires_at.
+         *     The explicit confirmation accepts whole-VM termination including guest
+         *     background work. Use only for task VMs, never persistent port services.
+         *     The instance must be stably running. The delegation must fit a full idle
+         *     window and expire within 24 hours and the current compute lease.
+         *     PAUSE, EXEMPT and PROTECT also require instances:renew. PAUSE keeps the
+         *     timeout and drops authority. REVOKE and EXEMPT remove both. To resume,
+         *     send a fresh ENABLE. PROTECT extends protection within a live delegation.
+         *     A policy change never shortens protection or extends the compute lease.
+         *     Use the X-Instance-ETag from GET as If-Match. Replay the same key,
+         *     original version and body to recover the original seven-day receipt.
+         *     Check GET for the current state after replay.
+         */
+        put: operations["changeInstanceIdlePolicy"];
         post?: never;
         delete?: never;
         options?: never;
@@ -1690,11 +1706,53 @@ export interface components {
             /** Format: uuid */
             next_after: string | null;
         };
+        IdlePolicyChange: {
+            /** @constant */
+            action: "ENABLE";
+            timeout_seconds: number;
+            /** Format: date-time */
+            delegation_expires_at: string;
+            /** @constant */
+            confirm_task_vm_stop: true;
+        } | {
+            /** @constant */
+            action: "PROTECT";
+            /** Format: date-time */
+            until: string;
+        } | {
+            /** @enum {string} */
+            action: "PAUSE" | "REVOKE" | "EXEMPT";
+        };
+        IdleConfiguration: {
+            /** @description Instance specification version at the time of this policy write. */
+            version: string;
+            generation: string;
+            /** @enum {string} */
+            mode: "ENABLED" | "PAUSED" | "REVOKED" | "EXEMPT";
+            timeout_seconds: number | null;
+            /** Format: date-time */
+            enabled_at: string | null;
+            /** Format: date-time */
+            protected_until: string | null;
+            /** Format: date-time */
+            delegation_expires_at: string | null;
+            /** @description Delegation was live for this generation at the time of this response or original receipt. */
+            authorized: boolean;
+        };
+        IdlePolicyReceipt: {
+            /** Format: uuid */
+            instance_id: string;
+            configuration: components["schemas"]["IdleConfiguration"];
+            /** Format: date-time */
+            idempotency_expires_at: string;
+        };
         IdlePolicySnapshot: {
             /** Format: uuid */
             instance_id: string;
             /** Format: date-time */
             evaluated_at: string;
+            /** @description Most recent explicit instance policy. Absent until first configured. Check authorized before interpreting ENABLED. */
+            configuration?: components["schemas"]["IdleConfiguration"];
             /** Format: date-time */
             compute_lease_expires_at: string;
             /** @description Positive whole seconds as a decimal string. Null disables idle stopping by default. */
@@ -1706,12 +1764,12 @@ export interface components {
             last_activity_at: string | null;
             /**
              * Format: date-time
-             * @description Recorded idle clock origin. Only COUNTING and ELAPSED use it to decide a stop.
+             * @description Confirmed idle origin, no earlier than activation. Only COUNTING and ELAPSED use it to decide a stop.
              */
             idle_since: string | null;
             /**
              * Format: date-time
-             * @description Idle clock origin plus timeout when eligible to count. Compute lease expiry is independent.
+             * @description Idle origin plus timeout, delayed to protected_until when later. Delegation and lease expiry are independent.
              */
             idle_deadline: string | null;
             /**
@@ -3455,7 +3513,7 @@ export interface components {
         SpecETag: string;
         /** @description Strong quoted execution.version. Idempotent replay returns the original receipt version; read the execution for current state. */
         ExecutionETag: string;
-        /** @description Strong quoted instance.spec_version after execution acceptance or cancellation. */
+        /** @description Strong quoted instance.spec_version at observation or on the original mutation receipt. */
         InstanceETag: string;
     };
     pathItems: never;
@@ -3808,6 +3866,7 @@ export interface operations {
             /** @description Current idle policy and decision at the database evaluation time */
             200: {
                 headers: {
+                    "X-Instance-ETag": components["headers"]["InstanceETag"];
                     "X-Request-ID": components["headers"]["RequestId"];
                     "Cache-Control": components["headers"]["NoStore"];
                     "X-Content-Type-Options": components["headers"]["NoSniff"];
@@ -3821,6 +3880,56 @@ export interface operations {
             401: components["responses"]["Unauthenticated"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Problem"];
+        };
+    };
+    changeInstanceIdlePolicy: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Tenant selection UUID; the verified principal must have current product grants. */
+                "X-Tenant-ID": components["parameters"]["TenantId"];
+                /** @description Persist and reuse the same key and body after an ambiguous submission result. */
+                "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Exactly one strong quoted positive integer ETag from the latest instance read. Weak tags, lists and * are rejected. Missing header returns 428; mismatched version returns 412. Replays with the original idempotency key use the original precondition. */
+                "If-Match": components["parameters"]["IfMatch"];
+            };
+            path: {
+                id: components["parameters"]["ResourceId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IdlePolicyChange"];
+            };
+        };
+        responses: {
+            /** @description Transaction committed or original receipt replayed after authorization */
+            200: {
+                headers: {
+                    "X-Instance-ETag": components["headers"]["InstanceETag"];
+                    "X-Request-ID": components["headers"]["RequestId"];
+                    "Cache-Control": components["headers"]["NoStore"];
+                    "X-Content-Type-Options": components["headers"]["NoSniff"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IdlePolicyReceipt"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Problem"];
+            410: components["responses"]["Problem"];
+            412: components["responses"]["VersionMismatch"];
+            413: components["responses"]["Problem"];
+            415: components["responses"]["Problem"];
+            422: components["responses"]["Problem"];
+            428: components["responses"]["PreconditionRequired"];
             503: components["responses"]["Unavailable"];
             default: components["responses"]["Problem"];
         };

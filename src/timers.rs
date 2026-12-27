@@ -11,6 +11,7 @@ use crate::{
     db::{Actor, Database, insert_operation, load_instance, load_operation, record_acceptance},
     domain::{IdlePolicy, StopReason},
     error::ApiError,
+    idle_policy::IdleConfiguration,
 };
 
 #[derive(Serialize)]
@@ -27,6 +28,10 @@ enum IdleStatus {
 
 #[derive(Serialize)]
 pub struct IdlePolicySnapshot {
+    #[serde(skip)]
+    pub(crate) spec_version: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) configuration: Option<IdleConfiguration>,
     instance_id: Uuid,
     evaluated_at: DateTime<Utc>,
     compute_lease_expires_at: DateTime<Utc>,
@@ -40,18 +45,24 @@ pub struct IdlePolicySnapshot {
 
 // One statement binds the activity clock, lease and lifecycle to the same row.
 // A download can suppress the clock even without holding the exclusive slot.
-async fn timer_snapshot(
+pub(crate) async fn timer_snapshot(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     tenant: Uuid,
     project: Uuid,
     id: Uuid,
 ) -> Result<IdlePolicySnapshot, ApiError> {
     let row = sqlx::query(
-        "SELECT clock_timestamp() AS evaluated_at, compute_lease_expires_at,
-                idle_timeout_seconds, last_activity_at, idle_since, slot_held,
+        "SELECT clock_timestamp() AS evaluated_at, compute_lease_expires_at, i.spec_version,
+                idle_timeout_seconds, last_activity_at, idle_since, i.slot_held,
+                d.mode,d.version,d.generation,d.enabled_at,d.timeout_seconds,
+                d.protected_until,d.delegation_expires_at,
+                CASE WHEN d.mode='ENABLED' THEN sandbox_idle_authorized(i.tenant_id,i.id)
+                     ELSE false END AS authorized,
                 desired_state='RUNNING' AND stop_accepted_at IS NULL AS active,
                 observed_state='RUNNING' AND active_operation_id IS NULL AS ready
-           FROM instances WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
+           FROM instances i LEFT JOIN instance_idle_policies d
+             ON (d.tenant_id,d.project_id,d.instance_id)=(i.tenant_id,i.project_id,i.id)
+          WHERE i.tenant_id=$1 AND i.project_id=$2 AND i.id=$3",
     )
     .bind(tenant)
     .bind(project)
@@ -62,10 +73,22 @@ async fn timer_snapshot(
     let evaluated_at: DateTime<Utc> = row.try_get("evaluated_at")?;
     let compute_lease_expires_at = row.try_get("compute_lease_expires_at")?;
     let active: bool = row.try_get("active")?;
-    let policy = IdlePolicy {
-        timeout_seconds: row.try_get("idle_timeout_seconds")?,
+    let configuration = IdleConfiguration::from_row(&row)?;
+    let timeout_seconds = match &configuration {
+        None => row.try_get("idle_timeout_seconds")?,
+        Some(config) if config.authorized => config.timeout_seconds,
+        Some(_) => None,
     };
-    let idle_since = row.try_get("idle_since")?;
+    let policy = IdlePolicy { timeout_seconds };
+    let idle_since = row
+        .try_get::<Option<DateTime<Utc>>, _>("idle_since")?
+        .map(|since| {
+            configuration
+                .as_ref()
+                .and_then(|c| c.enabled_at)
+                .map_or(since, |start| since.max(start))
+        });
+    let protected_until = configuration.as_ref().and_then(|c| c.protected_until);
     let (idle_status, idle_deadline) = if policy.timeout_seconds.is_none() {
         (IdleStatus::Disabled, None)
     } else if !active {
@@ -75,7 +98,10 @@ async fn timer_snapshot(
     } else if row.try_get("slot_held")? {
         (IdleStatus::ActivityHeld, None)
     } else {
-        match policy.deadline(idle_since) {
+        match policy
+            .deadline(idle_since)
+            .map(|at| protected_until.map_or(at, |until| at.max(until)))
+        {
             None => (IdleStatus::NoIdleClock, None),
             Some(at) if evaluated_at >= at => (IdleStatus::Elapsed, Some(at)),
             Some(at) => (IdleStatus::Counting, Some(at)),
@@ -89,6 +115,8 @@ async fn timer_snapshot(
         None
     };
     Ok(IdlePolicySnapshot {
+        spec_version: row.try_get("spec_version")?,
+        configuration,
         instance_id: id,
         evaluated_at,
         compute_lease_expires_at,
@@ -274,6 +302,22 @@ impl Database {
             },
         )
         .await?;
+        // The audit/event inserts can wait after the initial decision. Do not
+        // commit a delegated stop if that authority has since disappeared.
+        if reason == "IDLE"
+            && snapshot.configuration.is_some()
+            && !sqlx::query_scalar::<_, bool>(
+                "SELECT sandbox_idle_authorized($1,$2) AND clock_timestamp()<$3",
+            )
+            .bind(tenant)
+            .bind(id)
+            .bind(instance.compute_lease_expires_at)
+            .fetch_one(&mut *tx)
+            .await?
+        {
+            tx.rollback().await?;
+            return Ok(None);
+        }
         tx.commit().await?;
         Ok(Some(op))
     }
