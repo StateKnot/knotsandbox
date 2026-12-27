@@ -1,16 +1,51 @@
 //! Real PostgreSQL, separate non-owner worker identity, mock Kubernetes transport.
 //! These tests verify control-plane recovery, never physical Kata/CNI isolation.
 #![allow(dead_code)]
+#[path = "worker_support/ready.rs"]
+mod ready;
 mod support;
 mod worker_support;
 
 use anyhow::{Context, ensure};
+use ready::{ReadyFault, delayed_ready};
 use sandbox_platform::{domain::InstanceAction, model::StartRequest};
 use serde_json::json;
 use std::sync::atomic::Ordering;
 use support::{Fixture, api_failure};
 use uuid::Uuid;
 use worker_support::{MockKube, claim, fixture, register_mock_launch, stage, worker};
+
+#[tokio::test]
+#[ignore = "Requires PostgreSQL and TEST_WORKER_DATABASE_URL"]
+async fn compute_expiry_during_quota_wait_cannot_publish_ready() -> anyhow::Result<()> {
+    delayed_ready(ReadyFault::Compute).await
+}
+
+#[tokio::test]
+#[ignore = "Requires PostgreSQL and TEST_WORKER_DATABASE_URL"]
+async fn worker_expiry_during_event_wait_requires_fresh_claim() -> anyhow::Result<()> {
+    delayed_ready(ReadyFault::Worker).await
+}
+
+#[tokio::test]
+#[ignore = "Requires PostgreSQL and TEST_WORKER_DATABASE_URL"]
+async fn authority_withdrawn_during_ready_event_wait_rolls_back() -> anyhow::Result<()> {
+    let mut failures = Vec::new();
+    for fault in [
+        ReadyFault::Grant,
+        ReadyFault::Template,
+        ReadyFault::Epoch,
+        ReadyFault::Policy,
+        ReadyFault::Node,
+        ReadyFault::SafeMode,
+    ] {
+        if let Err(error) = delayed_ready(fault).await {
+            failures.push(format!("{fault:?}: {error:#}"));
+        }
+    }
+    ensure!(failures.is_empty(), "{failures:?}");
+    Ok(())
+}
 
 #[tokio::test]
 #[ignore = "Requires PostgreSQL and explicit TEST_WORKER_DATABASE_URL; no cluster isolation claim"]

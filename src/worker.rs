@@ -103,6 +103,7 @@ struct Snapshot {
     desired_state: String,
     stop_accepted_at: Option<DateTime<Utc>>,
     compute_lease_expires_at: DateTime<Utc>,
+    worker_lease_expires_at: DateTime<Utc>,
     now: DateTime<Utc>,
     current_epoch: Uuid,
     safe_mode: bool,
@@ -116,6 +117,74 @@ impl Snapshot {
         matches!(self.kind.as_str(), "CREATE" | "START")
             || (self.kind == "RESTART" && self.restart_generation == Some(self.generation))
     }
+    async fn authorize_compute(&self, tx: &mut Transaction<'_, Postgres>) -> Result<(), ApiError> {
+        let actor = Actor {
+            tenant_id: self.tenant_id,
+            principal_id: self.actor_principal_id,
+            request_id: self.request_id,
+            authorization: None,
+        };
+        Database::authorize(
+            tx,
+            &actor,
+            self.project_id,
+            match self.kind.as_str() {
+                "CREATE" => "instances:create",
+                "RESTART" => "instances:restart",
+                _ => "instances:start",
+            },
+        )
+        .await?;
+        if self.kind == "RESTART" {
+            Database::authorize(tx, &actor, self.project_id, "instances:hard_stop").await?;
+        }
+        Ok(())
+    }
+
+    async fn check_ready(&self, tx: &mut Transaction<'_, Postgres>) -> Result<(), ApiError> {
+        // The operation update clears lease_until on success. Its pre-update
+        // deadline stays authoritative because assert_claim holds the row lock.
+        // Sample the database clock after evaluating the current launch facts.
+        let (epoch, safe_mode, approved, registered, now): (Uuid, bool, bool, bool, DateTime<Utc>) =
+            sqlx::query_as(
+                r#"WITH authority AS MATERIALIZED (
+                    SELECT c.cluster_epoch, c.safe_mode,
+                           t.status='APPROVED' AND p.status='APPROVED' AS approved,
+                           sandbox_launch_registered(i.tenant_id,i.id,i.runtime_generation,
+                               i.launch_id,i.pod_uid,i.cluster_epoch) AS registered
+                    FROM instances i
+                    JOIN template_versions t ON t.tenant_id=i.tenant_id AND t.id=i.template_version_id
+                    JOIN security_policy_versions p ON p.tenant_id=i.tenant_id AND p.id=i.security_policy_version_id
+                    CROSS JOIN platform_configuration c
+                    WHERE i.tenant_id=$1 AND i.id=$2 AND c.singleton
+                )
+                SELECT cluster_epoch,safe_mode,approved,registered,clock_timestamp() FROM authority"#,
+            )
+            .bind(self.tenant_id)
+            .bind(self.instance_id)
+            .fetch_one(&mut **tx)
+            .await?;
+        if now >= self.worker_lease_expires_at {
+            return Err(blocked("WORKER_LEASE_LOST"));
+        }
+        if now >= self.compute_lease_expires_at {
+            return Err(blocked("COMPUTE_LEASE_EXPIRED"));
+        }
+        if epoch != self.cluster_epoch {
+            return Err(blocked("CLUSTER_EPOCH_MISMATCH"));
+        }
+        if safe_mode {
+            return Err(blocked("SAFE_MODE"));
+        }
+        if !approved {
+            return Err(blocked("APPROVAL_REVOKED"));
+        }
+        if !registered {
+            return Err(blocked("TRUSTED_LAUNCH_REGISTRATION_REQUIRED"));
+        }
+        Ok(())
+    }
+
     fn context(&self) -> RuntimeManifestContext {
         RuntimeManifestContext {
             tenant_id: self.tenant_id,
@@ -643,7 +712,7 @@ impl Worker {
             .fetch_one(&mut *tx)
             .await?;
         self.engine.assert_claim(&mut tx, claim).await?;
-        let mut s:Snapshot=sqlx::query_as("SELECT i.tenant_id,i.project_id,i.id AS instance_id,i.workspace_id,i.runtime_generation AS generation,i.launch_id,i.cluster_epoch,i.namespace,w.storage_class,t.image_ref,t.image_digest,t.status='APPROVED' AS template_approved,p.status='APPROVED' AS policy_approved,p.rules AS policy_rules,i.cpu_millis,i.memory_mib,w.size_gib,o.kind,o.restart_generation,o.actor_principal_id,o.request_id,i.active_operation_id,w.active_operation_id AS workspace_operation_id,w.status AS workspace_status,i.desired_state,i.stop_accepted_at,i.compute_lease_expires_at,clock_timestamp() AS now,c.cluster_epoch AS current_epoch,c.safe_mode,i.pod_uid FROM instances i JOIN workspaces w ON w.id=i.workspace_id AND w.tenant_id=i.tenant_id JOIN operations o ON o.id=$2 AND o.tenant_id=i.tenant_id JOIN template_versions t ON t.id=i.template_version_id AND t.tenant_id=i.tenant_id JOIN security_policy_versions p ON p.id=i.security_policy_version_id AND p.tenant_id=i.tenant_id CROSS JOIN platform_configuration c WHERE i.tenant_id=$1 AND i.id=$3 AND c.singleton")
+        let mut s:Snapshot=sqlx::query_as("SELECT i.tenant_id,i.project_id,i.id AS instance_id,i.workspace_id,i.runtime_generation AS generation,i.launch_id,i.cluster_epoch,i.namespace,w.storage_class,t.image_ref,t.image_digest,t.status='APPROVED' AS template_approved,p.status='APPROVED' AS policy_approved,p.rules AS policy_rules,i.cpu_millis,i.memory_mib,w.size_gib,o.kind,o.restart_generation,o.actor_principal_id,o.request_id,i.active_operation_id,w.active_operation_id AS workspace_operation_id,w.status AS workspace_status,i.desired_state,i.stop_accepted_at,i.compute_lease_expires_at,o.lease_until AS worker_lease_expires_at,clock_timestamp() AS now,c.cluster_epoch AS current_epoch,c.safe_mode,i.pod_uid FROM instances i JOIN workspaces w ON w.id=i.workspace_id AND w.tenant_id=i.tenant_id JOIN operations o ON o.id=$2 AND o.tenant_id=i.tenant_id JOIN template_versions t ON t.id=i.template_version_id AND t.tenant_id=i.tenant_id JOIN security_policy_versions p ON p.id=i.security_policy_version_id AND p.tenant_id=i.tenant_id CROSS JOIN platform_configuration c WHERE i.tenant_id=$1 AND i.id=$3 AND c.singleton")
             .bind(claim.tenant_id).bind(claim.operation_id).bind(instance).fetch_one(&mut *tx).await?;
         let mut restore_context = s.context();
         crate::workspace_restore::apply(&mut tx, &mut restore_context).await?;
@@ -676,26 +745,7 @@ impl Worker {
             if !s.template_approved || !s.policy_approved {
                 return Err(blocked("APPROVAL_REVOKED"));
             }
-            let actor = Actor {
-                tenant_id: s.tenant_id,
-                principal_id: s.actor_principal_id,
-                request_id: s.request_id,
-                authorization: None,
-            };
-            Database::authorize(
-                &mut tx,
-                &actor,
-                s.project_id,
-                match s.kind.as_str() {
-                    "CREATE" => "instances:create",
-                    "RESTART" => "instances:restart",
-                    _ => "instances:start",
-                },
-            )
-            .await?;
-            if s.kind == "RESTART" {
-                Database::authorize(&mut tx, &actor, s.project_id, "instances:hard_stop").await?;
-            }
+            s.authorize_compute(&mut tx).await?;
         } else if !matches!(s.kind.as_str(), "STOP" | "DELETE" | "RESTART") {
             return Err(blocked("UNSUPPORTED_OPERATION"));
         }
@@ -806,19 +856,7 @@ impl Worker {
         if s.pod_uid != Some(pod_uid) {
             return Err(blocked("POD_LEDGER_MISMATCH"));
         }
-        let registered: bool =
-            sqlx::query_scalar("SELECT sandbox_launch_registered($1,$2,$3,$4,$5,$6)")
-                .bind(s.tenant_id)
-                .bind(s.instance_id)
-                .bind(s.generation)
-                .bind(s.launch_id)
-                .bind(pod_uid)
-                .bind(s.cluster_epoch)
-                .fetch_one(&mut *tx)
-                .await?;
-        if !registered {
-            return Err(blocked("TRUSTED_LAUNCH_REGISTRATION_REQUIRED"));
-        }
+        s.check_ready(&mut tx).await?;
         // Stable lock ordering agrees with API quota reservations. Allocating is
         // only accounting movement; no capacity is released during reconciliation.
         let reservations:Vec<(Uuid,Uuid,i64)>=sqlx::query_as("SELECT r.id,r.quota_account_id,r.amount FROM quota_reservations r WHERE r.tenant_id=$1 AND r.resource_id IN ($2,$3) AND r.status='PENDING' ORDER BY r.quota_account_id,r.id")
@@ -843,6 +881,11 @@ impl Worker {
             .bind(s.tenant_id).bind(s.project_id).bind(s.actor_principal_id).bind(s.request_id).bind(claim.operation_id).bind(s.instance_id).bind(json!({"generation":s.generation,"launch_id":s.launch_id,"pod_uid":pod_uid,"cluster_epoch":s.cluster_epoch})).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO domain_events(tenant_id,project_id,aggregate_id,aggregate_version,event_type,operation_id,request_id,payload) VALUES($1,$2,$3,$4,'instance.ready',$5,$6,$7)")
             .bind(s.tenant_id).bind(s.project_id).bind(s.instance_id).bind(s.generation).bind(claim.operation_id).bind(s.request_id).bind(json!({"pod_uid":pod_uid,"launch_id":s.launch_id,"cluster_epoch":s.cluster_epoch})).execute(&mut *tx).await?;
+        // Quota locks, dispatch triggers and the outbox can all wait. Re-read
+        // authorization and runtime evidence after the last potentially blocking
+        // write, while the instance, workspace and operation are still locked.
+        s.authorize_compute(&mut tx).await?;
+        s.check_ready(&mut tx).await?;
         tx.commit().await?;
         Ok(())
     }

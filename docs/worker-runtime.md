@@ -43,6 +43,10 @@ nodeguard为通过现有owner/许可检查的受管启动记录实际后端`RunP
 
 成功 Ready 要求当前 launch 的唯一容器 Ready 且 Running、Pod Ready、PVC Bound，以及仍与账本一致的 CNP/PVC/Pod UID 与 spec。随后同一事务写入 5 个 `ready_*` 字段、实例 RUNNING、操作 SUCCEEDED、配额 PENDING→ALLOCATED、审计及事件。后续命令发出前仍需要新鲜 Kubernetes 核验；历史 Ready 字段不保证节点持续健康。
 
+配额、审计或事件写入可能等锁。Worker 在分配前检查启动条件，并在最后一次写入后、提交前重新检查调用者权限、模板与安全策略审批、安全模式、集群代际和可信启动登记。完成操作会清空租约字段，所以事务从已锁定的操作行保留原领取截止时间，并用数据库当前时间同时检查领取和计算租约。复核失败时整笔 Ready 事务回滚，保留原预留，避免重复记账和提前释放。
+
+仅领取过期时，新 Worker 可重新领取并核对同一 Pod。计算租约过期时，由到期处理器接管停止，资源释放仍需原有终止凭证。复核只覆盖最终查询可见的状态，无法保证查询之后至提交回执之间的状态不变。
+
 ## 停止、重试与诊断
 
 STOP、DELETE、RESTART 只提交带 UID 和 resourceVersion 前提的优雅 Pod DELETE，保留 finalizer。Pod 不存在、进入终态、返回 DELETE 成功都不是 VM 已死亡的证明。没有可信证明时保留工作卷、配额及槽，持久状态为 `WAITING_TERMINATION`，原因是 `TRUSTED_VM_TERMINATION_PROOF_REQUIRED` 或 `POD_ABSENCE_IS_NOT_TERMINATION_PROOF`。已接受的安全收尾不因原调用者撤权或 safe mode 被取消；跨 cluster epoch 仍拒绝操作，防止删除错误集群中的对象。
