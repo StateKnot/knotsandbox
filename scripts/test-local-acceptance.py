@@ -39,7 +39,7 @@ ADDITIONAL = [
     ("lifecycle_authorization", "lifecycle_authorization", "", 1, "生命周期操作的实时授权"),
     ("gateway_ledger", "gateway_ledger", "", 9, "执行网关、单次连接与输出账本"),
     ("terminal_ledger", "sandbox_platform", "terminal_ledger::tests::", 6, "终端单次兑换、授权复核、活动槽、断线停机与可信回收"),
-    ("admission", "admission", "", 14, "运行授权、准入、真实 Node 终端 SDK 和会话撤权"),
+    ("admission", "admission", "", 19, "运行授权、准入、真实 Node 终端 SDK、端口代理和会话撤权"),
     ("history", "history", "", 4, "操作记录、审计分页与权限撤回"),
     ("diagnostics", "diagnostics", "", 8, "健康诊断、范围隔离与有界锁等待"),
     ("instance_security", "instance_security", "", 8, "实例安全报告、脱敏与真实 Node SDK 调用"),

@@ -11,6 +11,7 @@ enum Command {
     Idle,
     Health,
     Terminal,
+    Port { port: u16, expires_at_ms: i64 },
     Exec(ExecBinding),
     FileTransfer(sandbox_platform::file_transfer::protocol::FileBinding),
 }
@@ -19,16 +20,39 @@ fn parse_command(args: &[String]) -> Option<Command> {
     match args {
         [action] if action == "idle" => Some(Command::Idle),
         [action] if action == "health" => Some(Command::Health),
-        [action, session_flag, session, attempt_flag, attempt]
-            if action == "terminal"
-                && session_flag == "--session-id"
-                && attempt_flag == "--dispatch-attempt-id"
-                && [session, attempt].iter().all(|id| {
-                    Uuid::parse_str(id)
-                        .is_ok_and(|value| !value.is_nil() && value.to_string() == id.as_str())
-                }) =>
+        [
+            action,
+            session_flag,
+            session,
+            attempt_flag,
+            attempt,
+            tail @ ..,
+        ] if matches!(action.as_str(), "terminal" | "port")
+            && session_flag == "--session-id"
+            && attempt_flag == "--dispatch-attempt-id"
+            && [session, attempt].iter().all(|id| {
+                Uuid::parse_str(id)
+                    .is_ok_and(|value| !value.is_nil() && value.to_string() == id.as_str())
+            }) =>
         {
-            Some(Command::Terminal)
+            match (action.as_str(), tail) {
+                ("terminal", []) => Some(Command::Terminal),
+                ("port", [flag, target, expiry, timestamp])
+                    if flag == "--port" && expiry == "--expires-at-ms" =>
+                {
+                    let port: u16 = target.parse().ok()?;
+                    let expires_at_ms: i64 = timestamp.parse().ok()?;
+                    (port >= 1024
+                        && port.to_string() == *target
+                        && expires_at_ms > 0
+                        && expires_at_ms.to_string() == *timestamp)
+                        .then_some(Command::Port {
+                            port,
+                            expires_at_ms,
+                        })
+                }
+                _ => None,
+            }
         }
         [
             action,
@@ -76,11 +100,18 @@ async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(command) = parse_command(&args) else {
         eprintln!(
-            "usage: sandbox-runner idle|health|exec --execution-id UUID --dispatch-attempt-id UUID|file-transfer --transfer-id UUID --dispatch-attempt-id UUID|terminal --session-id UUID --dispatch-attempt-id UUID"
+            "usage: sandbox-runner idle|health|exec --execution-id UUID --dispatch-attempt-id UUID|file-transfer --transfer-id UUID --dispatch-attempt-id UUID|terminal --session-id UUID --dispatch-attempt-id UUID|port --session-id UUID --dispatch-attempt-id UUID --port PORT --expires-at-ms DEADLINE"
         );
         return ExitCode::from(64);
     };
     match command {
+        Command::Port {
+            port,
+            expires_at_ms,
+        } => match run_port(port, expires_at_ms).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::from(70),
+        },
         Command::Terminal => {
             // A successful exec replaces this process and preserves the remote
             // PTY and its exit status. Never print client data on failure.
@@ -158,6 +189,59 @@ async fn main() -> ExitCode {
                 }
             }
         }
+    }
+}
+
+/// Only the admission-checked argv can select the guest-local port. stdin is
+/// opaque application data. Never resolve a hostname or parse proxy headers.
+async fn run_port(port: u16, expires_at_ms: i64) -> std::io::Result<()> {
+    use nix::unistd::{getegid, geteuid};
+    use std::{
+        io::{self, IsTerminal},
+        net::Ipv4Addr,
+    };
+    use tokio::{io::AsyncReadExt, net::TcpStream, time::timeout};
+    let remaining = expires_at_ms.saturating_sub(chrono::Utc::now().timestamp_millis());
+    if !(1..=3_600_000).contains(&remaining)
+        || geteuid().as_raw() != 1000
+        || getegid().as_raw() != 1000
+        || io::stdin().is_terminal()
+        || io::stdout().is_terminal()
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let wait = Duration::from_secs(5);
+    let transfer = async {
+        let mut input = Descriptor::duplicate(io::stdin())?;
+        let mut output = Descriptor::duplicate(io::stdout())?;
+        let mut stream = timeout(wait, TcpStream::connect((Ipv4Addr::LOCALHOST, port))).await??;
+        let (mut reader, mut writer) = stream.split();
+        let mut incoming = [0u8; 8192];
+        let mut outgoing = [0u8; 8192];
+        let mut eof = false;
+        loop {
+            tokio::select! {
+                count = input.read(&mut incoming), if !eof => {
+                    let count = count?;
+                    if count == 0 {
+                        eof = true;
+                        timeout(wait, writer.shutdown()).await??;
+                    } else {
+                        timeout(wait, writer.write_all(&incoming[..count])).await??;
+                    }
+                }
+                count = reader.read(&mut outgoing) => {
+                    let count = count?;
+                    if count == 0 { return Ok(()); }
+                    timeout(wait, output.write_all(&outgoing[..count])).await??;
+                }
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = shutdown_signal() => Err(io::ErrorKind::Interrupted.into()),
+        result = timeout(Duration::from_millis(remaining as u64), transfer) => result?,
     }
 }
 

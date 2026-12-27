@@ -865,6 +865,7 @@ enum RunnerConnection {
     Execution,
     FileTransfer,
     Terminal,
+    Port { port: i32, expires: i64 },
 }
 
 fn runner_connect_identity(
@@ -887,7 +888,8 @@ fn runner_connect_identity(
             && options.kind == "PodExecOptions"
             && options.stdin
             && options.stdout
-            && options.command.len() == 6
+            && (options.command.len() == 6
+                || options.command.len() == 10 && options.command[1] == "port")
             && options.command[0] == "/usr/local/bin/sandbox-runner"
             && options.command[4] == "--dispatch-attempt-id",
         "Only the fixed runner protocol is permitted",
@@ -901,6 +903,29 @@ fn runner_connect_identity(
         ("exec", "--execution-id", false, true) => RunnerConnection::Execution,
         ("file-transfer", "--transfer-id", false, true) => RunnerConnection::FileTransfer,
         ("terminal", "--session-id", true, false) => RunnerConnection::Terminal,
+        ("port", "--session-id", false, false)
+            if options.command.len() == 10
+                && options.command[6] == "--port"
+                && options.command[8] == "--expires-at-ms" =>
+        {
+            let port = options.command[7]
+                .parse::<u16>()
+                .map_err(|_| Denial::policy("Invalid port"))?;
+            let expires = options.command[9]
+                .parse::<i64>()
+                .map_err(|_| Denial::policy("Invalid deadline"))?;
+            checked(
+                port >= 1024
+                    && port.to_string() == options.command[7]
+                    && expires > 0
+                    && expires.to_string() == options.command[9],
+                "Canonical port and deadline required",
+            )?;
+            RunnerConnection::Port {
+                port: port.into(),
+                expires,
+            }
+        }
         _ => return Err(Denial::policy("Runner command and streams do not match")),
     };
     let execution = Uuid::parse_str(&options.command[3])
@@ -1219,7 +1244,7 @@ impl AdmissionService {
             .map_err(|_| Denial::dependency())?;
         let instance: Option<Uuid> = sqlx::query_scalar(match kind {
             RunnerConnection::Execution => "SELECT instance_id FROM executions WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
-            RunnerConnection::Terminal => "SELECT instance_id FROM terminal_sessions WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
+            RunnerConnection::Terminal | RunnerConnection::Port{..} => "SELECT instance_id FROM terminal_sessions WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
             RunnerConnection::FileTransfer => "SELECT instance_id FROM file_transfers WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
         })
         .bind(tenant)
@@ -1357,7 +1382,7 @@ impl AdmissionService {
                     .await
                     .map_err(|_| Denial::dependency())?
             }
-            RunnerConnection::Terminal => {
+            RunnerConnection::Terminal | RunnerConnection::Port { .. } => {
                 let context = &authority.context;
                 let pod_uid = authority
                     .pod_uid
@@ -1369,22 +1394,31 @@ impl AdmissionService {
                     .begin(tenant)
                     .await
                     .map_err(|_| Denial::dependency())?;
-                let allowed: bool = sqlx::query_scalar(
-                    "SELECT sandbox_admit_terminal_connect($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
-                )
-                .bind(project)
-                .bind(context.instance_id)
-                .bind(execution)
-                .bind(attempt)
-                .bind(review)
-                .bind(context.generation)
-                .bind(context.launch_id)
-                .bind(pod_uid)
-                .bind(context.cluster_epoch)
-                .bind(&request.namespace)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(|_| Denial::dependency())?;
+                let statement = if matches!(kind, RunnerConnection::Port { .. }) {
+                    "SELECT sandbox_admit_port_connect($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)"
+                } else {
+                    "SELECT sandbox_admit_terminal_connect($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)"
+                };
+                let query = sqlx::query_scalar(statement)
+                    .bind(project)
+                    .bind(context.instance_id)
+                    .bind(execution)
+                    .bind(attempt)
+                    .bind(review)
+                    .bind(context.generation)
+                    .bind(context.launch_id)
+                    .bind(pod_uid)
+                    .bind(context.cluster_epoch)
+                    .bind(&request.namespace);
+                let query = if let RunnerConnection::Port { port, expires } = kind {
+                    query.bind(port).bind(expires)
+                } else {
+                    query
+                };
+                let allowed: bool = query
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|_| Denial::dependency())?;
                 if allowed {
                     tx.commit().await.map_err(|_| Denial::dependency())?;
                 } else {

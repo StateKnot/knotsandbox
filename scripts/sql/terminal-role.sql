@@ -26,9 +26,10 @@ GRANT SELECT,UPDATE(slot_held,activity_kind,activity_id,activity_generation,idle
 GRANT SELECT(tenant_id,instance_id,runtime_generation,process_status) ON file_transfers TO sandbox_terminal;
 GRANT SELECT,INSERT(tenant_id,project_id,instance_id,id,principal_id,identity_issuer,identity_subject,
     identity_client_id,principal_version,binding_generation,grant_versions,instance_version,
-    runtime_generation,launch_id,pod_uid,cluster_epoch,issued_at,ticket_expires_at,expires_at,ticket_hash,request_key_hash),
+    runtime_generation,launch_id,pod_uid,cluster_epoch,issued_at,ticket_expires_at,expires_at,ticket_hash,request_key_hash,port_approval_id),
     UPDATE(ticket_hash,redeemed_at,dispatch_attempt_id,supervisor_until,interrupted_at,process_exited_at,process_exit_code)
     ON terminal_sessions TO sandbox_terminal;
+GRANT SELECT ON instance_port_approvals TO sandbox_terminal;
 GRANT INSERT ON audit_events,domain_events TO sandbox_terminal;
 DO $$
 BEGIN

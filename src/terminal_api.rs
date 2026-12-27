@@ -9,7 +9,8 @@ use crate::{
     request,
     runtime::KubernetesRuntime,
     runtime_manifest::RuntimeManifestConfig,
-    terminal_transport::PROTOCOL,
+    terminal_ledger::PortTarget,
+    terminal_transport::{PORT_PROTOCOL, PROTOCOL},
 };
 use axum::extract::{FromRequestParts, ws::WebSocketUpgrade};
 use axum::{
@@ -62,6 +63,10 @@ impl TerminalGateway {
         let allowed:bool=sqlx::query_scalar("SELECT current_user='sandbox_terminal' AND session_user=current_user
             AND NOT EXISTS (SELECT 1 FROM pg_auth_members WHERE current_user::regrole IN (member,roleid))
             AND has_column_privilege('terminal_sessions','request_key_hash','INSERT')
+            AND has_column_privilege('terminal_sessions','port_approval_id','INSERT')
+            AND has_table_privilege('instance_port_approvals','SELECT')
+            AND NOT has_any_column_privilege('instance_port_approvals','INSERT,UPDATE')
+            AND NOT has_table_privilege('instance_port_approvals','DELETE,TRUNCATE')
             AND has_column_privilege('terminal_sessions','supervisor_until','UPDATE')
             AND NOT has_column_privilege('terminal_sessions','exec_admitted_at','UPDATE')
             AND NOT has_column_privilege('terminal_sessions','termination_proof_id','UPDATE')
@@ -90,7 +95,12 @@ impl TerminalGateway {
             .route("/v1/instances/{id}/terminal-sessions", post(issue))
             .route(
                 "/v1/instances/{id}/terminal-sessions/{sid}/connect",
-                get(connect),
+                get(connect::<false>),
+            )
+            .route("/v1/instances/{id}/port-sessions", post(issue_port))
+            .route(
+                "/v1/instances/{id}/port-sessions/{sid}/connect",
+                get(connect::<true>),
             )
             .layer(DefaultBodyLimit::max(1024))
             .layer(middleware::from_fn(request_boundary))
@@ -138,14 +148,72 @@ async fn issue(
     let Path(id) = path.map_err(|_| ApiError::invalid("Invalid instance ID"))?;
     let Json(body) = body
         .map_err(|e| ApiError::new(e.status(), "INVALID_JSON", "Expected duration_seconds only"))?;
+    issue_for(&service, &headers, &actor, id, body.duration_seconds, None).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PortIssue {
+    approval_id: Uuid,
+    port: u16,
+    duration_seconds: i64,
+}
+
+async fn issue_port(
+    State(service): State<Arc<TerminalGateway>>,
+    headers: HeaderMap,
+    uri: Uri,
+    path: Result<Path<Uuid>, PathRejection>,
+    body: Result<Json<PortIssue>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let actor = service.actor(&headers, &uri).await?;
+    let Path(id) = path.map_err(|_| ApiError::invalid("Invalid instance ID"))?;
+    let Json(body) = body.map_err(|error| {
+        let status = match error.status() {
+            StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
+            status => status,
+        };
+        ApiError::new(
+            status,
+            "INVALID_JSON",
+            "Expected approval_id, port and duration_seconds",
+        )
+    })?;
+    if body.approval_id.is_nil() || body.port < 1024 {
+        return Err(ApiError::invalid("Invalid approved port"));
+    }
+    let target = PortTarget {
+        approval_id: body.approval_id,
+        port: body.port,
+    };
+    issue_for(
+        &service,
+        &headers,
+        &actor,
+        id,
+        body.duration_seconds,
+        Some(target),
+    )
+    .await
+}
+
+async fn issue_for(
+    service: &TerminalGateway,
+    headers: &HeaderMap,
+    actor: &Actor,
+    id: Uuid,
+    seconds: i64,
+    target: Option<PortTarget>,
+) -> Result<Response, ApiError> {
     let t = service
         .database
         .issue_ticket(
-            &actor,
+            actor,
             id,
-            request::expected_version(&headers)?,
-            body.duration_seconds,
-            Some(request::idempotency_key(&headers)?),
+            request::expected_version(headers)?,
+            seconds,
+            Some(request::idempotency_key(headers)?),
+            target,
         )
         .await?;
     Ok((StatusCode::CREATED,Json(serde_json::json!({
@@ -172,7 +240,7 @@ async fn ready(State(service): State<Arc<TerminalGateway>>) -> Result<StatusCode
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn connect(
+async fn connect<const PORT: bool>(
     State(service): State<Arc<TerminalGateway>>,
     path: Result<Path<(Uuid, Uuid)>, PathRejection>,
     request: axum::extract::Request,
@@ -181,7 +249,12 @@ async fn connect(
     let (mut parts, _) = request.into_parts();
     let headers = &parts.headers;
     let actor = service.actor(headers, &parts.uri).await?;
-    let invalid = || ApiError::invalid("Expected a terminal v1 WebSocket upgrade");
+    let invalid = || ApiError::invalid("Expected a matching v1 WebSocket upgrade");
+    let (protocol, header, other) = if PORT {
+        (PORT_PROTOCOL, "x-port-ticket", "x-terminal-ticket")
+    } else {
+        (PROTOCOL, "x-terminal-ticket", "x-port-ticket")
+    };
     // Reject ambiguous, body-carrying and malformed handshakes before
     // consuming a ticket. Even an abandoned upgrade could force a VM stop.
     if parts.method != axum::http::Method::GET
@@ -189,7 +262,8 @@ async fn connect(
         || headers.contains_key("transfer-encoding")
         || headers.contains_key("content-length")
             && request::single_header(headers, "content-length")? != "0"
-        || request::single_header(headers, "sec-websocket-protocol")? != PROTOCOL
+        || request::single_header(headers, "sec-websocket-protocol")? != protocol
+        || headers.contains_key(other)
         || request::single_header(headers, "sec-websocket-version")? != "13"
         || !request::single_header(headers, "upgrade")?.eq_ignore_ascii_case("websocket")
         || !request::single_header(headers, "connection")?
@@ -203,7 +277,7 @@ async fn connect(
     {
         return Err(invalid());
     }
-    let ticket = request::single_header(headers, "x-terminal-ticket")?.to_owned();
+    let ticket = request::single_header(headers, header)?.to_owned();
     let ws = WebSocketUpgrade::from_request_parts(&mut parts, &())
         .await
         .map_err(|_| invalid())?;
@@ -215,22 +289,18 @@ async fn connect(
         )
     })?;
     let db = &service.database;
-    let (context, known) = db.terminal_runtime(&actor, id, sid, &ticket).await?;
-    let verified = Box::pin(service.verifier.verify(&context, &known))
+    let (context, known) = db.terminal_runtime(&actor, id, sid, &ticket, PORT).await?;
+    let (verified, node_uid) = Box::pin(service.verifier.verify_with_node(&context, &known))
         .await
         .map_err(|_| unavailable())?;
     if service.shutdown.is_cancelled() {
         return Err(unavailable());
     }
-    let mut lease = db.redeem_terminal_ticket(&actor, id, sid, &ticket).await?;
-    let upgraded = lease.take_attempt().and_then(|attempt| {
+    let mut lease = db.redeem_ticket(&actor, id, sid, &ticket, PORT).await?;
+    let cancel = service.shutdown.child_token();
+    let upgraded = lease.take_interactive().and_then(|(attempt, port)| {
         attempt
-            .upgrade(
-                ws,
-                service.kube.clone(),
-                &verified,
-                service.shutdown.child_token(),
-            )
+            .upgrade_for(ws, service.kube.clone(), &verified, cancel.clone(), port)
             .ok()
     });
     let Some((response, watch)) = upgraded else {
@@ -238,9 +308,28 @@ async fn connect(
         return Err(unavailable());
     };
     let database = db.clone();
+    let gateway = service.clone();
     service.sessions.spawn(async move{
         let _permit=permit;
-        if Box::pin(database.supervise_terminal(&lease,watch)).await.is_err(){
+        let mut supervisor=Box::pin(database.supervise_terminal(&lease,watch));
+        // No SQL transaction or client input participates in live verification.
+        // Keep supervising the cancelled relay until it records an interruption.
+        let monitor=async {
+            use tokio::time::{sleep,timeout,Duration};
+            loop {
+                sleep(Duration::from_secs(2)).await;
+                let verify=gateway.verifier.verify_with_node(&context,&known);
+                match timeout(Duration::from_secs(5),Box::pin(verify)).await{
+                    Ok(Ok((current,uid))) if current.identity==verified.identity && uid==node_uid=>{},
+                    _=>break,
+                }
+            }
+        };
+        let outcome=tokio::select!{
+            result=&mut supervisor=>result,
+            _=monitor, if PORT=>{cancel.cancel();supervisor.await}
+        };
+        if outcome.is_err(){
             tracing::warn!(session_id=%lease.session_id(),"terminal ended without verified settlement");
         }
     });

@@ -19,13 +19,26 @@ type Tx<'a> = Transaction<'a, Postgres>;
 #[path = "terminal_runtime.rs"]
 mod runtime;
 
-fn ticket_digest(secret: &str) -> Result<String, ApiError> {
-    token_hash(
-        secret
-            .strip_prefix("kst1.")
-            .ok_or_else(ApiError::not_found)?,
-    )
-    .map_err(|_| ApiError::not_found())
+#[derive(Clone, Copy)]
+pub(crate) struct PortTarget {
+    pub approval_id: Uuid,
+    pub port: u16,
+}
+
+fn ticket_digest(secret: &str, port: bool) -> Result<String, ApiError> {
+    use sha2::{Digest, Sha256};
+    let prefix = if port { "ksp1." } else { "kst1." };
+    let raw = secret
+        .strip_prefix(prefix)
+        .ok_or_else(ApiError::not_found)?;
+    let legacy = token_hash(raw).map_err(|_| ApiError::not_found())?;
+    // Keep pre-upgrade PTY digests valid. Rewriting the prefix on a port
+    // ticket must never produce a digest an older PTY replica can redeem.
+    Ok(if port {
+        hex::encode(Sha256::digest(secret.as_bytes()))
+    } else {
+        legacy
+    })
 }
 
 /// Neither Debug nor Serialize. Return the secret only on the authenticated
@@ -48,6 +61,7 @@ pub struct TerminalLease {
     instance: Uuid,
     dispatch: Uuid,
     attempt: Option<TerminalAttempt>,
+    pub(crate) port: Option<u16>,
     first_deadline: Instant,
 }
 
@@ -56,7 +70,13 @@ impl TerminalLease {
         self.session_id
     }
     pub fn take_attempt(&mut self) -> Option<TerminalAttempt> {
+        if self.port.is_some() {
+            return None;
+        }
         self.attempt.take()
+    }
+    pub(crate) fn take_interactive(&mut self) -> Option<(TerminalAttempt, Option<u16>)> {
+        Some((self.attempt.take()?, self.port))
     }
 }
 
@@ -132,7 +152,8 @@ async fn recheck(
     instance: &Instance,
     id: Uuid,
     phase: Phase,
-) -> Result<(), ApiError> {
+    port: bool,
+) -> Result<Option<u16>, ApiError> {
     let attempt = match phase {
         Phase::Ticket => None,
         Phase::Redemption(id) | Phase::Active(id) | Phase::Exited(id) => Some(id),
@@ -152,6 +173,7 @@ async fn recheck(
           AND s.identity_issuer=$5 AND s.identity_subject=$6 AND s.identity_client_id IS NOT DISTINCT FROM $7
           AND s.expires_at<=to_timestamp($8::double precision) AND s.expires_at<=i.compute_lease_expires_at
           AND (i.runtime_generation,i.launch_id,i.pod_uid,i.cluster_epoch)=(s.runtime_generation,s.launch_id,s.pod_uid,s.cluster_epoch)
+          AND (s.port_approval_id IS NOT NULL)=$12
           AND s.dispatch_attempt_id IS NOT DISTINCT FROM $9
           AND (($9 IS NULL AND NOT i.slot_held AND s.instance_version=i.spec_version)
             OR ($11 AND NOT i.slot_held AND i.activity_id IS NULL)
@@ -168,11 +190,22 @@ async fn recheck(
           AND ($10 OR clock_timestamp()<s.ticket_expires_at))")
         .bind(actor.tenant_id).bind(instance.id).bind(id).bind(actor.principal_id)
         .bind(&auth.issuer).bind(&auth.subject).bind(&auth.client_id).bind(auth.expires_at).bind(attempt)
-        .bind(matches!(phase, Phase::Active(_) | Phase::Exited(_))).bind(matches!(phase,Phase::Exited(_))).fetch_one(&mut **tx).await?;
+        .bind(matches!(phase, Phase::Active(_) | Phase::Exited(_))).bind(matches!(phase,Phase::Exited(_))).bind(port).fetch_one(&mut **tx).await?;
     if !live {
         return Err(stale());
     }
-    Ok(())
+    if !port {
+        return Ok(None);
+    }
+    let approved: i32=sqlx::query_scalar("SELECT a.port FROM instance_port_approvals a JOIN terminal_sessions s
+        ON (a.tenant_id,a.id)=(s.tenant_id,s.port_approval_id)
+        WHERE s.tenant_id=$1 AND s.id=$2
+          AND (a.project_id,a.instance_id,a.principal_id,a.runtime_generation,a.launch_id,a.pod_uid,a.cluster_epoch)
+            =(s.project_id,s.instance_id,s.principal_id,s.runtime_generation,s.launch_id,s.pod_uid,s.cluster_epoch)
+          AND a.approved_at<=s.issued_at AND a.expires_at>=s.expires_at AND a.revoked_at IS NULL
+          AND clock_timestamp()<s.expires_at")
+        .bind(actor.tenant_id).bind(id).fetch_optional(&mut **tx).await?.ok_or_else(stale)?;
+    Ok(Some(u16::try_from(approved).map_err(|_| stale())?))
 }
 
 enum Phase {
@@ -190,7 +223,8 @@ impl Database {
         expected: i64,
         seconds: i64,
     ) -> Result<TerminalTicket, ApiError> {
-        self.issue_ticket(actor, id, expected, seconds, None).await
+        self.issue_ticket(actor, id, expected, seconds, None, None)
+            .await
     }
 
     pub(crate) async fn issue_ticket(
@@ -200,6 +234,7 @@ impl Database {
         expected: i64,
         seconds: i64,
         request_key: Option<&str>,
+        target: Option<PortTarget>,
     ) -> Result<TerminalTicket, ApiError> {
         use sha2::{Digest, Sha256};
         let key = request_key.map(|s| Sha256::digest(s.as_bytes()).to_vec());
@@ -255,12 +290,21 @@ impl Database {
                 "Cannot issue ticket",
             )
         })?;
-        let hash = token_hash(&secret).map_err(|_| stale())?;
+        let prefix = if target.is_some() { "ksp1." } else { "kst1." };
+        let secret = format!("{prefix}{secret}");
+        let hash = ticket_digest(&secret, target.is_some())?;
         let sid = Uuid::new_v4();
-        let inserted=sqlx::query("INSERT INTO terminal_sessions(tenant_id,project_id,instance_id,id,principal_id,
+        // Do not require new INSERT or approval-table privileges on the
+        // management role for the existing PTY ledger entry point.
+        let (column, value) = if target.is_some() {
+            (",port_approval_id", ",$19")
+        } else {
+            ("", "")
+        };
+        let sql=format!("INSERT INTO terminal_sessions(tenant_id,project_id,instance_id,id,principal_id,
             identity_issuer,identity_subject,identity_client_id,principal_version,binding_generation,grant_versions,
-            instance_version,runtime_generation,launch_id,pod_uid,cluster_epoch,issued_at,ticket_expires_at,expires_at,ticket_hash,request_key_hash)
-            SELECT $1,$2,$3,$4,$5,$6,$7,$8,r.authz_version,r.binding_generation,g.versions,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18
+            instance_version,runtime_generation,launch_id,pod_uid,cluster_epoch,issued_at,ticket_expires_at,expires_at,ticket_hash,request_key_hash{column})
+            SELECT $1,$2,$3,$4,$5,$6,$7,$8,r.authz_version,r.binding_generation,g.versions,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18{value}
             FROM sandbox_resolve_identity($6,$7,$8) r
             CROSS JOIN (SELECT jsonb_object_agg(id::text,version) AS versions FROM grants
                 WHERE tenant_id=$1 AND (project_id=$2 OR project_id IS NULL) AND principal_id=$5
@@ -268,11 +312,45 @@ impl Database {
                 AND (expires_at IS NULL OR expires_at>=$16)
                 HAVING bool_or(action='*') OR count(DISTINCT action)=2) g
             WHERE r.enabled AND r.principal_id=$5 AND r.kind IN ('USER','SERVICE')
-            ON CONFLICT (tenant_id,principal_id,instance_id,request_key_hash) WHERE request_key_hash IS NOT NULL DO NOTHING")
-            .bind(actor.tenant_id).bind(instance.project_id).bind(id).bind(sid).bind(actor.principal_id)
-            .bind(&auth.issuer).bind(&auth.subject).bind(&auth.client_id).bind(expected)
-            .bind(runtime.runtime_generation).bind(runtime.launch_id).bind(runtime.pod_uid).bind(runtime.cluster_epoch)
-            .bind(issued).bind(ticket_expires_at).bind(expires_at).bind(hash).bind(&key).execute(&mut *tx).await?;
+            ON CONFLICT (tenant_id,principal_id,instance_id,request_key_hash) WHERE request_key_hash IS NOT NULL DO NOTHING");
+        let insert = sqlx::query(&sql)
+            .bind(actor.tenant_id)
+            .bind(instance.project_id)
+            .bind(id)
+            .bind(sid)
+            .bind(actor.principal_id)
+            .bind(&auth.issuer)
+            .bind(&auth.subject)
+            .bind(&auth.client_id)
+            .bind(expected)
+            .bind(runtime.runtime_generation)
+            .bind(runtime.launch_id)
+            .bind(runtime.pod_uid)
+            .bind(runtime.cluster_epoch)
+            .bind(issued)
+            .bind(ticket_expires_at)
+            .bind(expires_at)
+            .bind(hash)
+            .bind(&key);
+        let mut details = json!({"instance_id":id,"expires_at":expires_at});
+        let insert = if let Some(t) = target {
+            let allowed:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM instance_port_approvals
+                WHERE tenant_id=$1 AND id=$2 AND project_id=$3 AND instance_id=$4 AND principal_id=$5
+                AND (runtime_generation,launch_id,pod_uid,cluster_epoch)=($6,$7,$8,$9)
+                AND port=$10 AND approved_at<=$11 AND expires_at>=$12 AND revoked_at IS NULL)")
+                .bind(actor.tenant_id).bind(t.approval_id).bind(instance.project_id).bind(id).bind(actor.principal_id)
+                .bind(runtime.runtime_generation).bind(runtime.launch_id).bind(runtime.pod_uid).bind(runtime.cluster_epoch)
+                .bind(i32::from(t.port)).bind(issued).bind(expires_at).fetch_one(&mut *tx).await?;
+            if !allowed {
+                return Err(ApiError::not_found());
+            }
+            details["approval_id"] = json!(t.approval_id);
+            details["port"] = json!(t.port);
+            insert.bind(t.approval_id)
+        } else {
+            insert
+        };
+        let inserted = insert.execute(&mut *tx).await?;
         if inserted.rows_affected() != 1 {
             if key.is_some() && sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM terminal_sessions WHERE tenant_id=$1 AND principal_id=$2 AND instance_id=$3 AND request_key_hash=$4)")
                 .bind(actor.tenant_id).bind(actor.principal_id).bind(id).bind(key).fetch_one(&mut *tx).await? {
@@ -286,18 +364,30 @@ impl Database {
             instance.project_id,
             sid,
             1,
-            "terminal.ticket_issued",
-            json!({"instance_id":id,"expires_at":expires_at}),
+            if target.is_some() {
+                "port.ticket_issued"
+            } else {
+                "terminal.ticket_issued"
+            },
+            details,
         )
         .await?;
         ready(&mut tx, &instance).await?;
-        recheck(&mut tx, actor, &instance, sid, Phase::Ticket).await?;
+        recheck(
+            &mut tx,
+            actor,
+            &instance,
+            sid,
+            Phase::Ticket,
+            target.is_some(),
+        )
+        .await?;
         tx.commit().await?;
         Ok(TerminalTicket {
             session_id: sid,
             ticket_expires_at,
             expires_at,
-            secret: format!("kst1.{secret}"),
+            secret,
         })
     }
 
@@ -308,11 +398,22 @@ impl Database {
         sid: Uuid,
         secret: &str,
     ) -> Result<TerminalLease, ApiError> {
-        let hash = ticket_digest(secret)?;
+        self.redeem_ticket(actor, id, sid, secret, false).await
+    }
+
+    pub(crate) async fn redeem_ticket(
+        &self,
+        actor: &Actor,
+        id: Uuid,
+        sid: Uuid,
+        secret: &str,
+        is_port: bool,
+    ) -> Result<TerminalLease, ApiError> {
+        let hash = ticket_digest(secret, is_port)?;
         let mut tx = self.begin(actor.tenant_id).await?;
         let instance = lock(&mut tx, actor, id).await?;
         let identity = ready(&mut tx, &instance).await?;
-        recheck(&mut tx, actor, &instance, sid, Phase::Ticket).await?;
+        let port = recheck(&mut tx, actor, &instance, sid, Phase::Ticket, is_port).await?;
         let attempt = Uuid::new_v4();
         let started = Instant::now();
         let (expires_at,namespace,until)=sqlx::query_as("UPDATE terminal_sessions s SET dispatch_attempt_id=$5,ticket_hash=NULL,redeemed_at=clock_timestamp(),
@@ -336,16 +437,29 @@ impl Database {
             instance.project_id,
             sid,
             2,
-            "terminal.redeemed",
+            if is_port {
+                "port.redeemed"
+            } else {
+                "terminal.redeemed"
+            },
             json!({"instance_id":id,"attempt_id":attempt}),
         )
         .await?;
         ready(&mut tx, &instance).await?;
-        recheck(&mut tx, actor, &instance, sid, Phase::Redemption(attempt)).await?;
+        recheck(
+            &mut tx,
+            actor,
+            &instance,
+            sid,
+            Phase::Redemption(attempt),
+            is_port,
+        )
+        .await?;
         let first_deadline = supervisor_deadline(started, until)?;
         tx.commit().await?;
         Ok(TerminalLease {
             first_deadline,
+            port,
             session_id: sid,
             actor: actor.clone(),
             instance: id,
@@ -407,6 +521,7 @@ impl Database {
             &i,
             lease.session_id,
             Phase::Active(lease.dispatch),
+            lease.port.is_some(),
         )
         .await?;
         if now(&mut tx).await? >= previous {
@@ -481,7 +596,15 @@ impl Database {
         let code = exit
             .exit_for(sid, lease.dispatch, identity)
             .ok_or_else(stale)?;
-        recheck(&mut tx, actor, &i, sid, Phase::Active(lease.dispatch)).await?;
+        recheck(
+            &mut tx,
+            actor,
+            &i,
+            sid,
+            Phase::Active(lease.dispatch),
+            lease.port.is_some(),
+        )
+        .await?;
         let settled = sqlx::query(
             "UPDATE terminal_sessions SET process_exited_at=clock_timestamp(),process_exit_code=$4
             WHERE tenant_id=$1 AND id=$2 AND dispatch_attempt_id=$3 AND exec_admitted_at IS NOT NULL
@@ -512,12 +635,24 @@ impl Database {
             i.project_id,
             sid,
             3,
-            "terminal.exited",
+            if lease.port.is_some() {
+                "port.exited"
+            } else {
+                "terminal.exited"
+            },
             json!({"instance_id":i.id,"attempt_id":lease.dispatch,"exit_code":code}),
         )
         .await?;
         ready(&mut tx, &i).await?;
-        recheck(&mut tx, actor, &i, sid, Phase::Exited(lease.dispatch)).await?;
+        recheck(
+            &mut tx,
+            actor,
+            &i,
+            sid,
+            Phase::Exited(lease.dispatch),
+            lease.port.is_some(),
+        )
+        .await?;
         tx.commit().await?;
         Ok(code)
     }
@@ -547,7 +682,11 @@ impl Database {
             i.project_id,
             lease.session_id,
             3,
-            "terminal.interrupted",
+            if lease.port.is_some() {
+                "port.interrupted"
+            } else {
+                "terminal.interrupted"
+            },
             json!({"instance_id":i.id,"termination_confirmed":false}),
         )
         .await?;

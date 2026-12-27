@@ -20,6 +20,7 @@ struct Server {
     tls: tokio_rustls::TlsConnector,
     _files: tempfile::TempDir,
     replaced: Arc<AtomicBool>,
+    replaced_node: Arc<AtomicBool>,
 }
 impl Drop for Server {
     fn drop(&mut self) {
@@ -100,7 +101,9 @@ impl Server {
         }
         .load()?;
         let replaced = Arc::new(AtomicBool::new(false));
-        let (address, peer) = cluster(&runtime, kube_tls, replaced.clone()).await?;
+        let replaced_node = Arc::new(AtomicBool::new(false));
+        let (address, peer) =
+            cluster(&runtime, kube_tls, replaced.clone(), replaced_node.clone()).await?;
         std::fs::write(
             &kubeconfig,
             serde_json::to_vec(&json!({
@@ -161,6 +164,7 @@ impl Server {
             ca,
             header,
             replaced,
+            replaced_node,
             tls: Arc::new(tls).into(),
             tasks,
             _files: files,
@@ -216,7 +220,10 @@ impl Server {
                 .await?;
             let logs = String::from_utf8_lossy(&logs);
             assert!(
-                !logs.contains("kst1.") && !logs.contains("Bearer ") && !logs.contains("hello")
+                !logs.contains("kst1.")
+                    && !logs.contains("ksp1.")
+                    && !logs.contains("Bearer ")
+                    && !logs.contains("hello")
             );
         }
         Ok(())
@@ -317,9 +324,28 @@ impl Server {
             u16,
         >,
     > {
+        self.connect_as(receipt, scope, protocol, false).await
+    }
+    async fn connect_as(
+        &self,
+        receipt: &Value,
+        scope: &str,
+        protocol: &str,
+        port: bool,
+    ) -> anyhow::Result<
+        Result<
+            tokio_tungstenite::WebSocketStream<
+                tokio_rustls::client::TlsStream<tokio::net::TcpStream>,
+            >,
+            u16,
+        >,
+    > {
         let sid = Uuid::parse_str(receipt["session_id"].as_str().unwrap())?;
-        let mut upgrade = format!("{}/{sid}/connect", self.base.replacen("https:", "wss:", 1))
-            .into_client_request()?;
+        let mut base = self.base.replacen("https:", "wss:", 1);
+        if port {
+            base = base.replace("/terminal-sessions", "/port-sessions");
+        }
+        let mut upgrade = format!("{base}/{sid}/connect").into_client_request()?;
         let headers = upgrade.headers_mut();
         headers.insert(
             "authorization",
@@ -330,7 +356,11 @@ impl Server {
             self.runtime.f.actor.tenant_id.to_string().parse()?,
         );
         headers.insert(
-            "x-terminal-ticket",
+            if port {
+                "x-port-ticket"
+            } else {
+                "x-terminal-ticket"
+            },
             receipt["ticket"].as_str().unwrap().parse()?,
         );
         headers.insert("sec-websocket-protocol", protocol.parse()?);
@@ -339,10 +369,7 @@ impl Server {
         let remote = self.tls.connect("127.0.0.1".try_into()?, remote).await?;
         match client_async(upgrade, remote).await {
             Ok((socket, response)) => {
-                assert_eq!(
-                    response.headers()["sec-websocket-protocol"],
-                    "knotsandbox.terminal.v1"
-                );
+                assert_eq!(response.headers()["sec-websocket-protocol"], protocol);
                 assert_eq!(response.headers()["cache-control"], "no-store");
                 Ok(Ok(socket))
             }
@@ -484,6 +511,7 @@ use axum::{
 
 struct Peer {
     replaced: Arc<AtomicBool>,
+    replaced_node: Arc<AtomicBool>,
     admission: Arc<AdmissionService>,
     context: RuntimeManifestContext,
     objects: std::collections::BTreeMap<String, Value>,
@@ -492,6 +520,7 @@ async fn cluster(
     runtime: &ConnectRuntime,
     tls: sandbox_platform::api_tls::ApiTls,
     replaced: Arc<AtomicBool>,
+    replaced_node: Arc<AtomicBool>,
 ) -> anyhow::Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>)> {
     let mut objects = runtime.objects.clone();
     let c = &runtime.context;
@@ -512,6 +541,7 @@ async fn cluster(
     objects.extend(support::runtime_class_guard::objects(None));
     let peer = Arc::new(Peer {
         replaced,
+        replaced_node,
         admission: runtime.service.clone(),
         context: c.clone(),
         objects,
@@ -530,7 +560,10 @@ async fn kube_request(
     request: axum::extract::Request,
 ) -> axum::response::Response {
     if let Some(object) = peer.objects.get(request.uri().path()) {
-        if object["kind"] == "Pod" && peer.replaced.load(Ordering::SeqCst) {
+        if object["kind"] == "Pod" && peer.replaced.load(Ordering::SeqCst)
+            || request.uri().path() == "/api/v1/nodes/kata-ready"
+                && peer.replaced_node.load(Ordering::SeqCst)
+        {
             let mut changed = object.clone();
             changed["metadata"]["uid"] = json!(Uuid::new_v4());
             return axum::Json(changed).into_response();
@@ -561,6 +594,22 @@ async fn kube_request(
     for key in ["stdin", "stdout", "stderr", "tty"] {
         o[key] = json!(pairs.iter().any(|(k, v)| k == key && v == "true"));
     }
+    let port = commands.get(1).is_some_and(|v| v.as_str() == "port");
+    if port {
+        assert_eq!(commands.len(), 10);
+        assert_eq!(commands[7], "8080");
+        for (index, replacement) in [(7, "8081"), (7, "08080"), (9, "1"), (1, "terminal")] {
+            let mut tampered = review.clone();
+            tampered.uid = Uuid::new_v4().to_string();
+            let opts = tampered.object.as_mut().unwrap();
+            opts["command"][index] = json!(replacement);
+            if replacement == "terminal" {
+                opts["command"].as_array_mut().unwrap().truncate(6);
+                opts["tty"] = json!(true);
+            }
+            assert!(Box::pin(peer.admission.decide(&tampered)).await.is_err());
+        }
+    }
     if Box::pin(peer.admission.decide(&review)).await.is_err() {
         return StatusCode::FORBIDDEN.into_response();
     }
@@ -570,7 +619,7 @@ async fn kube_request(
     };
     upgrade
         .protocols(["v5.channel.k8s.io"])
-        .on_upgrade(|mut socket| async move {
+        .on_upgrade(move |mut socket| async move {
             use axum::extract::ws::Message as Wire;
             while let Some(Ok(Wire::Binary(bytes))) = socket.recv().await {
                 if let Some(size) = bytes.strip_prefix(&[4]) {
@@ -587,10 +636,11 @@ async fn kube_request(
                     }
                     continue;
                 }
-                let Some(data) = bytes.strip_prefix(&[0]) else {
-                    return;
-                };
-                if data == b"exit" {
+                let ended = port && bytes.as_ref() == [255, 0];
+                if ended || !port && bytes.as_ref() == b"\x00exit" {
+                    if ended {
+                        let _ = socket.send(Wire::Binary(b"\x01tail".to_vec().into())).await;
+                    }
                     let _ = socket
                         .send(Wire::Binary(
                             b"\x03{\"status\":\"Success\"}".to_vec().into(),
@@ -599,6 +649,9 @@ async fn kube_request(
                     let _ = socket.send(Wire::Close(None)).await;
                     return;
                 }
+                let Some(data) = bytes.strip_prefix(&[0]) else {
+                    return;
+                };
                 let mut frame = vec![1];
                 frame.extend_from_slice(data);
                 if socket.send(Wire::Binary(frame.into())).await.is_err() {
@@ -664,4 +717,240 @@ async fn pod_replacement_does_not_consume_the_ticket_and_shutdown_keeps_the_slot
         server.runtime.instance.compute_lease_id
     );
     Ok(())
+}
+
+impl Server {
+    fn port_request(&self, body: Value, scope: &str) -> anyhow::Result<reqwest::RequestBuilder> {
+        Ok(self
+            .client
+            .post(self.base.replace("/terminal-sessions", "/port-sessions"))
+            .header("x-tenant-id", self.runtime.f.actor.tenant_id.to_string())
+            .header("idempotency-key", Uuid::new_v4().to_string())
+            .header(
+                "if-match",
+                format!("\"{}\"", self.runtime.instance.spec_version),
+            )
+            .bearer_auth(self.token(scope)?)
+            .json(&body))
+    }
+}
+
+#[tokio::test]
+#[ignore = "signed port session gateway with disposable PostgreSQL and admission"]
+async fn port_tickets_require_exact_product_approval() -> anyhow::Result<()> {
+    let _serial = support::serial().await;
+    let mut server = Box::pin(Server::start()).await?;
+    let approval = Uuid::new_v4();
+    let body = json!({"approval_id":approval,"port":8080,"duration_seconds":45});
+    let mut injected = body.clone();
+    injected["url"] = json!("https://other.invalid");
+    assert_eq!(
+        server.port_request(injected, FULL)?.send().await?.status(),
+        400
+    );
+    assert_eq!(
+        server
+            .port_request(body.clone(), FULL)?
+            .send()
+            .await?
+            .status(),
+        404
+    );
+    server.approve(approval, 1).await?;
+    assert_eq!(
+        server
+            .port_request(body.clone(), FULL)?
+            .send()
+            .await?
+            .status(),
+        404
+    );
+    let approval = Uuid::new_v4();
+    server.approve(approval, 0).await?;
+    for (port, seconds, scope, status) in [
+        (80, 45, FULL, 400),
+        (8081, 45, FULL, 404),
+        (8080, 180, FULL, 404),
+        (8080, 45, "sandbox:access sessions:create", 404),
+        (8080, 45, FULL, 201),
+    ] {
+        let request = json!({"approval_id":approval,"port":port,"duration_seconds":seconds});
+        assert_eq!(
+            server.port_request(request, scope)?.send().await?.status(),
+            status
+        );
+    }
+    server.stop().await
+}
+
+const PORT: &str = "knotsandbox.port.v1";
+
+impl Server {
+    async fn approve(&self, approval: Uuid, offset: i64) -> anyhow::Result<()> {
+        let f = &self.runtime.f;
+        let mut tx = f.owner_transaction().await?;
+        let result=sqlx::query("INSERT INTO instance_port_approvals
+            (tenant_id,id,project_id,instance_id,principal_id,runtime_generation,launch_id,pod_uid,cluster_epoch,port,expires_at)
+            SELECT tenant_id,$3,project_id,id,$4,runtime_generation+$5,launch_id,pod_uid,cluster_epoch,8080,clock_timestamp()+interval '2 minutes'
+            FROM instances WHERE tenant_id=$1 AND id=$2")
+            .bind(f.actor.tenant_id).bind(self.runtime.instance.id).bind(approval).bind(f.actor.principal_id).bind(offset)
+            .execute(&mut *tx).await?;
+        assert_eq!(result.rows_affected(), 1);
+        tx.commit().await?;
+        Ok(())
+    }
+    async fn port_ticket(&self, approval: Uuid) -> anyhow::Result<Value> {
+        self.approve(approval, 0).await?;
+        let response = self
+            .port_request(
+                json!({"approval_id":approval,"port":8080,"duration_seconds":45}),
+                FULL,
+            )?
+            .send()
+            .await?;
+        assert_eq!(response.status(), 201);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let receipt = response.json::<Value>().await?;
+        assert!(receipt["ticket"].as_str().unwrap().starts_with("ksp1."));
+        Ok(receipt)
+    }
+    async fn revoke(&self, id: Uuid) -> anyhow::Result<()> {
+        let f = &self.runtime.f;
+        let mut tx = f.owner_transaction().await?;
+        assert_eq!(sqlx::query("UPDATE instance_port_approvals SET revoked_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2")
+            .bind(f.actor.tenant_id).bind(id).execute(&mut *tx).await?.rows_affected(),1);
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+#[ignore = "real signed WSS gateway, PostgreSQL admission and v5 Kubernetes peer"]
+async fn port_approval_cannot_be_replayed_or_converted_into_pty() -> anyhow::Result<()> {
+    let _serial = support::serial().await;
+    tokio::time::timeout(Duration::from_secs(12), Box::pin(port_round_trip())).await?
+}
+async fn port_round_trip() -> anyhow::Result<()> {
+    let mut server = Box::pin(Server::start()).await?;
+    let approval = Uuid::new_v4();
+    let rejected = server.port_ticket(approval).await?;
+    server.revoke(approval).await?;
+    assert_eq!(
+        server.connect_as(&rejected, FULL, PORT, true).await?.err(),
+        Some(409)
+    );
+    let receipt = server.port_ticket(Uuid::new_v4()).await?;
+    let mut forged = receipt.clone();
+    forged["ticket"] = json!(
+        receipt["ticket"]
+            .as_str()
+            .unwrap()
+            .replace("ksp1.", "kst1.")
+    );
+    let pty = "knotsandbox.terminal.v1";
+    assert_eq!(server.connect(&forged, FULL, pty).await?.err(), Some(404));
+    assert_eq!(
+        server.connect_as(&receipt, FULL, pty, true).await?.err(),
+        Some(400)
+    );
+    assert_eq!(
+        server
+            .connect_as(&receipt, "sandbox:access sessions:create", PORT, true)
+            .await?
+            .err(),
+        Some(404)
+    );
+    let mut socket = server
+        .connect_as(&receipt, FULL, PORT, true)
+        .await?
+        .map_err(|s| anyhow::anyhow!("unexpected status {s}"))?;
+    assert_eq!(
+        server.connect_as(&receipt, FULL, PORT, true).await?.err(),
+        Some(404)
+    );
+    let frame = Message::Binary(vec![0, 1, 3, 4, 255, 0].into());
+    socket.send(frame.clone()).await?;
+    assert_eq!(socket.next().await.unwrap()?, frame);
+    socket
+        .send(Message::Text(r#"{"type":"end"}"#.into()))
+        .await?;
+    assert_eq!(
+        socket.next().await.unwrap()?,
+        Message::Binary(b"tail".to_vec().into())
+    );
+    assert!(matches!(socket.next().await, Some(Ok(Message::Close(_)))));
+    verify_slot_returned(&mut server).await
+}
+
+enum Loss {
+    Approval,
+    Pod,
+    Node,
+}
+async fn lost_port_authority(loss: Loss) -> anyhow::Result<()> {
+    let mut server = Box::pin(Server::start()).await?;
+    let approval = Uuid::new_v4();
+    let receipt = server.port_ticket(approval).await?;
+    let mut socket = server
+        .connect_as(&receipt, FULL, PORT, true)
+        .await?
+        .map_err(|s| anyhow::anyhow!("unexpected status {s}"))?;
+    let frame = Message::Binary(b"hello".to_vec().into());
+    socket.send(frame.clone()).await?;
+    assert_eq!(socket.next().await.unwrap()?, frame);
+    match loss {
+        Loss::Approval => server.revoke(approval).await?,
+        Loss::Pod => server.replaced.store(true, Ordering::SeqCst),
+        Loss::Node => server.replaced_node.store(true, Ordering::SeqCst),
+    }
+    assert!(matches!(
+        socket.next().await,
+        None | Some(Err(_)) | Some(Ok(Message::Close(_)))
+    ));
+    server.stop().await?;
+    let f = &server.runtime.f;
+    let after = f
+        .database
+        .get_instance(&f.actor, server.runtime.instance.id)
+        .await
+        .map_err(api_failure)?;
+    assert!(after.slot_held);
+    assert_eq!(after.spec_version, server.runtime.instance.spec_version + 1);
+    let mut tx = f.owner_transaction().await?;
+    assert!(sqlx::query_scalar::<_,bool>("SELECT interrupted_at IS NOT NULL AND process_exited_at IS NULL AND termination_proof_id IS NULL FROM terminal_sessions WHERE tenant_id=$1 AND id=$2")
+        .bind(f.actor.tenant_id).bind(Uuid::parse_str(receipt["session_id"].as_str().unwrap())?).fetch_one(&mut *tx).await?);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "active approved port against disposable PostgreSQL and Kubernetes peer"]
+async fn port_closes_on_approval_loss_without_releasing_the_slot() -> anyhow::Result<()> {
+    let _serial = support::serial().await;
+    tokio::time::timeout(
+        Duration::from_secs(12),
+        Box::pin(lost_port_authority(Loss::Approval)),
+    )
+    .await?
+}
+
+#[tokio::test]
+#[ignore = "active approved port against disposable PostgreSQL and Kubernetes peer"]
+async fn port_closes_on_pod_loss_without_releasing_the_slot() -> anyhow::Result<()> {
+    let _serial = support::serial().await;
+    tokio::time::timeout(
+        Duration::from_secs(12),
+        Box::pin(lost_port_authority(Loss::Pod)),
+    )
+    .await?
+}
+
+#[tokio::test]
+#[ignore = "active approved port against disposable PostgreSQL and Kubernetes peer"]
+async fn port_closes_on_node_loss_without_releasing_the_slot() -> anyhow::Result<()> {
+    let _serial = support::serial().await;
+    tokio::time::timeout(
+        Duration::from_secs(12),
+        Box::pin(lost_port_authority(Loss::Node)),
+    )
+    .await?
 }

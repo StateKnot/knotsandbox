@@ -1,4 +1,4 @@
-//! One authorized PTY attempt. The caller owns ticket redemption, launch
+//! One authorized PTY or approved loopback TCP attempt. The caller owns ticket redemption, launch
 //! verification, the activity slot, revocation and durable safety-stop recovery.
 //! No local disconnect, guest output or WebSocket close proves a remote exit.
 use crate::{
@@ -29,6 +29,7 @@ use tokio_tungstenite::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+pub const PORT_PROTOCOL: &str = "knotsandbox.port.v1";
 pub const PROTOCOL: &str = "knotsandbox.terminal.v1";
 const INPUT: usize = 32 * 1024;
 const STATUS: usize = 16 * 1024;
@@ -113,6 +114,16 @@ impl TerminalAttempt {
         verified: &VerifiedRuntime,
         revoked: CancellationToken,
     ) -> Result<(Response, TerminalWatch), TerminalError> {
+        self.upgrade_for(ws, client, verified, revoked, None)
+    }
+    pub(crate) fn upgrade_for(
+        self,
+        ws: WebSocketUpgrade,
+        client: Client,
+        verified: &VerifiedRuntime,
+        revoked: CancellationToken,
+        port: Option<u16>,
+    ) -> Result<(Response, TerminalWatch), TerminalError> {
         let remaining = (self.expires_at - Utc::now())
             .to_std()
             .map_err(|_| TerminalError::Expired)?;
@@ -123,11 +134,15 @@ impl TerminalAttempt {
         if revoked.is_cancelled() {
             return Err(TerminalError::Revoked);
         }
-        let ws = ws.protocols([PROTOCOL]);
+        let ws = ws.protocols([if port.is_some() {
+            PORT_PROTOCOL
+        } else {
+            PROTOCOL
+        }]);
         if ws.selected_protocol().is_none() {
             return Err(TerminalError::Protocol);
         }
-        let request = self.exec_request(client.clone(), verified)?;
+        let request = self.exec_request(client.clone(), verified, port)?;
         let (mut tx, rx) = oneshot::channel();
         let watch = TerminalWatch {
             result: rx,
@@ -155,7 +170,7 @@ impl TerminalAttempt {
                         Some(bounded_config()),
                     )
                     .await;
-                    let process_exit_code = relay(socket, remote).await?;
+                    let process_exit_code = relay(socket, remote, port.is_some()).await?;
                     Ok(TerminalExit {
                         session_id: self.session_id,
                         dispatch_attempt_id: self.dispatch_attempt_id,
@@ -179,6 +194,7 @@ impl TerminalAttempt {
         &self,
         client: Client,
         verified: &VerifiedRuntime,
+        port: Option<u16>,
     ) -> Result<axum::http::Request<Vec<u8>>, TerminalError> {
         let id = self.identity;
         let namespace = self.namespace.as_bytes();
@@ -213,17 +229,25 @@ impl TerminalAttempt {
             stdin: true,
             stdout: true,
             stderr: false,
-            tty: true,
+            tty: port.is_none(),
             ..Default::default()
         };
-        let command = [
+        let mut command = vec![
             "/usr/local/bin/sandbox-runner".to_owned(),
-            "terminal".into(),
+            if port.is_some() { "port" } else { "terminal" }.into(),
             "--session-id".into(),
             self.session_id.to_string(),
             "--dispatch-attempt-id".into(),
             self.dispatch_attempt_id.to_string(),
         ];
+        if let Some(port) = port {
+            command.extend([
+                "--port".into(),
+                port.to_string(),
+                "--expires-at-ms".into(),
+                self.expires_at.timestamp_millis().to_string(),
+            ]);
+        }
         kube::core::Request::new(api.resource_url())
             .exec(&verified.pod_name, command, &params)
             .map_err(|_| TerminalError::Binding)
@@ -308,14 +332,25 @@ impl Output {
 async fn relay<S: AsyncRead + AsyncWrite + Unpin>(
     mut user: WebSocket,
     mut remote: WebSocketStream<S>,
+    port: bool,
 ) -> Result<i32, TerminalError> {
     use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
     let mut output = Output::default();
+    let mut ended = false;
     loop {
         tokio::select! {
             item = user.recv() => {
                 let message = item.and_then(Result::ok).ok_or(TerminalError::Interrupted)?;
-                if let Some(frame) = input(message)? {
+                let frame=match message{
+                    User::Text(text) if port && !ended && text.as_str()==r#"{"type":"end"}"#=>{
+                        ended=true;
+                        Some(Remote::Binary(vec![255,0].into()))
+                    }
+                    User::Text(_) if port=>return Err(TerminalError::Protocol),
+                    User::Binary(_) if ended=>return Err(TerminalError::Protocol),
+                    other=>input(other)?,
+                };
+                if let Some(frame) = frame {
                     timeout(WRITE_TIMEOUT, remote.send(frame)).await
                         .map_err(|_| TerminalError::SlowPeer)?
                         .map_err(|_| TerminalError::Interrupted)?;

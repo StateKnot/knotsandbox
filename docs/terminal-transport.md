@@ -43,7 +43,9 @@
 
 ## 微服务接入
 
-1. DBA 预先创建独立的 `sandbox_terminal` 登录角色，禁止继承其他角色、建库、建角色、复制和绕过 RLS。通过迁移专用身份运行 `sandboxd --role migrate`，安装迁移 0056 和按角色授权的 SQL。后补登录角色时重新执行同一迁移入口。不能把管理 API 数据库口令交给网关。
+如需访问来宾内已运行的 TCP 服务，请按[授权端口代理](port-proxy.md)配置独立审批。两类会话共用进程和并发限制，票据和协议不能互换。
+
+1. DBA 预先创建独立的 `sandbox_terminal` 登录角色，禁止继承其他角色、建库、建角色、复制和绕过 RLS。通过迁移专用身份运行 `sandboxd --role migrate`，安装迁移 0057 和按角色授权的 SQL。后补登录角色时重新执行同一迁移入口。不能把管理 API 数据库口令交给网关。
 2. 在独立进程部署 `sandboxd --role terminal`。为 `SANDBOX_DATABASE_URL` 配置该登录角色及 `sslmode=verify-full`，设置数据库 CA。配置 `SANDBOX_OIDC_ISSUER`、`SANDBOX_OIDC_JWKS_URL` 和 `SANDBOX_OIDC_AUDIENCE`。作用域模式与管理端一致。启用 `SANDBOX_OIDC_SCOPE_PROFILE=action-scopes` 时需包含基础作用域和下文两项动作。不要挂载浏览器会话、OSS、签名或迁移凭据。
 3. 设置 `SANDBOX_LISTEN` 与 `SANDBOX_API_TLS_CERT_FILE`、`SANDBOX_API_TLS_KEY_FILE`、`SANDBOX_API_TLS_CA_FILE`、`SANDBOX_API_TLS_SERVER_NAME`。只在明确的本机开发模式允许回环明文。入口必须支持 HTTP/1.1 升级，禁用重试、重定向、请求头和正文采集，关闭连接缓冲。终端票据和授权头不得进入代理日志。限制允许访问该入口的服务。
 4. 为 `SANDBOX_DEPLOYMENT_CERTIFICATION_ID` 配置已审查的目标集群证据引用。网关使用现有 CONNECT 准入所绑定的 Kubernetes 网关身份，配置与执行网关完全一致的 RuntimeClass、DNS、存储和安全策略。正式启用前验证节点、Pod、PVC、PV、网络策略读取、CONNECT 准入和可信停机回收。不能给管理 API 新增 exec 权限。集群内须按其他进程的部署方式注入 `SANDBOX_PROCESS_POD_UID`。默认每副本最多 4 个并发连接，`SANDBOX_GATEWAY_CONCURRENCY` 可设置为 1 至 32。

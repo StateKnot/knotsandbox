@@ -382,7 +382,7 @@ async fn snapshot(owner: &PgPool, scopes: &[Scope]) -> anyhow::Result<Snapshot> 
     facts.insert("platform_configuration".to_owned(), config);
     // Exclude only additive 0042/0045/0046/0047/0049/0050/0052/0053 relations. Every historical relation's
     // RLS flags and complete policy rows remain in the exact comparison.
-    let rls: Value = sqlx::query_scalar("SELECT coalesce(jsonb_agg(to_jsonb(r) ORDER BY r.relname),'[]'::jsonb) FROM (SELECT c.relname,c.relrowsecurity,c.relforcerowsecurity,(SELECT jsonb_agg(to_jsonb(p) ORDER BY p.polname) FROM pg_policy p WHERE p.polrelid=c.oid) AS policies FROM pg_class c WHERE c.relnamespace='public'::regnamespace AND c.relkind IN('r','p') AND c.relname NOT IN('automation_notifications','launch_resource_contracts','quota_resource_receipts','launch_quota_bindings','quota_resource_legacy_baseline','launch_pod_resource_observations','launch_registration_legacy_baseline','node_image_reader_grants','node_image_reader_audit','operation_dispatch_scan_positions','instance_idle_policies','project_idle_defaults','instance_idle_origins','workspace_delete_delegations','workspace_retention_dispatch','terminal_sessions')) r").fetch_one(owner).await?;
+    let rls: Value = sqlx::query_scalar("SELECT coalesce(jsonb_agg(to_jsonb(r) ORDER BY r.relname),'[]'::jsonb) FROM (SELECT c.relname,c.relrowsecurity,c.relforcerowsecurity,(SELECT jsonb_agg(to_jsonb(p) ORDER BY p.polname) FROM pg_policy p WHERE p.polrelid=c.oid) AS policies FROM pg_class c WHERE c.relnamespace='public'::regnamespace AND c.relkind IN('r','p') AND c.relname NOT IN('automation_notifications','launch_resource_contracts','quota_resource_receipts','launch_quota_bindings','quota_resource_legacy_baseline','launch_pod_resource_observations','launch_registration_legacy_baseline','node_image_reader_grants','node_image_reader_audit','operation_dispatch_scan_positions','instance_idle_policies','project_idle_defaults','instance_idle_origins','workspace_delete_delegations','workspace_retention_dispatch','terminal_sessions','instance_port_approvals')) r").fetch_one(owner).await?;
     facts.insert("existing_rls_policies".to_owned(), rls);
     // A trigger name alone is not its identity: append_only already protects
     // older tables. Match each new 0045/0046/0047 trigger by its exact relation and name.
@@ -394,6 +394,7 @@ async fn snapshot(owner: &PgPool, scopes: &[Scope]) -> anyhow::Result<Snapshot> 
           WHERE NOT t.tgisinternal AND c.relnamespace='public'::regnamespace
             AND t.tgname NOT IN('immutable_automation_notification','automation_notification_no_delete','domain_event_stream_automation_notification_capture','worker_dispatch_hint')
             AND (c.relname,t.tgname) NOT IN (
+              ('instance_port_approvals','port_approval_immutable'),
               ('launch_resource_contracts','append_only'),
               ('quota_resource_receipts','append_only'),
               ('launch_quota_bindings','append_only'),
@@ -445,6 +446,9 @@ async fn snapshot(owner: &PgPool, scopes: &[Scope]) -> anyhow::Result<Snapshot> 
               'public.sandbox_idle_grant_versions(uuid,uuid,uuid,timestamptz)',
               'public.sandbox_idle_authorized(uuid,uuid)',
               'public.sandbox_admit_terminal_connect(uuid,uuid,uuid,uuid,uuid,bigint,uuid,uuid,uuid,text)',
+              'public.sandbox_guard_port_approval()',
+              'public.sandbox_admit_interactive_v54(uuid,uuid,uuid,uuid,uuid,bigint,uuid,uuid,uuid,text)',
+              'public.sandbox_admit_port_connect(uuid,uuid,uuid,uuid,uuid,bigint,uuid,uuid,uuid,text,integer,bigint)',
               'public.sandbox_reclamation_grants(uuid,uuid,uuid,timestamptz)',
               'public.sandbox_reclamation_authorized(uuid,uuid,uuid)',
               'public.sandbox_queue_workspace_retention()',
@@ -466,6 +470,14 @@ async fn assert_terminal_upgrade(owner: &PgPool, installed: bool) -> anyhow::Res
             AND replace(replace(pg_get_expr(p.polwithcheck,p.polrelid),'public.',''),' ','')='(tenant_id=sandbox_current_tenant_id())')
           AND NOT has_table_privilege('sandbox_app',c.oid,'DELETE,UPDATE,INSERT')
           AND NOT has_column_privilege('sandbox_app',c.oid,'termination_proof_id','UPDATE,INSERT')
+          AND NOT has_column_privilege('sandbox_app',c.oid,'port_approval_id','UPDATE,INSERT')
+          AND EXISTS(SELECT 1 FROM pg_class a WHERE a.oid='public.instance_port_approvals'::regclass
+            AND a.relowner=current_user::regrole AND a.relrowsecurity AND a.relforcerowsecurity
+            AND NOT has_any_column_privilege('sandbox_app',a.oid,'SELECT,INSERT,UPDATE')
+            AND NOT has_any_column_privilege('sandbox_admission',a.oid,'SELECT,INSERT,UPDATE')
+            AND EXISTS (SELECT 1 FROM pg_trigger t WHERE t.tgrelid=a.oid AND t.tgname='port_approval_immutable' AND t.tgenabled='O'))
+          AND NOT has_function_privilege('sandbox_admission','public.sandbox_admit_interactive_v54(uuid,uuid,uuid,uuid,uuid,bigint,uuid,uuid,uuid,text)','EXECUTE')
+          AND has_function_privilege('sandbox_admission','public.sandbox_admit_port_connect(uuid,uuid,uuid,uuid,uuid,bigint,uuid,uuid,uuid,text,integer,bigint)','EXECUTE')=$1
           AND has_column_privilege('sandbox_app',c.oid,'process_exit_code','UPDATE')=$1
           AND NOT has_column_privilege('sandbox_app',c.oid,'exec_admission_uid','UPDATE,INSERT')
           AND NOT has_column_privilege('sandbox_app',c.oid,'exec_admitted_at','UPDATE,INSERT')

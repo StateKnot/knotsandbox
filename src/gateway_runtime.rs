@@ -72,6 +72,14 @@ impl GatewayRuntime {
         context: &RuntimeManifestContext,
         known: &KnownRuntimeResources,
     ) -> Result<VerifiedRuntime, RuntimeError> {
+        Ok(self.verify_with_node(context, known).await?.0)
+    }
+
+    pub(crate) async fn verify_with_node(
+        &self,
+        context: &RuntimeManifestContext,
+        known: &KnownRuntimeResources,
+    ) -> Result<(VerifiedRuntime, String), RuntimeError> {
         let scheduled = self.verify_scheduled(context, known).await?;
         require(
             scheduled.pod.status.as_ref().is_some_and(|s| {
@@ -90,7 +98,12 @@ impl GatewayRuntime {
             }),
             "current workload is not Ready",
         )?;
-        Ok(scheduled.verified)
+        let uid = scheduled
+            .node
+            .metadata
+            .uid
+            .ok_or(RuntimeError::MissingIdentity)?;
+        Ok((scheduled.verified, uid))
     }
 
     pub(crate) async fn verify_scheduled(

@@ -18,8 +18,9 @@ impl Database {
         id: Uuid,
         sid: Uuid,
         secret: &str,
+        port: bool,
     ) -> Result<(RuntimeManifestContext, KnownRuntimeResources), ApiError> {
-        let hash = super::ticket_digest(secret)?;
+        let hash = super::ticket_digest(secret, port)?;
         let tenant = actor.tenant_id;
         let mut tx = self.begin(tenant).await?;
         let i = load_instance(&mut tx, tenant, id, false).await?;
@@ -29,7 +30,7 @@ impl Database {
         if !valid {
             return Err(ApiError::not_found());
         }
-        recheck(&mut tx, actor, &i, sid, Phase::Ticket).await?;
+        recheck(&mut tx, actor, &i, sid, Phase::Ticket, port).await?;
         let identity = ready(&mut tx, &i).await?;
         let r=sqlx::query("SELECT i.namespace,w.storage_class,w.size_gib,t.image_ref,t.image_digest,
             t.status='APPROVED' AS template_approved,p.status='APPROVED' AS policy_approved,p.rules

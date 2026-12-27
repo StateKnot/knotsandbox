@@ -27,4 +27,5 @@ GRANT SELECT ON file_transfers TO sandbox_admission;
 GRANT EXECUTE ON FUNCTION sandbox_check_file_connect(uuid,uuid,uuid,uuid,boolean) TO sandbox_admission;
 GRANT SELECT(tenant_id,project_id,id,instance_id) ON terminal_sessions TO sandbox_admission;
 GRANT EXECUTE ON FUNCTION sandbox_admit_terminal_connect(uuid,uuid,uuid,uuid,uuid,bigint,uuid,uuid,uuid,text) TO sandbox_admission;
+GRANT EXECUTE ON FUNCTION sandbox_admit_port_connect(uuid,uuid,uuid,uuid,uuid,bigint,uuid,uuid,uuid,text,integer,bigint) TO sandbox_admission;
 COMMIT;

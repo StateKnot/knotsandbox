@@ -1185,6 +1185,139 @@ paths:
           description: Terminal connection limit reached.
         '503':
           "$ref": "#/components/responses/Unavailable"
+  "/v1/instances/{id}/port-sessions":
+    parameters:
+    - "$ref": "#/components/parameters/TenantId"
+    - "$ref": "#/components/parameters/ResourceId"
+    post:
+      tags: [Terminals]
+      operationId: issuePortTicket
+      summary: Request a single-use guest TCP ticket from the independent terminal gateway
+      description: |
+        Use the configured terminal listener, with a direct bearer token only. No query,
+        Cookie or Origin. Both sessions:create and instances:hard_stop are required.
+        Requires a current operator approval for this tenant, project, principal,
+        launch, Pod UID and exact guest IPv4 loopback TCP port. No destination
+        address or URL is accepted. The service must already be listening.
+        Duration must fit the approval, identity, grants and compute lease. An unused
+        ticket reserves no activity slot. Save the request key before submission.
+        A successful ticket is disclosed once. Never log the reply. A repeated key
+        cannot issue another ticket, even if the response was lost. An ambiguous
+        result requires reconciliation. Never automatically replace the key.
+        Disconnecting after redemption may stop the entire instance.
+      parameters:
+      - "$ref": "#/components/parameters/IdempotencyKey"
+      - "$ref": "#/components/parameters/IfMatch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [approval_id, port, duration_seconds]
+              properties:
+                approval_id: { type: string, format: uuid }
+                port: { type: integer, minimum: 1024, maximum: 65535 }
+                duration_seconds:
+                  type: integer
+                  minimum: 1
+                  maximum: 3600
+      responses:
+        '201':
+          description: Secret sent once. Redeem within 30 seconds and before the earlier session expiry.
+          headers:
+            X-Request-ID:
+              "$ref": "#/components/headers/RequestId"
+            Cache-Control:
+              schema: { type: string, const: no-store }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [session_id, ticket, ticket_expires_at, expires_at]
+                properties:
+                  session_id: { type: string, format: uuid }
+                  ticket:
+                    type: string
+                    pattern: '^ksp1\.[A-Za-z0-9_-]{43}$'
+                  ticket_expires_at: { type: string, format: date-time }
+                  expires_at: { type: string, format: date-time }
+        '400':
+          "$ref": "#/components/responses/BadRequest"
+        '401':
+          "$ref": "#/components/responses/Unauthenticated"
+        '403':
+          "$ref": "#/components/responses/Forbidden"
+        '404':
+          "$ref": "#/components/responses/NotFound"
+        '409':
+          description: Key already used, activity slot busy, or authority or runtime changed.
+          content:
+            application/problem+json:
+              schema:
+                "$ref": "#/components/schemas/Problem"
+        '412':
+          "$ref": "#/components/responses/VersionMismatch"
+        '413':
+          description: Ticket request exceeds 1024 bytes.
+        '415':
+          description: JSON body required.
+        '428':
+          "$ref": "#/components/responses/PreconditionRequired"
+        '429':
+          description: Outstanding ticket limit reached.
+        '503':
+          "$ref": "#/components/responses/Unavailable"
+  "/v1/instances/{id}/port-sessions/{session_id}/connect":
+    parameters:
+    - "$ref": "#/components/parameters/TenantId"
+    - "$ref": "#/components/parameters/ResourceId"
+    - name: session_id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    get:
+      tags: [Terminals]
+      operationId: connectPort
+      summary: Upgrade a direct HTTP/1.1 connection to a single guest TCP stream
+      description: |
+        WSS on the separate terminal listener. Present a fresh bearer token for
+        the original identity plus the ticket in a private header. No browser
+        credentials, Origin, request body, query, redirects or reconnects.
+        Use knotsandbox.port.v1 with binary payloads (1..32768 bytes each).
+        Send the exact text {"type":"end"} once to half-close input, then only
+        receive. No resize or destination controls. A close does not prove process
+        exit. After a lost handshake or disconnect check instance history and state.
+      parameters:
+      - name: X-Port-Ticket
+        in: header
+        required: true
+        schema: { type: string, pattern: '^ksp1\.[A-Za-z0-9_-]{43}$' }
+      - name: Sec-WebSocket-Protocol
+        in: header
+        required: true
+        schema: { type: string, const: knotsandbox.port.v1 }
+      responses:
+        '101':
+          description: WebSocket accepted. The remote process may still fail admission.
+          headers:
+            Sec-WebSocket-Protocol:
+              schema: { type: string, const: knotsandbox.port.v1 }
+        '400':
+          "$ref": "#/components/responses/BadRequest"
+        '401':
+          "$ref": "#/components/responses/Unauthenticated"
+        '403':
+          "$ref": "#/components/responses/Forbidden"
+        '404':
+          "$ref": "#/components/responses/NotFound"
+        '409':
+          description: Session, launch, grants or activity changed.
+        '429':
+          description: Terminal connection limit reached.
+        '503':
+          "$ref": "#/components/responses/Unavailable"
   "/v1/instances/{id}/executions":
     parameters:
     - "$ref": "#/components/parameters/TenantId"

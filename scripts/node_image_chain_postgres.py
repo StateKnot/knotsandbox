@@ -95,8 +95,8 @@ def owned_postgres(evidence_dir: Path, identity_env_file: Path | None = None):
         expected = [{"version": int(path.name.split("_", 1)[0]), "success": True,
                      "sha384": hashlib.sha384(path.read_bytes()).hexdigest()}
                     for path in sorted((ROOT / "migrations").glob("*.sql"))]
-        if [entry["version"] for entry in expected] != [*range(1, 38), *range(39, 57)]:
-            raise RuntimeError("chain fixture requires exact formal migrations 1..37+39..56")
+        if [entry["version"] for entry in expected] != [*range(1, 38), *range(39, 58)]:
+            raise RuntimeError("chain fixture requires exact formal migrations 1..37+39..57")
         image = fixture.approved_image()
         receipt["postgresImage"] = image
         docker, environment = fixture.local_docker()
