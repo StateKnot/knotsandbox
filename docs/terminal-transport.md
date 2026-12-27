@@ -12,6 +12,8 @@
 
 ### 请求顺序
 
+Node.js 22 及以上的微服务可直接使用 [TypeScript SDK 的 openTerminal](../sdk/typescript/README.md#interactive-terminal)。传入独立网关的 HTTPS 地址、身份提供方、租户、实例、强 ETag、已持久化的请求键、会话时长和输出回调即可。SDK 会完成以下两次请求。不要提前另行申请票据。部署时须让 HTTPS 与 WSS 同时信任网关证书，保持两端时钟同步。
+
 - 从管理 API 读取实例强 ETag。向受信任的独立网关发送 `POST /v1/instances/{id}/terminal-sessions`。携带 `Authorization: Bearer …`、`X-Tenant-ID`、`If-Match`、`Idempotency-Key` 和 JSON 正文 `{"duration_seconds":45}`。请求体上限 1024 字节。每实例同时最多 8 张未过期且未兑换的票据。
 - 201 响应包含 `session_id`、`ticket`、`ticket_expires_at` 和 `expires_at`。同一租户、主体、实例和请求键只签发一次，重放不会拿到密钥。若响应不明，检查事件与实例状态，等原票据失效后由调用方明确决定是否重新申请。遇到 412 重新读取版本，遇到 429 等待未用票据失效或网关容量恢复。
 - 使用支持自定义请求头的 WSS 客户端访问同一网关的 `/v1/instances/{id}/terminal-sessions/{session_id}/connect`。再次提供同一身份的有效 Bearer 凭据、相同租户及 `X-Terminal-Ticket`。只声明 `knotsandbox.terminal.v1`。不接受查询串、Origin、Cookie 或升级请求体。101 仅确认 WebSocket 升级，远端执行还要经过 CONNECT 准入。不得自动重连。连接关闭后用事件和实例状态核对结果。
@@ -43,6 +45,8 @@
 
 客户端只接收二进制终端输出。必须使用隔离的终端渲染器，禁用剪贴板、外部链接自动打开及其他宿主操作。禁止把来宾字节当成 HTML、可信退出回执或控制消息。关闭连接后不得推断退出码。
 
+SDK 每次只允许一次写入或窗口调整，调用方须等待完成后再写。输出回调按顺序处理，处理期间暂停读取，等待中的消息最多 64 条，含正在交付的字节总计最多 128 KiB。写入或输出回调超出 5 秒将断开。调用 `close()` 或取消信号也可能触发整机停机。`closed` 返回传输结果，业务方须从实例和事件接口核实进程退出与资源回收结果。
+
 远端要求 Kubernetes `v5.channel.k8s.io` 和独立的 TTY，合并标准输出与标准错误。通道 0 承载输入，1 承载输出，3 承载退出状态，4 承载窗口尺寸。远端单帧和单条消息均限 64 KiB，状态合计最多 16 KiB。每次写最多等待 5 秒，传输模块不维护无界队列。两端都受绝对截止时间和撤销信号控制。
 
 ## 来宾环境
@@ -58,4 +62,4 @@ python3 -B /pty-test.py /usr/local/bin/sandbox-runner
 /test-terminal --include-ignored --nocapture
 ```
 
-测试通过两个真实回环 WebSocket 和 Linux 伪终端验证收发。Kubernetes API 和 kubelet 由协议测试端代替。账本用 `scripts/test-local-acceptance.py` 中的 `terminal_ledger` 组独立验证。`grants` 组覆盖签名 API 和实际 Node SDK，`admission` 组通过独立数据库角色和回环连接覆盖并发准入、管理撤权、退出与断线。同组的三个 HTTP 专项从正式终端进程出发，经双向 WebSocket 验证连接，另覆盖 Pod 身份不符、正常退出再申请、网关关停和票据重放。生产开放前仍需客户端和真实集群验证。
+测试通过两个真实回环 WebSocket 和 Linux 伪终端验证收发。Kubernetes API 和 kubelet 由协议测试端代替。账本用 `scripts/test-local-acceptance.py` 中的 `terminal_ledger` 组独立验证。`grants` 组覆盖签名 API 和实际 Node SDK，`admission` 组通过独立数据库角色和回环连接覆盖并发准入、管理撤权、退出与断线。同组的四个 HTTP 专项从正式终端进程出发，覆盖 Pod 身份不符、正常退出再申请、网关关停和票据重放。其中一项运行构建后的 Node SDK，使用临时 CA 验证 HTTPS、WSS、窗口尺寸、二进制收发和可信退出后再次申请。生产开放前仍需真实集群验证。

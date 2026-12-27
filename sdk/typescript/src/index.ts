@@ -8,6 +8,7 @@ export * from "./transport.js";
 export * from "./events.js";
 export * from "./output-stream.js";
 export * from "./files.js";
+export * from "./terminal.js";
 export { validatePodResourceEvidence } from "./resource-observation.js";
 export type { components, paths } from "./schema.js";
 

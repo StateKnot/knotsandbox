@@ -16,6 +16,7 @@ struct Server {
     tasks: Vec<tokio::task::JoinHandle<()>>,
     child: tokio::process::Child,
     client: reqwest::Client,
+    ca: std::path::PathBuf,
     tls: tokio_rustls::TlsConnector,
     _files: tempfile::TempDir,
     replaced: Arc<AtomicBool>,
@@ -122,7 +123,7 @@ impl Server {
             .env("KUBECONFIG", &kubeconfig)
             .env("SANDBOX_API_TLS_CERT_FILE", cert)
             .env("SANDBOX_API_TLS_KEY_FILE", key)
-            .env("SANDBOX_API_TLS_CA_FILE", ca)
+            .env("SANDBOX_API_TLS_CA_FILE", &ca)
             .env("SANDBOX_API_TLS_SERVER_NAME", "127.0.0.1")
             .args([
                 "--role",
@@ -157,6 +158,7 @@ impl Server {
             ),
             child,
             client,
+            ca,
             header,
             replaced,
             tls: Arc::new(tls).into(),
@@ -401,6 +403,10 @@ async fn round_trip() -> anyhow::Result<()> {
         .send(Message::Binary(b"exit".to_vec().into()))
         .await?;
     assert!(matches!(socket.next().await, Some(Ok(Message::Close(_)))));
+    verify_slot_returned(&mut server).await
+}
+
+async fn verify_slot_returned(server: &mut Server) -> anyhow::Result<()> {
     loop {
         let mut request = server.issue("after-exit", FULL)?.build()?;
         request.headers_mut().insert(
@@ -415,6 +421,59 @@ async fn round_trip() -> anyhow::Result<()> {
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
     server.stop().await
+}
+
+#[tokio::test]
+#[ignore = "actual Node terminal SDK, signed TLS gateway, admission and local PostgreSQL"]
+async fn terminal_sdk_exchanges_binary_and_resize_before_verified_slot_return() -> anyhow::Result<()>
+{
+    let _serial = support::serial().await;
+    tokio::time::timeout(Duration::from_secs(12), Box::pin(sdk_round_trip())).await?
+}
+
+async fn sdk_round_trip() -> anyhow::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let mut server = Box::pin(Server::start()).await?;
+    let input = json!({
+        "baseUrl": url::Url::parse(&server.base)?.origin().ascii_serialization(),
+        "tenantId": server.runtime.f.actor.tenant_id,
+        "instanceId": server.runtime.instance.id,
+        "ifMatch": format!("\"{}\"", server.runtime.instance.spec_version),
+        "tokens": [server.token(FULL)?, server.token(FULL)?]
+    });
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut child = tokio::process::Command::new("node")
+        .arg(root.join("tests/fixtures/terminal-sdk.mjs"))
+        .current_dir(root)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("NODE_EXTRA_CA_CERTS", &server.ca)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(&serde_json::to_vec(&input)?).await?;
+    stdin.shutdown().await?;
+    drop(stdin);
+    let result = child.wait_with_output().await?;
+    let reason = std::str::from_utf8(&result.stderr).unwrap_or_default();
+    let reason = if reason.len() < 96
+        && reason.starts_with("TERMINAL_SDK_FAILED_")
+        && reason
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        reason
+    } else {
+        "terminal SDK round trip failed"
+    };
+    anyhow::ensure!(
+        result.status.success() && result.stdout == b"TERMINAL_SDK_ROUND_TRIP",
+        "{reason}"
+    );
+    verify_slot_returned(&mut server).await
 }
 
 use axum::{
@@ -514,6 +573,20 @@ async fn kube_request(
         .on_upgrade(|mut socket| async move {
             use axum::extract::ws::Message as Wire;
             while let Some(Ok(Wire::Binary(bytes))) = socket.recv().await {
+                if let Some(size) = bytes.strip_prefix(&[4]) {
+                    // Only acknowledge the exact Kubernetes resize shape. The
+                    // Node SDK must never see or control a channel prefix.
+                    if serde_json::from_slice::<Value>(size).ok()
+                        != Some(json!({"Width":113,"Height":42}))
+                        || socket
+                            .send(Wire::Binary(b"\x01resized".to_vec().into()))
+                            .await
+                            .is_err()
+                    {
+                        return;
+                    }
+                    continue;
+                }
                 let Some(data) = bytes.strip_prefix(&[0]) else {
                     return;
                 };

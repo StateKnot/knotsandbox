@@ -385,6 +385,59 @@ a destination from a ticket, a guest, or another tenant. Ensure the instance
 can tolerate a whole-VM stop on disconnect. Read the current strong instance
 ETag first and persist the request key, never the returned secret.
 
+### Interactive terminal
+
+Use `openTerminal` for Node.js services. It issues one ticket and opens one
+WebSocket on the same gateway. Do not request a separate ticket first.
+The caller needs both `sessions:create` and `instances:hard_stop`. The token
+provider is called once per request and must return the same service identity.
+Trust the gateway CA for both HTTPS and WSS, for example via
+`NODE_EXTRA_CA_CERTS` at process startup. Keep client and server clocks in sync.
+A custom `fetch` applies only to HTTP and must honor manual redirects.
+
+```ts
+import { openTerminal } from "@sandbox-platform/client";
+
+const session = await openTerminal(
+  { baseUrl: terminalGatewayUrl, tenantId, tokenProvider },
+  {
+    instanceId, ifMatch: instanceETag, idempotencyKey: intent.key,
+    durationSeconds: 45, signal: controller.signal,
+    onOutput: async bytes => { await isolatedSink.write(bytes); },
+  },
+);
+try {
+  await session.resize(113, 42);
+  await session.write(operatorInput);  // Uint8Array from the authorized operator
+  const transportOutcome = await session.closed;
+  await reconcileInstance(instanceId, session.sessionId, transportOutcome);
+} finally {
+  session.close();
+}
+```
+
+The output handler may run as soon as the socket opens. Handle binary output
+as untrusted data. Use an isolated renderer with clipboard and link handling
+disabled. Await each write or resize before starting the next one. Completion
+only means the local transport accepted the frame. Input is 1–32768 bytes per
+message, and columns and rows are integers from 1 to 4096. The SDK processes
+output in order, pauses reads during delivery and bounds remaining buffered
+messages to 64 and total outstanding bytes to 128 KiB. Each write and output
+handler has a five-second deadline. A slow consumer can disconnect the session.
+Application handlers must bound their own work and respect cancellation.
+
+`closed` resolves to a transport result such as `peer_closed`, `interrupted`,
+`aborted` or `expired`. Even a clean close cannot prove process exit. Calling
+`close()`, aborting or losing the connection can trigger a **whole-instance
+stop**. Review events and instance state before taking another action.
+An opening or write failure exposes a sanitized `TerminalError` with a code,
+optional HTTP status and `outcomeUnknown` for the failed step. An earlier step
+may already have issued a ticket. Never replay input or reconnect automatically.
+
+### Ticket only
+
+Use this lower-level API when your service owns its WebSocket implementation.
+
 ```ts
 const terminal = createSandboxClient({
   baseUrl: terminalGatewayUrl, tenantId, tokenProvider,
@@ -413,5 +466,5 @@ client capable of setting private headers. Use the same trusted origin over
 WSS, the documented connection path and `knotsandbox.terminal.v1`. Set
 `Authorization`, `X-Tenant-ID` and `X-Terminal-Ticket` on the handshake.
 Do not send query parameters, cookies or Origin. Disable redirects and retries.
-The JSON transport rejects ordinary GETs on this streaming route. There is no
-SDK stream wrapper or browser terminal yet. See [terminal transport](../../docs/terminal-transport.md).
+The JSON transport rejects ordinary GETs on this streaming route. Browser
+connections remain disabled. See [terminal transport](../../docs/terminal-transport.md).
