@@ -446,6 +446,73 @@ paths:
           "$ref": "#/components/responses/Unavailable"
         default:
           "$ref": "#/components/responses/Problem"
+  "/v1/projects/{id}/idle-policy":
+    parameters:
+    - "$ref": "#/components/parameters/TenantId"
+    - "$ref": "#/components/parameters/ResourceId"
+    get:
+      tags: [Instances]
+      operationId: getProjectIdlePolicy
+      summary: Read the default duration for future task instances
+      description: Requires instances:read. The initial value is DISABLED at version 1.
+      responses:
+        '200':
+          description: Current project default
+          headers:
+            ETag: { "$ref": "#/components/headers/SpecETag" }
+            X-Request-ID: { "$ref": "#/components/headers/RequestId" }
+            Cache-Control: { "$ref": "#/components/headers/NoStore" }
+            X-Content-Type-Options: { "$ref": "#/components/headers/NoSniff" }
+          content:
+            application/json:
+              schema: { "$ref": "#/components/schemas/ProjectIdleDefault" }
+        '400': { "$ref": "#/components/responses/BadRequest" }
+        '401': { "$ref": "#/components/responses/Unauthenticated" }
+        '404': { "$ref": "#/components/responses/NotFound" }
+        '503': { "$ref": "#/components/responses/Unavailable" }
+        default: { "$ref": "#/components/responses/Problem" }
+    put:
+      tags: [Instances]
+      operationId: changeProjectIdlePolicy
+      summary: Set or disable the default idle duration for future tasks
+      description: |
+        Requires instances:read and automations:write. Use this project's idle
+        policy ETag. The duration must be shorter than both the project maximum
+        TTL and 24 hours. This operation grants no stop authority and never
+        rewrites existing instances. Each task needs its own explicit delegation.
+        An identical replay within seven days returns the original result.
+      parameters:
+      - "$ref": "#/components/parameters/IdempotencyKey"
+      - "$ref": "#/components/parameters/IfMatch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { "$ref": "#/components/schemas/ProjectIdleChange" }
+      responses:
+        '200':
+          description: Committed project policy version for this request
+          headers:
+            ETag: { "$ref": "#/components/headers/SpecETag" }
+            X-Request-ID: { "$ref": "#/components/headers/RequestId" }
+            Cache-Control: { "$ref": "#/components/headers/NoStore" }
+            X-Content-Type-Options: { "$ref": "#/components/headers/NoSniff" }
+          content:
+            application/json:
+              schema: { "$ref": "#/components/schemas/ProjectIdleDefault" }
+        '400': { "$ref": "#/components/responses/BadRequest" }
+        '401': { "$ref": "#/components/responses/Unauthenticated" }
+        '403': { "$ref": "#/components/responses/Forbidden" }
+        '404': { "$ref": "#/components/responses/NotFound" }
+        '409': { "$ref": "#/components/responses/Problem" }
+        '410': { "$ref": "#/components/responses/Problem" }
+        '412': { "$ref": "#/components/responses/VersionMismatch" }
+        '413': { "$ref": "#/components/responses/Problem" }
+        '415': { "$ref": "#/components/responses/Problem" }
+        '422': { "$ref": "#/components/responses/Problem" }
+        '428': { "$ref": "#/components/responses/PreconditionRequired" }
+        '503': { "$ref": "#/components/responses/Unavailable" }
+        default: { "$ref": "#/components/responses/Problem" }
   "/v1/instances/{id}/idle-policy":
     parameters:
     - "$ref": "#/components/parameters/TenantId"
@@ -482,8 +549,11 @@ paths:
       operationId: changeInstanceIdlePolicy
       summary: Change idle stopping for the current VM generation
       description: |
-        Requires instances:read and automations:write. ENABLE also requires
+        Requires instances:read and automations:write. Both ENABLE and ENABLE_DEFAULT require
         instances:stop and instances:hard_stop through delegation_expires_at.
+        ENABLE_DEFAULT uses only the duration frozen at instance creation.
+        It returns 409 when no default was captured. Both actions return 409
+        for persistent services, even if the caller supplies an explicit timeout.
         The explicit confirmation accepts whole-VM termination including guest
         background work. Use only for task VMs, never persistent port services.
         The instance must be stably running. The delegation must fit a full idle
@@ -3848,7 +3918,7 @@ components:
       in: header
       required: true
       description: Exactly one strong quoted positive integer ETag from the latest
-        instance read. Weak tags, lists and * are rejected. Missing header returns
+        read of the target resource. Weak tags, lists and * are rejected. Missing header returns
         428; mismatched version returns 412. Replays with the original idempotency
         key use the original precondition.
       schema: &17
@@ -4247,6 +4317,10 @@ components:
       - flavor
       - workspace
       properties:
+        workload_profile:
+          type: string
+          enum: [TASK, PERSISTENT_SERVICE]
+          description: Defaults to TASK. A persistent service declaration by the template or caller permanently disables idle stops. Compute TTL still applies.
         project_id:
           type: string
           format: uuid
@@ -4329,6 +4403,46 @@ components:
           - string
           - 'null'
           format: uuid
+    ProjectIdleChange:
+      oneOf:
+      - type: object
+        additionalProperties: false
+        required: [mode]
+        properties:
+          mode: { type: string, const: DISABLED }
+      - type: object
+        additionalProperties: false
+        required: [mode, timeout_seconds]
+        properties:
+          mode: { type: string, const: STOP_AFTER_PLATFORM_IDLE }
+          timeout_seconds: { type: integer, minimum: 1, maximum: 86399 }
+    ProjectIdleDefault:
+      oneOf:
+      - type: object
+        additionalProperties: false
+        required: [project_id, version, mode]
+        properties:
+          project_id: { type: string, format: uuid }
+          version: { type: string, pattern: '^[1-9][0-9]{0,18}$' }
+          mode: { type: string, const: DISABLED }
+      - type: object
+        additionalProperties: false
+        required: [project_id, version, mode, timeout_seconds]
+        properties:
+          project_id: { type: string, format: uuid }
+          version: { type: string, pattern: '^[1-9][0-9]{0,18}$' }
+          mode: { type: string, const: STOP_AFTER_PLATFORM_IDLE }
+          timeout_seconds: { type: integer, minimum: 1, maximum: 86399 }
+    IdleCreationDefault:
+      type: object
+      additionalProperties: false
+      required: [project_version, workload_profile, timeout_seconds]
+      properties:
+        project_version: { type: string, pattern: '^[1-9][0-9]{0,18}$' }
+        workload_profile: { type: string, enum: [TASK, PERSISTENT_SERVICE] }
+        timeout_seconds: { type: [integer, 'null'], minimum: 1, maximum: 86399 }
+      if: { properties: { workload_profile: { const: PERSISTENT_SERVICE } } }
+      then: { properties: { timeout_seconds: { type: 'null' } } }
     IdlePolicyChange:
       oneOf:
       - type: object
@@ -4337,6 +4451,13 @@ components:
         properties:
           action: { type: string, const: ENABLE }
           timeout_seconds: { type: integer, minimum: 1, maximum: 86400 }
+          delegation_expires_at: { type: string, format: date-time }
+          confirm_task_vm_stop: { type: boolean, const: true }
+      - type: object
+        additionalProperties: false
+        required: [action, delegation_expires_at, confirm_task_vm_stop]
+        properties:
+          action: { type: string, const: ENABLE_DEFAULT }
           delegation_expires_at: { type: string, format: date-time }
           confirm_task_vm_stop: { type: boolean, const: true }
       - type: object
@@ -4355,6 +4476,10 @@ components:
       additionalProperties: false
       required: [version, generation, mode, timeout_seconds, enabled_at, protected_until, delegation_expires_at, authorized]
       properties:
+        project_default_version:
+          description: Present when the configured timeout came from the creation snapshot.
+          type: string
+          pattern: '^[1-9][0-9]{0,18}$'
         version:
           description: Instance specification version at the time of this policy write.
           type: string
@@ -4383,6 +4508,9 @@ components:
                  last_activity_at, idle_since, idle_deadline, idle_status, due_stop_reason]
       properties:
         instance_id: { type: string, format: uuid }
+        creation_default:
+          description: Immutable snapshot from CREATE. Absent on older instances. A duration alone never delegates a stop.
+          "$ref": "#/components/schemas/IdleCreationDefault"
         evaluated_at: { type: string, format: date-time }
         configuration:
           description: Most recent explicit instance policy. Absent until first configured. Check authorized before interpreting ENABLED.

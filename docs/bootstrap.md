@@ -111,6 +111,24 @@ lowercase SHA-256 digest. The operator is responsible for the image approval evi
 signature, vulnerability assessment and runner compatibility before using `--apply`.
 The CLI cannot infer those from a well-formed digest.
 
+## Optional idle defaults and persistent services
+
+With migration 0051 and the current role scripts installed, set
+`project.idle_timeout_seconds` to a positive integer below both the project
+maximum TTL and 86400. Omit the field to leave any existing project policy
+alone. A new default starts at version 2. Repeating the same input preserves
+the version. A conflicting duration aborts bootstrap. Use the versioned
+project API for subsequent changes.
+
+An idle duration grants no permission to stop a VM. Each new task records
+the project version and duration in its creation transaction. A caller must
+explicitly delegate the stop after the task is running.
+
+For a long-running server, set `approved_template.workload_profile` to
+`PERSISTENT_SERVICE`. This immutable template setting takes precedence over a
+caller's `TASK` request. Publish a new template version to change it. The
+default profile is `TASK`. Compute lease expiry applies to both profiles.
+
 ## Validate and apply
 
 These commands use the repository's pinned toolchain and locked dependencies:

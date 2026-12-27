@@ -370,6 +370,14 @@ impl Database {
             .bind(workspace_id).bind(actor.tenant_id).bind(request.project_id).bind(request.workspace.size_gib).bind(storage_class).bind(&namespace).bind(format!("ws-{workspace_id}")).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO instances(id,tenant_id,project_id,name,template_version_id,security_policy_version_id,workspace_id,cpu_millis,memory_mib,desired_state,cluster_epoch,launch_id,namespace,pod_name,active_operation_id,compute_lease_id,compute_lease_started_at,compute_lease_expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'RUNNING',$10,$11,$12,$13,$14,$15,$16,$17)")
             .bind(instance_id).bind(actor.tenant_id).bind(request.project_id).bind(&request.name).bind(request.template_version_id).bind(request.security_profile_id).bind(workspace_id).bind(cpu).bind(memory).bind(epoch).bind(Uuid::new_v4()).bind(namespace).bind(format!("sbx-ws-{workspace_id}")).bind(operation_id).bind(lease.id).bind(lease.started_at).bind(lease.expires_at).execute(&mut *tx).await?;
+        crate::idle_defaults::capture_creation_default(
+            &mut tx,
+            actor.tenant_id,
+            request.project_id,
+            instance_id,
+            request.workload_profile,
+        )
+        .await?;
         insert_operation(
             &mut tx,
             actor,

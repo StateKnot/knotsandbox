@@ -48,6 +48,29 @@ def schema_validator(name):
 
 
 class ApiContract(unittest.TestCase):
+    def test_project_idle_defaults_only_supply_a_duration_to_new_instances(self):
+        route = DOCUMENT["paths"]["/v1/projects/{id}/idle-policy"]
+        self.assertIn("ETag", route["get"]["responses"]["200"]["headers"])
+        self.assertEqual({p["$ref"].split("/")[-1] for p in route["put"]["parameters"]},
+                         {"IfMatch", "IdempotencyKey"})
+        change = schema_validator("ProjectIdleChange")
+        active = dict(mode="STOP_AFTER_PLATFORM_IDLE", timeout_seconds=86399)
+        change.validate(active)
+        change.validate(dict(mode="DISABLED"))
+        for invalid in (dict(active, timeout_seconds=86400), dict(active, timeout_seconds=0),
+                        dict(active, mode="DISABLED"), dict(active, confirm_task_vm_stop=True),
+                        dict(active, principal_id="other"), dict(mode=active["mode"])):
+            self.assertFalse(change.is_valid(invalid))
+        output = schema_validator("ProjectIdleDefault")
+        expected = dict(project_id="054b2852-e684-43d1-9511-139e1a656c2c", version="2", **active)
+        output.validate(expected)
+        self.assertFalse(output.is_valid(dict(expected, version=2)))
+        self.assertFalse(output.is_valid(dict(expected, mode="DISABLED")))
+        frozen = schema_validator("IdleCreationDefault")
+        service = dict(project_version="2", workload_profile="PERSISTENT_SERVICE", timeout_seconds=None)
+        frozen.validate(service)
+        self.assertFalse(frozen.is_valid(dict(service,timeout_seconds=5)))
+
     def test_idle_writes_need_confirmation_a_version_and_an_idempotency_key(self):
         route = DOCUMENT["paths"]["/v1/instances/{id}/idle-policy"]
         self.assertIn("X-Instance-ETag", route["get"]["responses"]["200"]["headers"])
@@ -59,6 +82,10 @@ class ApiContract(unittest.TestCase):
         enable = dict(action="ENABLE", timeout_seconds=600, confirm_task_vm_stop=True,
                       delegation_expires_at=expiry)
         validator.validate(enable)
+        inherit = dict(action="ENABLE_DEFAULT",confirm_task_vm_stop=True,delegation_expires_at=expiry)
+        validator.validate(inherit)
+        self.assertFalse(validator.is_valid(dict(inherit,timeout_seconds=42)))
+        self.assertFalse(validator.is_valid(dict(inherit,confirm_task_vm_stop=False)))
         for action in ("PAUSE", "REVOKE", "EXEMPT"):
             validator.validate(dict(action=action))
             self.assertFalse(validator.is_valid(dict(enable, action=action)))

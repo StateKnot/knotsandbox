@@ -3,7 +3,7 @@ import { createSandboxClient } from "../../../sdk/typescript/dist/index.js";
 try {
   let input="";
   for await (const part of process.stdin) { input+=part; if(Buffer.byteLength(input)>8192) throw Error("INPUT_LIMIT"); }
-  const {baseUrl,tenantId,token,instanceId,phase,enable}=JSON.parse(input);
+  const {baseUrl,tenantId,token,instanceId,phase,enable,projectId}=JSON.parse(input);
   assert.ok(["AVAILABLE","REVOKED","IDLE_WRITE"].includes(phase));
   const client=createSandboxClient({baseUrl,tenantId,allowLoopbackHttp:true,
     tokenProvider:{async getToken(){return token;}},maxAttempts:1,requestTimeoutMs:2000,totalTimeoutMs:4000});
@@ -20,6 +20,24 @@ try {
     assert.equal(idle.data.due_stop_reason,null);
   }
   if(phase==="IDLE_WRITE") {
+    const path={id:projectId};
+    const header={"X-Tenant-ID":tenantId};
+    const current=await client.GET("/v1/projects/{id}/idle-policy",{params:{path,header}});
+    assert.deepEqual(current.data,{project_id:projectId,mode:"DISABLED",version:"1"});
+    const update=()=>client.PUT("/v1/projects/{id}/idle-policy",{
+      params:{path,header:{...header,"Idempotency-Key":"sdk-project-idle","If-Match":current.response.headers.get("etag")}},
+      body:{mode:"STOP_AFTER_PLATFORM_IDLE",timeout_seconds:30}});
+    const changed=await update();
+    assert.equal(changed.response.headers.get("etag"),'"2"');
+    assert.deepEqual(changed.data,{project_id:projectId,mode:"STOP_AFTER_PLATFORM_IDLE",version:"2",timeout_seconds:30});
+    assert.deepEqual((await update()).data,changed.data);
+    const after=await client.GET("/v1/instances/{id}/idle-policy",{params:{header,path:{id:instanceId}}});
+    assert.deepEqual(after.data.creation_default,{workload_profile:"TASK",project_version:"1",timeout_seconds:null});
+    const unavailable=await client.PUT("/v1/instances/{id}/idle-policy",{
+      params:{header:{...header,"If-Match":idle.response.headers.get("x-instance-etag"),"Idempotency-Key":"sdk-no-default"},path:{id:instanceId}},
+      body:{action:"ENABLE_DEFAULT",confirm_task_vm_stop:true,delegation_expires_at:enable.delegation_expires_at}});
+    assert.equal(unavailable.response.status,409);
+    assert.equal(unavailable.error.code,"IDLE_DEFAULT_UNAVAILABLE");
     const version=idle.response.headers.get("x-instance-etag");
     assert.match(version,/^"[1-9][0-9]*"$/);
     const write=()=>client.PUT("/v1/instances/{id}/idle-policy",{

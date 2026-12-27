@@ -382,7 +382,7 @@ async fn snapshot(owner: &PgPool, scopes: &[Scope]) -> anyhow::Result<Snapshot> 
     facts.insert("platform_configuration".to_owned(), config);
     // Exclude only additive 0042/0045/0046/0047/0049/0050 relations. Every historical relation's
     // RLS flags and complete policy rows remain in the exact comparison.
-    let rls: Value = sqlx::query_scalar("SELECT coalesce(jsonb_agg(to_jsonb(r) ORDER BY r.relname),'[]'::jsonb) FROM (SELECT c.relname,c.relrowsecurity,c.relforcerowsecurity,(SELECT jsonb_agg(to_jsonb(p) ORDER BY p.polname) FROM pg_policy p WHERE p.polrelid=c.oid) AS policies FROM pg_class c WHERE c.relnamespace='public'::regnamespace AND c.relkind IN('r','p') AND c.relname NOT IN('automation_notifications','launch_resource_contracts','quota_resource_receipts','launch_quota_bindings','quota_resource_legacy_baseline','launch_pod_resource_observations','launch_registration_legacy_baseline','node_image_reader_grants','node_image_reader_audit','operation_dispatch_scan_positions','instance_idle_policies')) r").fetch_one(owner).await?;
+    let rls: Value = sqlx::query_scalar("SELECT coalesce(jsonb_agg(to_jsonb(r) ORDER BY r.relname),'[]'::jsonb) FROM (SELECT c.relname,c.relrowsecurity,c.relforcerowsecurity,(SELECT jsonb_agg(to_jsonb(p) ORDER BY p.polname) FROM pg_policy p WHERE p.polrelid=c.oid) AS policies FROM pg_class c WHERE c.relnamespace='public'::regnamespace AND c.relkind IN('r','p') AND c.relname NOT IN('automation_notifications','launch_resource_contracts','quota_resource_receipts','launch_quota_bindings','quota_resource_legacy_baseline','launch_pod_resource_observations','launch_registration_legacy_baseline','node_image_reader_grants','node_image_reader_audit','operation_dispatch_scan_positions','instance_idle_policies','project_idle_defaults','instance_idle_origins')) r").fetch_one(owner).await?;
     facts.insert("existing_rls_policies".to_owned(), rls);
     // A trigger name alone is not its identity: append_only already protects
     // older tables. Match each new 0045/0046/0047 trigger by its exact relation and name.
@@ -452,25 +452,35 @@ async fn assert_idle_policy_upgrade(owner: &PgPool, installed: bool) -> anyhow::
     // Check the additive objects separately. The existing timer function and
     // trigger remain in the historical security comparison.
     let isolated: bool=sqlx::query_scalar(r#"
-        SELECT c.relowner=current_user::regrole AND c.relrowsecurity AND c.relforcerowsecurity
-          AND (SELECT count(*) FROM pg_policy WHERE polrelid=c.oid)=1
-          AND EXISTS(SELECT 1 FROM pg_policy p WHERE p.polrelid=c.oid
+        SELECT count(*)=3 AND bool_and(
+          c.relowner=current_user::regrole AND c.relrowsecurity AND c.relforcerowsecurity
+          AND (SELECT count(*) FROM pg_policy WHERE polrelid=c.oid)=
+            CASE WHEN c.relname='instance_idle_policies' THEN 2 ELSE 1 END
+          AND EXISTS(SELECT 1 FROM pg_policy p WHERE p.polrelid=c.oid AND p.polpermissive
             AND p.polname='tenant_isolation' AND p.polcmd='*' AND p.polroles=ARRAY[0::oid]
             AND replace(replace(pg_get_expr(p.polqual,p.polrelid),'public.',''),' ','')='(tenant_id=sandbox_current_tenant_id())'
             AND replace(replace(pg_get_expr(p.polwithcheck,p.polrelid),'public.',''),' ','')='(tenant_id=sandbox_current_tenant_id())')
+          AND (c.relname<>'instance_idle_policies' OR EXISTS (
+              SELECT 1 FROM pg_policy p WHERE p.polrelid=c.oid AND p.polname='frozen_idle_source'
+                AND NOT p.polpermissive AND p.polcmd='*' AND p.polroles=ARRAY[0::oid]
+                AND p.polwithcheck IS NOT NULL))
           AND NOT EXISTS(SELECT 1 FROM aclexplode(coalesce(c.relacl,acldefault('r',c.relowner))) x WHERE x.grantee=0)
-          AND NOT EXISTS(SELECT 1 FROM pg_roles r WHERE r.rolname IN
+          AND NOT EXISTS(SELECT 1 FROM pg_roles r CROSS JOIN pg_attribute a WHERE r.rolname IN
               ('sandbox_app','sandbox_worker','sandbox_admission','sandbox_gateway','sandbox_termination',
                'sandbox_fencing','sandbox_volume_deleter','sandbox_backup','sandbox_automation','sandbox_browser') AND r.oid<>c.relowner
+            AND a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped
             AND (has_table_privilege(r.oid,c.oid,'DELETE,TRUNCATE,TRIGGER,REFERENCES')
-              OR has_any_column_privilege(r.oid,c.oid,'INSERT,UPDATE')<>($1 AND r.rolname='sandbox_app')
-              OR has_any_column_privilege(r.oid,c.oid,'SELECT')<>($1 AND r.rolname IN ('sandbox_app','sandbox_worker'))
-              OR (r.rolname='sandbox_worker' AND EXISTS(SELECT 1 FROM pg_attribute a
-                    WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped
-                      AND has_column_privilege(r.oid,c.oid,a.attnum,'SELECT')<>
-                       ($1 AND a.attname IN ('tenant_id','project_id','instance_id','generation','version',
-                         'mode','timeout_seconds','enabled_at','delegation_expires_at','protected_until'))))))
-        FROM pg_class c WHERE c.oid='public.instance_idle_policies'::regclass
+              OR has_column_privilege(r.oid,c.oid,a.attnum,'INSERT')<>($1 AND r.rolname='sandbox_app')
+              OR has_column_privilege(r.oid,c.oid,a.attnum,'UPDATE')<>($1 AND r.rolname='sandbox_app' AND (
+                c.relname='instance_idle_policies' OR (c.relname='project_idle_defaults' AND a.attname IN ('version','timeout_seconds'))))
+              OR has_column_privilege(r.oid,c.oid,a.attnum,'SELECT')<>($1 AND
+                (r.rolname='sandbox_app' OR (r.rolname='sandbox_worker' AND
+                  (c.relname='instance_idle_origins' OR (c.relname='instance_idle_policies' AND a.attname IN
+                    ('tenant_id','project_id','instance_id','generation','version','mode','timeout_seconds',
+                     'enabled_at','delegation_expires_at','protected_until','project_default_version')))))))
+          ))
+        FROM pg_class c WHERE c.oid IN ('public.instance_idle_policies'::regclass,
+            'public.project_idle_defaults'::regclass,'public.instance_idle_origins'::regclass)
     "#).bind(installed).fetch_one(owner).await?;
     ensure!(
         isolated,

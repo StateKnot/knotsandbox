@@ -128,6 +128,272 @@ fn policy_request(
         .body(Body::from(serde_json::to_vec(body)?))?)
 }
 
+async fn grant_automation(f: &Fixture) -> anyhow::Result<()> {
+    let mut tx = f.owner_transaction().await?;
+    sqlx::query("INSERT INTO grants(tenant_id,project_id,principal_id,action) VALUES($1,$2,$3,'automations:write')")
+        .bind(f.actor.tenant_id).bind(f.request.project_id).bind(f.actor.principal_id).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires disposable normally migrated TLS PostgreSQL"]
+async fn project_idle_defaults_are_versioned_without_granting_stop_authority() -> anyhow::Result<()>
+{
+    let _scope = support::serial().await;
+    let f = Fixture::new(10).await?;
+    let tenant = f.actor.tenant_id;
+    let project = f.request.project_id;
+    let (app, token, _jwks) = app(&f).await?;
+    let path = format!("/v1/projects/{project}/idle-policy");
+    let get = || request(&path, &token, tenant);
+    let put = |v, key: &str, change: &Value| policy_request(&path, &token, tenant, v, key, change);
+    let res = app.clone().oneshot(get()?).await?;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["etag"], "\"1\"");
+    assert_eq!(
+        value(res).await?,
+        json!({"project_id":project,"version":"1","mode":"DISABLED"})
+    );
+    let enabled = json!({"mode":"STOP_AFTER_PLATFORM_IDLE","timeout_seconds":42});
+    let off = json!({"mode":"DISABLED"});
+    assert_eq!(
+        app.clone()
+            .oneshot(put(1, "no-access", &enabled)?)
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    grant_automation(&f).await?;
+    let put_one = put(1, "initial", &enabled)?;
+    let put_two = put(1, "initial", &enabled)?;
+    let (a, b) = tokio::try_join!(app.clone().oneshot(put_one), app.clone().oneshot(put_two))?;
+    for r in [a, b] {
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(r.headers()["etag"], "\"2\"");
+        assert_eq!(
+            value(r).await?,
+            json!({"project_id":project,"version":"2","mode":"STOP_AFTER_PLATFORM_IDLE","timeout_seconds":42})
+        );
+    }
+    assert_eq!(
+        app.clone()
+            .oneshot(put(1, "initial", &off)?)
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        app.clone().oneshot(put(1, "stale", &off)?).await?.status(),
+        StatusCode::PRECONDITION_FAILED
+    );
+    let res = app.clone().oneshot(put(2, "disable", &off)?).await?;
+    assert_eq!(value(res).await?["version"], "3");
+    let replay = app.clone().oneshot(put(1, "initial", &enabled)?).await?;
+    assert_eq!(value(replay).await?["version"], "2");
+    assert_eq!(
+        value(app.clone().oneshot(get()?).await?).await?["mode"],
+        "DISABLED"
+    );
+    let mut tx = f.owner_transaction().await?;
+    sqlx::query(
+        "UPDATE grants SET enabled=false WHERE principal_id=$1 AND action='automations:write'",
+    )
+    .bind(f.actor.principal_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    assert_eq!(
+        app.clone()
+            .oneshot(put(1, "initial", &enabled)?)
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let foreign = format!("/v1/projects/{}/idle-policy", Uuid::new_v4());
+    assert_eq!(
+        app.oneshot(request(&foreign, &token, tenant)?)
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires disposable normally migrated TLS PostgreSQL"]
+async fn created_tasks_freeze_idle_defaults_and_services_reject_all_idle_stops()
+-> anyhow::Result<()> {
+    let _scope = support::serial().await;
+    let f = Fixture::new(10).await?;
+    grant_automation(&f).await?;
+    let tenant = f.actor.tenant_id;
+    let (app, token, _jwks) = app(&f).await?;
+    let project = format!("/v1/projects/{}/idle-policy", f.request.project_id);
+    let defaults = |v, key: &str, secs| {
+        policy_request(
+            &project,
+            &token,
+            tenant,
+            v,
+            key,
+            &json!({"mode":"STOP_AFTER_PLATFORM_IDLE","timeout_seconds":secs}),
+        )
+    };
+    let create = |name: &str, service: bool| -> anyhow::Result<Request<Body>> {
+        let mut input = serde_json::to_value(&f.request)?;
+        input["name"] = json!(name);
+        if service {
+            input["workload_profile"] = json!("PERSISTENT_SERVICE");
+        }
+        Ok(Request::builder()
+            .method("POST")
+            .uri("/v1/instances")
+            .header("authorization", format!("Bearer {token}"))
+            .header("x-tenant-id", tenant.to_string())
+            .header("content-type", "application/json")
+            .header("idempotency-key", name)
+            .body(Body::from(serde_json::to_vec(&input)?))?)
+    };
+    assert_eq!(
+        app.clone()
+            .oneshot(defaults(1, "default-one", 45)?)
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    let first = app.clone().oneshot(create("frozen-task", false)?).await?;
+    assert_eq!(first.status(), StatusCode::ACCEPTED);
+    let created = value(first).await?;
+    let task: Uuid = serde_json::from_value(created["resource"]["id"].clone())?;
+    assert_eq!(
+        app.clone()
+            .oneshot(defaults(2, "default-two", 65)?)
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        value(app.clone().oneshot(create("frozen-task", false)?).await?).await?,
+        created
+    );
+    let path = format!("/v1/instances/{task}/idle-policy");
+    let get = || request(&path, &token, tenant);
+    let res = app.clone().oneshot(get()?).await?;
+    let snapshot = value(res).await?;
+    assert_eq!(
+        snapshot["creation_default"],
+        json!({"project_version":"2","workload_profile":"TASK","timeout_seconds":45})
+    );
+    assert_eq!(snapshot["idle_status"], "DISABLED");
+    assert_eq!(
+        app.clone()
+            .oneshot(create("frozen-task", true)?)
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let enable = json!({"action":"ENABLE_DEFAULT","confirm_task_vm_stop":true,
+        "delegation_expires_at":created["resource"]["compute_lease_expires_at"]});
+    let put = |key: &str| policy_request(&path, &token, tenant, 1, key, &enable);
+    assert_eq!(
+        app.clone().oneshot(put("too-early")?).await?.status(),
+        StatusCode::CONFLICT
+    );
+    f.seed_observed_state(task, "RUNNING").await?;
+    let res = app.clone().oneshot(put("use-default")?).await?;
+    assert_eq!(res.status(), StatusCode::OK);
+    let receipt = value(res).await?;
+    assert_eq!(receipt["configuration"]["project_default_version"], "2");
+    assert_eq!(receipt["configuration"]["timeout_seconds"], 45);
+    assert_eq!(
+        value(app.clone().oneshot(get()?).await?).await?["idle_timeout_seconds"],
+        "45"
+    );
+    let service = app
+        .clone()
+        .oneshot(create("protected-service", true)?)
+        .await?;
+    assert_eq!(service.status(), StatusCode::ACCEPTED);
+    let id: Uuid = serde_json::from_value(value(service).await?["resource"]["id"].clone())?;
+    f.seed_observed_state(id, "RUNNING").await?;
+    let path = format!("/v1/instances/{id}/idle-policy");
+    let mut direct = enable.clone();
+    direct["action"] = json!("ENABLE");
+    direct["timeout_seconds"] = json!(10);
+    for (key, cmd) in [("service-default", &enable), ("service-direct", &direct)] {
+        let res = app
+            .clone()
+            .oneshot(policy_request(&path, &token, tenant, 1, key, cmd)?)
+            .await?;
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        assert_eq!(value(res).await?["code"], "SERVICE_IDLE_FORBIDDEN");
+    }
+    let res = app.oneshot(request(&path, &token, tenant)?).await?;
+    assert_eq!(res.headers()["x-instance-etag"], "\"1\"");
+    let state = value(res).await?;
+    assert_eq!(
+        state["creation_default"],
+        json!({"project_version":"3","workload_profile":"PERSISTENT_SERVICE","timeout_seconds":null})
+    );
+    assert_eq!(state["idle_status"], "DISABLED");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires disposable normally migrated TLS PostgreSQL"]
+async fn service_template_overrides_task_request_without_turning_low_usage_into_idle()
+-> anyhow::Result<()> {
+    let _scope = support::serial().await;
+    let f = Fixture::new(10).await?;
+    grant_automation(&f).await?;
+    let tenant = f.actor.tenant_id;
+    let id = Uuid::new_v4();
+    let mut tx = f.owner_transaction().await?;
+    sqlx::query("INSERT INTO template_versions(id,tenant_id,name,version,image_ref,image_digest,runner_version,status,capabilities)
+        SELECT $1,tenant_id,name,version+1,image_ref,image_digest,runner_version,status,'{\"workload_profile\":\"PERSISTENT_SERVICE\"}'
+        FROM template_versions WHERE id=$2").bind(id).bind(f.request.template_version_id).execute(&mut *tx).await?;
+    tx.commit().await?;
+    let (app, token, _jwks) = app(&f).await?;
+    let mut request_body = serde_json::to_value(&f.request)?;
+    request_body["workload_profile"] = json!("TASK");
+    request_body["template_version_id"] = json!(id);
+    let create = Request::builder()
+        .method("POST")
+        .uri("/v1/instances")
+        .header("authorization", format!("Bearer {token}"))
+        .header("x-tenant-id", tenant.to_string())
+        .header("content-type", "application/json")
+        .header("idempotency-key", "service-from-template")
+        .body(Body::from(serde_json::to_vec(&request_body)?))?;
+    let response = app.clone().oneshot(create).await?;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let instance = value(response).await?["resource"].clone();
+    let id: Uuid = serde_json::from_value(instance["id"].clone())?;
+    f.seed_observed_state(id, "RUNNING").await?;
+    let path = format!("/v1/instances/{id}/idle-policy");
+    let change = json!({"action":"ENABLE","timeout_seconds":2,"confirm_task_vm_stop":true,
+        "delegation_expires_at":instance["compute_lease_expires_at"]});
+    let rejected = app
+        .clone()
+        .oneshot(policy_request(
+            &path,
+            &token,
+            tenant,
+            1,
+            "service-enable",
+            &change,
+        )?)
+        .await?;
+    assert_eq!(rejected.status(), StatusCode::CONFLICT);
+    let snapshot = value(app.oneshot(request(&path, &token, tenant)?).await?).await?;
+    assert_eq!(
+        snapshot["creation_default"]["workload_profile"],
+        "PERSISTENT_SERVICE"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires disposable normally migrated TLS PostgreSQL"]
 async fn idle_policy_write_requires_bounded_delegation_and_replays_one_version()
@@ -213,7 +479,11 @@ async fn idle_policy_write_requires_bounded_delegation_and_replays_one_version()
             .clone()
             .oneshot(put(version + offset, key, &body)?)
             .await?;
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "policy transition {mode}"
+        );
         let current = value(app.clone().oneshot(request(&path, &token, tenant)?).await?).await?;
         assert_eq!(current["configuration"]["mode"], mode);
         assert_eq!(current["configuration"]["protected_until"], json!(until));
@@ -331,7 +601,7 @@ async fn delegated_idle_stop_checks_live_authority_after_event_wait_and_tracks_r
     }));
     run_sdk(
         &json!({"baseUrl":format!("http://{address}"),"tenantId":tenant,"token":token,
-        "instanceId":id,"phase":"IDLE_WRITE","enable":enable}),
+        "instanceId":id,"projectId":instance.project_id,"phase":"IDLE_WRITE","enable":enable}),
     )
     .await?;
     let read =
@@ -495,7 +765,11 @@ async fn idle_policy_reports_disabled_and_protected_clocks_without_renewing_acti
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()["cache-control"], "no-store");
         let body = value(response).await?;
-        assert_eq!(body.as_object().context("idle snapshot")?.len(), 9);
+        assert_eq!(body.as_object().context("idle snapshot")?.len(), 10);
+        assert_eq!(
+            body["creation_default"],
+            json!({"project_version":"1","workload_profile":"TASK","timeout_seconds":null})
+        );
         assert!(body.get("activity_id").is_none());
         Ok::<_, anyhow::Error>(body)
     };

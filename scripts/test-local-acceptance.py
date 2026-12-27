@@ -60,7 +60,7 @@ ADDITIONAL = [
 BASE_FEATURES = {
     "fresh_database_setup": "从空库初始化组件权限、强制 RLS 与事务租户隔离",
     "resource_accounting": "逐次启动的请求合同、配额归属与释放回执",
-    "resource_accounting_http": "资源账本分页、精度、闲置策略读写、限时保护和停机撤权的 HTTP、Worker 与 Node SDK 合同",
+    "resource_accounting_http": "资源账本分页、精度、项目闲置默认值、创建快照、持续服务保护、停机撤权的 HTTP、Worker 与 Node SDK 合同",
     "pod_observation": "可信 Pod 资源登记、提交回执丢失与幂等恢复",
     "pod_observation_http": "资源观测分页的一致性与授权复核",
     "db_cancellation": "数据库请求取消后归还连接与事务清理",

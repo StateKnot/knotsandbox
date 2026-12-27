@@ -40,6 +40,8 @@ GRANT SELECT ON event_stream_heads,event_stream_positions TO sandbox_app;
 GRANT SELECT ON tenant_principals,management_receipts TO sandbox_app;
 GRANT INSERT ON management_receipts TO sandbox_app;
 GRANT SELECT,INSERT,UPDATE ON instance_idle_policies TO sandbox_app;
+GRANT SELECT,INSERT,UPDATE(version,timeout_seconds) ON project_idle_defaults TO sandbox_app;
+GRANT SELECT,INSERT ON instance_idle_origins TO sandbox_app;
 GRANT EXECUTE ON FUNCTION sandbox_idle_grant_versions(uuid,uuid,uuid,timestamptz),sandbox_idle_authorized(uuid,uuid) TO sandbox_app;
 GRANT EXECUTE ON FUNCTION sandbox_lock_identity_tenant(uuid),
     sandbox_check_grant_delegation(uuid,uuid,text,timestamptz,boolean),

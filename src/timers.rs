@@ -12,6 +12,7 @@ use crate::{
     domain::{IdlePolicy, StopReason},
     error::ApiError,
     idle_policy::IdleConfiguration,
+    model::WorkloadProfile,
 };
 
 #[derive(Serialize)]
@@ -27,11 +28,22 @@ enum IdleStatus {
 }
 
 #[derive(Serialize)]
+pub(crate) struct CreationDefault {
+    pub project_version: String,
+    pub workload_profile: WorkloadProfile,
+    pub timeout_seconds: Option<i64>,
+}
+
+#[derive(Serialize)]
 pub struct IdlePolicySnapshot {
     #[serde(skip)]
     pub(crate) spec_version: i64,
+    #[serde(skip)]
+    pub(crate) persistent_service: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) configuration: Option<IdleConfiguration>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) creation_default: Option<CreationDefault>,
     instance_id: Uuid,
     evaluated_at: DateTime<Utc>,
     compute_lease_expires_at: DateTime<Utc>,
@@ -55,13 +67,18 @@ pub(crate) async fn timer_snapshot(
         "SELECT clock_timestamp() AS evaluated_at, compute_lease_expires_at, i.spec_version,
                 idle_timeout_seconds, last_activity_at, idle_since, i.slot_held,
                 d.mode,d.version,d.generation,d.enabled_at,d.timeout_seconds,
-                d.protected_until,d.delegation_expires_at,
+                d.protected_until,d.delegation_expires_at,d.project_default_version,
+                o.project_version,o.timeout_seconds AS default_timeout,
+                coalesce(o.persistent_service, (SELECT coalesce(t.capabilities->>'workload_profile','TASK')<>'TASK'
+                    FROM template_versions t WHERE t.tenant_id=i.tenant_id AND t.id=i.template_version_id),true) AS persistent_service,
                 CASE WHEN d.mode='ENABLED' THEN sandbox_idle_authorized(i.tenant_id,i.id)
                      ELSE false END AS authorized,
                 desired_state='RUNNING' AND stop_accepted_at IS NULL AS active,
                 observed_state='RUNNING' AND active_operation_id IS NULL AS ready
            FROM instances i LEFT JOIN instance_idle_policies d
              ON (d.tenant_id,d.project_id,d.instance_id)=(i.tenant_id,i.project_id,i.id)
+           LEFT JOIN instance_idle_origins o
+             ON (o.tenant_id,o.project_id,o.instance_id)=(i.tenant_id,i.project_id,i.id)
           WHERE i.tenant_id=$1 AND i.project_id=$2 AND i.id=$3",
     )
     .bind(tenant)
@@ -73,11 +90,29 @@ pub(crate) async fn timer_snapshot(
     let evaluated_at: DateTime<Utc> = row.try_get("evaluated_at")?;
     let compute_lease_expires_at = row.try_get("compute_lease_expires_at")?;
     let active: bool = row.try_get("active")?;
-    let configuration = IdleConfiguration::from_row(&row)?;
-    let timeout_seconds = match &configuration {
-        None => row.try_get("idle_timeout_seconds")?,
-        Some(config) if config.authorized => config.timeout_seconds,
-        Some(_) => None,
+    let mut configuration = IdleConfiguration::from_row(&row)?;
+    let service: bool = row.try_get("persistent_service")?;
+    if service && let Some(policy) = configuration.as_mut() {
+        policy.authorized = false;
+    }
+    let creation_default =
+        if let Some(version) = row.try_get::<Option<i64>, _>("project_version")? {
+            Some(CreationDefault {
+                project_version: version.to_string(),
+                workload_profile: if service {
+                    WorkloadProfile::PersistentService
+                } else {
+                    WorkloadProfile::Task
+                },
+                timeout_seconds: row.try_get("default_timeout")?,
+            })
+        } else {
+            None
+        };
+    let timeout_seconds = match (&configuration, service) {
+        (None, false) => row.try_get("idle_timeout_seconds")?,
+        (Some(config), false) if config.authorized => config.timeout_seconds,
+        _ => None,
     };
     let policy = IdlePolicy { timeout_seconds };
     let idle_since = row
@@ -116,7 +151,9 @@ pub(crate) async fn timer_snapshot(
     };
     Ok(IdlePolicySnapshot {
         spec_version: row.try_get("spec_version")?,
+        persistent_service: service,
         configuration,
+        creation_default,
         instance_id: id,
         evaluated_at,
         compute_lease_expires_at,

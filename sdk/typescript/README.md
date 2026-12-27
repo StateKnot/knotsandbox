@@ -116,14 +116,16 @@ operation for stop progress and the resource ledger for actual quota release.
 
 ### Change idle stopping on a task VM
 
-Use migration 0050 and apply the current API and worker role scripts before
+Use migrations through 0051 and apply the current API and worker role scripts before
 serving traffic. Upgrade timer workers before enabling the first policy. An old
 worker only sees the compute lease on managed instances. Revoke the policies
 before a worker downgrade. Do not edit earlier migrations or legacy clock fields.
 
 An idle stop terminates **the whole VM**, including any background jobs started
 inside the guest. Only use ENABLE for tasks whose owner has explicitly accepted
-that outcome. Use EXEMPT for persistent services. The caller needs
+that outcome. Declare long-lived workloads as `PERSISTENT_SERVICE` on the
+approved template or on CREATE. Either declaration blocks both forms of
+idle activation for the lifetime of that instance. The caller needs
 `instances:read` and `automations:write`. ENABLE also needs `instances:stop`
 and `instances:hard_stop` covering the full delegation. PAUSE, EXEMPT and
 PROTECT require `instances:renew` in addition to the two base grants.
@@ -144,6 +146,7 @@ if (!change.data) throw new Error(`Idle change failed (${change.response.status}
 | Action | Additional fields and effects |
 | --- | --- |
 | ENABLE | Send integer `timeout_seconds` (1–86400), RFC 3339 `delegation_expires_at` and `confirm_task_vm_stop: true`. A full window must fit strictly before expiry, within the current compute lease and 24 hours. Counting starts no earlier than activation. |
+| ENABLE_DEFAULT | Omit the timeout. Send the same confirmation and delegation expiry as ENABLE. Use the duration recorded when this task was created. A missing or disabled creation default returns 409. |
 | PROTECT | Send RFC 3339 `until`. Protection can only extend, up to delegation expiry. It delays idle stopping without extending compute TTL. |
 | PAUSE | Keep the timeout and drop delegated authority. Send a fresh ENABLE to resume. |
 | EXEMPT / REVOKE | Remove the timeout and delegation. The returned mode records the choice. Existing protection survives all changes within the generation. |
@@ -295,3 +298,35 @@ automatically deletes a workspace when an instance is removed.
 使用 `POST /v1/instances/{id}/diagnoses` 创建，需要 `diagnoses:create`、`instances:read` 和持久 `Idempotency-Key`，不要求实例 `If-Match`。可提交 `{ include_operations: false, include_executions: false }` 仅请求实例范围证据；附加范围的内容仍受当前读取权限限制。受理后保留 `resource.id`，通过 `GET /v1/diagnoses/{id}` 的 `status` 读取进度和结果，只需要 `diagnoses:read` 与 `instances:read`。不必为了轮询报告增加 `operations:read`；如果确需读取 Operation，另外授权该范围。
 
 对 `PENDING` 进行有界 GET 轮询，到原 `deadline` 或终态停止；读取失败可显式重读，不能自动重新创建报告。创建结果未知时沿原 body 和幂等键重试。`UNKNOWN` 是证据不足，`EVIDENCE_REDACTED` 是当前附加权限不足，均不能解释为健康。报告仅包含控制面快照，读取时按当前权限脱敏，30天后清除报告内容。
+
+### Set a default for future tasks
+
+Use `instances:read` for GET and add `automations:write` for PUT. Save
+the original ETag, body and key before the first attempt. Replays return
+the original project policy within seven days.
+
+```ts
+const path = { id: projectId };
+const header = { "X-Tenant-ID": tenantId };
+const policy = await client.GET("/v1/projects/{id}/idle-policy", {
+  params: { path, header },
+});
+const etag = policy.response.headers.get("etag");
+if (!policy.data || !etag) throw Error("Cannot read the project default");
+const saved = await client.PUT("/v1/projects/{id}/idle-policy", {
+  params: { path, header: { ...header, "If-Match": etag, "Idempotency-Key": key } },
+  body: { mode: "STOP_AFTER_PLATFORM_IDLE", timeout_seconds: 300 },
+});
+if (!saved.data) throw Error("Cannot update the project default");
+```
+
+The duration must be positive and shorter than both 24 hours and the project
+maximum TTL. Send `{ mode: "DISABLED" }` to stop providing a default for future
+tasks. Existing creation snapshots and delegations stay unchanged. To withdraw
+an existing delegation, use REVOKE on that instance.
+
+Check `creation_default` on the instance idle endpoint after CREATE. The
+snapshot is absent on legacy instances. Enabling the captured duration needs
+a separate ENABLE_DEFAULT with the **instance** X-Instance-ETag and a fresh
+key. The project ETag only applies to the project policy. The resulting
+configuration includes `project_default_version` when it uses that duration.

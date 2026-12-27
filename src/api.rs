@@ -112,6 +112,10 @@ pub fn router_with_automations(
                 .patch(update_project_grant)
                 .delete(revoke_project_grant),
         )
+        .route(
+            "/v1/projects/{id}/idle-policy",
+            get(get_project_idle_policy).put(set_project_idle_policy),
+        )
         .route("/v1/instances", get(list_instances).post(create_instance))
         .route(
             "/v1/instances/{id}",
@@ -807,6 +811,39 @@ async fn get_instance_security(
         Json(result),
     )
         .into_response())
+}
+
+async fn get_project_idle_policy(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    path: Result<Path<Uuid>, PathRejection>,
+) -> Result<Response, ApiError> {
+    let Path(id) = path.map_err(|_| ApiError::invalid("Project id must be a UUID"))?;
+    let actor = actor(&state, &headers).await?;
+    let policy = state.database.project_idle_default(&actor, id).await?;
+    Ok(([("etag", format!("\"{}\"", policy.version))], Json(policy)).into_response())
+}
+
+async fn set_project_idle_policy(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    path: Result<Path<Uuid>, PathRejection>,
+    payload: Result<Json<crate::idle_defaults::ProjectIdleChange>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Path(id) = path.map_err(|_| ApiError::invalid("Project id must be a UUID"))?;
+    let body = json_body(payload)?;
+    let actor = actor(&state, &headers).await?;
+    let policy = state
+        .database
+        .change_project_idle_default(
+            &actor,
+            id,
+            body,
+            request::idempotency_key(&headers)?,
+            request::expected_version(&headers)?,
+        )
+        .await?;
+    Ok(([("etag", format!("\"{}\"", policy.version))], Json(policy)).into_response())
 }
 
 async fn get_idle_policy(

@@ -68,6 +68,8 @@ pub struct BootstrapProject {
     pub runtime_namespace: String,
     pub storage_class: String,
     pub max_ttl_seconds: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_seconds: Option<i64>,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -114,6 +116,11 @@ pub struct BootstrapTemplate {
     pub image_ref: String,
     pub image_digest: String,
     pub runner_version: String,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::model::WorkloadProfile::is_task"
+    )]
+    pub workload_profile: crate::model::WorkloadProfile,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -302,6 +309,15 @@ impl BootstrapSpec {
         if !(60..=604800).contains(&self.project.max_ttl_seconds) {
             return Err(AdminError::Invalid(
                 "project max_ttl_seconds must be 60..604800",
+            ));
+        }
+        if self
+            .project
+            .idle_timeout_seconds
+            .is_some_and(|v| !(1..self.project.max_ttl_seconds.min(86400)).contains(&v))
+        {
+            return Err(AdminError::Invalid(
+                "project idle timeout must be positive and shorter than both max TTL and 24 hours",
             ));
         }
         validate_issuer(&self.initial_principal.issuer, allow_loopback_http)?;
@@ -521,6 +537,32 @@ pub async fn apply_bootstrap(
         &json!({"id":project.id,"tenant_id":spec.tenant.id,"name":project.name,"max_ttl_seconds":project.max_ttl_seconds,"runtime_namespace":project.runtime_namespace,"storage_class":project.storage_class,"enabled":true}),
         "project",
     )?;
+    if let Some(timeout) = project.idle_timeout_seconds {
+        // An absent default means version 1, so even bootstrap starts at 2.
+        // Never overwrite a later API decision or reset its concurrency tag.
+        changed |= sqlx::query(
+            "INSERT INTO project_idle_defaults(tenant_id,project_id,version,timeout_seconds)
+            VALUES($1,$2,2,$3) ON CONFLICT DO NOTHING",
+        )
+        .bind(spec.tenant.id)
+        .bind(project.id)
+        .bind(timeout)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            > 0;
+        let existing: Option<i64> = sqlx::query_scalar(
+            "SELECT timeout_seconds FROM project_idle_defaults
+            WHERE tenant_id=$1 AND project_id=$2 FOR UPDATE",
+        )
+        .bind(spec.tenant.id)
+        .bind(project.id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if existing != Some(timeout) {
+            return Err(AdminError::Conflict("project idle default"));
+        }
+    }
     let principal = &spec.initial_principal;
     changed |= sqlx::query(
         "INSERT INTO principals(id,kind,display_name) VALUES($1,$2,$3) ON CONFLICT(id) DO NOTHING",
@@ -628,8 +670,13 @@ pub async fn apply_bootstrap(
         return Err(AdminError::Conflict("tenant principal membership"));
     }
     let template = &spec.approved_template;
-    changed|=sqlx::query("INSERT INTO template_versions(id,tenant_id,name,version,image_ref,image_digest,runner_version,status,capabilities) VALUES($1,$2,$3,$4,$5,$6,$7,'APPROVED','{}'::jsonb) ON CONFLICT(id) DO NOTHING")
-        .bind(template.id).bind(spec.tenant.id).bind(&template.name).bind(template.version).bind(&template.image_ref).bind(&template.image_digest).bind(&template.runner_version).execute(&mut *tx).await?.rows_affected()>0;
+    let capabilities = if template.workload_profile.is_task() {
+        json!({})
+    } else {
+        json!({"workload_profile":template.workload_profile})
+    };
+    changed|=sqlx::query("INSERT INTO template_versions(id,tenant_id,name,version,image_ref,image_digest,runner_version,status,capabilities) VALUES($1,$2,$3,$4,$5,$6,$7,'APPROVED',$8) ON CONFLICT(id) DO NOTHING")
+        .bind(template.id).bind(spec.tenant.id).bind(&template.name).bind(template.version).bind(&template.image_ref).bind(&template.image_digest).bind(&template.runner_version).bind(&capabilities).execute(&mut *tx).await?.rows_affected()>0;
     let actual: Value =
         sqlx::query_scalar("SELECT to_jsonb(t) FROM template_versions t WHERE id=$1 FOR UPDATE")
             .bind(template.id)
@@ -637,7 +684,7 @@ pub async fn apply_bootstrap(
             .await?;
     compare(
         &actual,
-        &json!({"id":template.id,"tenant_id":spec.tenant.id,"name":template.name,"version":template.version,"image_ref":template.image_ref,"image_digest":template.image_digest,"runner_version":template.runner_version,"status":"APPROVED","capabilities":{}}),
+        &json!({"id":template.id,"tenant_id":spec.tenant.id,"name":template.name,"version":template.version,"image_ref":template.image_ref,"image_digest":template.image_digest,"runner_version":template.runner_version,"status":"APPROVED","capabilities":capabilities}),
         "template version",
     )?;
     let policy = &spec.security_policy;

@@ -200,6 +200,39 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/projects/{id}/idle-policy": {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Tenant selection UUID; the verified principal must have current product grants. */
+                "X-Tenant-ID": components["parameters"]["TenantId"];
+            };
+            path: {
+                id: components["parameters"]["ResourceId"];
+            };
+            cookie?: never;
+        };
+        /**
+         * Read the default duration for future task instances
+         * @description Requires instances:read. The initial value is DISABLED at version 1.
+         */
+        get: operations["getProjectIdlePolicy"];
+        /**
+         * Set or disable the default idle duration for future tasks
+         * @description Requires instances:read and automations:write. Use this project's idle
+         *     policy ETag. The duration must be shorter than both the project maximum
+         *     TTL and 24 hours. This operation grants no stop authority and never
+         *     rewrites existing instances. Each task needs its own explicit delegation.
+         *     An identical replay within seven days returns the original result.
+         */
+        put: operations["changeProjectIdlePolicy"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/instances/{id}/idle-policy": {
         parameters: {
             query?: never;
@@ -223,8 +256,11 @@ export interface paths {
         get: operations["getInstanceIdlePolicy"];
         /**
          * Change idle stopping for the current VM generation
-         * @description Requires instances:read and automations:write. ENABLE also requires
+         * @description Requires instances:read and automations:write. Both ENABLE and ENABLE_DEFAULT require
          *     instances:stop and instances:hard_stop through delegation_expires_at.
+         *     ENABLE_DEFAULT uses only the duration frozen at instance creation.
+         *     It returns 409 when no default was captured. Both actions return 409
+         *     for persistent services, even if the caller supplies an explicit timeout.
          *     The explicit confirmation accepts whole-VM termination including guest
          *     background work. Use only for task VMs, never persistent port services.
          *     The instance must be stably running. The delegation must fit a full idle
@@ -1668,6 +1704,11 @@ export interface components {
             retryable: boolean;
         };
         CreateInstance: {
+            /**
+             * @description Defaults to TASK. A persistent service declaration by the template or caller permanently disables idle stops. Compute TTL still applies.
+             * @enum {string}
+             */
+            workload_profile?: "TASK" | "PERSISTENT_SERVICE";
             /** Format: uuid */
             project_id: string;
             name: string;
@@ -1706,10 +1747,45 @@ export interface components {
             /** Format: uuid */
             next_after: string | null;
         };
+        ProjectIdleChange: {
+            /** @constant */
+            mode: "DISABLED";
+        } | {
+            /** @constant */
+            mode: "STOP_AFTER_PLATFORM_IDLE";
+            timeout_seconds: number;
+        };
+        ProjectIdleDefault: {
+            /** Format: uuid */
+            project_id: string;
+            version: string;
+            /** @constant */
+            mode: "DISABLED";
+        } | {
+            /** Format: uuid */
+            project_id: string;
+            version: string;
+            /** @constant */
+            mode: "STOP_AFTER_PLATFORM_IDLE";
+            timeout_seconds: number;
+        };
+        IdleCreationDefault: {
+            project_version: string;
+            /** @enum {string} */
+            workload_profile: "TASK" | "PERSISTENT_SERVICE";
+            timeout_seconds: number | null;
+        };
         IdlePolicyChange: {
             /** @constant */
             action: "ENABLE";
             timeout_seconds: number;
+            /** Format: date-time */
+            delegation_expires_at: string;
+            /** @constant */
+            confirm_task_vm_stop: true;
+        } | {
+            /** @constant */
+            action: "ENABLE_DEFAULT";
             /** Format: date-time */
             delegation_expires_at: string;
             /** @constant */
@@ -1724,6 +1800,8 @@ export interface components {
             action: "PAUSE" | "REVOKE" | "EXEMPT";
         };
         IdleConfiguration: {
+            /** @description Present when the configured timeout came from the creation snapshot. */
+            project_default_version?: string;
             /** @description Instance specification version at the time of this policy write. */
             version: string;
             generation: string;
@@ -1749,6 +1827,8 @@ export interface components {
         IdlePolicySnapshot: {
             /** Format: uuid */
             instance_id: string;
+            /** @description Immutable snapshot from CREATE. Absent on older instances. A duration alone never delegates a stop. */
+            creation_default?: components["schemas"]["IdleCreationDefault"];
             /** Format: date-time */
             evaluated_at: string;
             /** @description Most recent explicit instance policy. Absent until first configured. Check authorized before interpreting ENABLED. */
@@ -3489,7 +3569,7 @@ export interface components {
         ResourceId: string;
         /** @description Persist and reuse the same key and body after an ambiguous submission result. */
         IdempotencyKey: string;
-        /** @description Exactly one strong quoted positive integer ETag from the latest instance read. Weak tags, lists and * are rejected. Missing header returns 428; mismatched version returns 412. Replays with the original idempotency key use the original precondition. */
+        /** @description Exactly one strong quoted positive integer ETag from the latest read of the target resource. Weak tags, lists and * are rejected. Missing header returns 428; mismatched version returns 412. Replays with the original idempotency key use the original precondition. */
         IfMatch: string;
         /** @description Exactly one strong quoted positive execution version ETag from GET /v1/executions/{id}. This is not the instance ETag. Missing returns 428; mismatch returns 412. Retry with the original key/body/If-Match after ambiguous results. */
         ExecutionIfMatch: string;
@@ -3775,7 +3855,7 @@ export interface operations {
                 "X-Tenant-ID": components["parameters"]["TenantId"];
                 /** @description Persist and reuse the same key and body after an ambiguous submission result. */
                 "Idempotency-Key": components["parameters"]["IdempotencyKey"];
-                /** @description Exactly one strong quoted positive integer ETag from the latest instance read. Weak tags, lists and * are rejected. Missing header returns 428; mismatched version returns 412. Replays with the original idempotency key use the original precondition. */
+                /** @description Exactly one strong quoted positive integer ETag from the latest read of the target resource. Weak tags, lists and * are rejected. Missing header returns 428; mismatched version returns 412. Replays with the original idempotency key use the original precondition. */
                 "If-Match": components["parameters"]["IfMatch"];
             };
             path: {
@@ -3849,6 +3929,90 @@ export interface operations {
             default: components["responses"]["Problem"];
         };
     };
+    getProjectIdlePolicy: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Tenant selection UUID; the verified principal must have current product grants. */
+                "X-Tenant-ID": components["parameters"]["TenantId"];
+            };
+            path: {
+                id: components["parameters"]["ResourceId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Current project default */
+            200: {
+                headers: {
+                    ETag: components["headers"]["SpecETag"];
+                    "X-Request-ID": components["headers"]["RequestId"];
+                    "Cache-Control": components["headers"]["NoStore"];
+                    "X-Content-Type-Options": components["headers"]["NoSniff"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectIdleDefault"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthenticated"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Problem"];
+        };
+    };
+    changeProjectIdlePolicy: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Tenant selection UUID; the verified principal must have current product grants. */
+                "X-Tenant-ID": components["parameters"]["TenantId"];
+                /** @description Persist and reuse the same key and body after an ambiguous submission result. */
+                "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Exactly one strong quoted positive integer ETag from the latest read of the target resource. Weak tags, lists and * are rejected. Missing header returns 428; mismatched version returns 412. Replays with the original idempotency key use the original precondition. */
+                "If-Match": components["parameters"]["IfMatch"];
+            };
+            path: {
+                id: components["parameters"]["ResourceId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProjectIdleChange"];
+            };
+        };
+        responses: {
+            /** @description Committed project policy version for this request */
+            200: {
+                headers: {
+                    ETag: components["headers"]["SpecETag"];
+                    "X-Request-ID": components["headers"]["RequestId"];
+                    "Cache-Control": components["headers"]["NoStore"];
+                    "X-Content-Type-Options": components["headers"]["NoSniff"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectIdleDefault"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Problem"];
+            410: components["responses"]["Problem"];
+            412: components["responses"]["VersionMismatch"];
+            413: components["responses"]["Problem"];
+            415: components["responses"]["Problem"];
+            422: components["responses"]["Problem"];
+            428: components["responses"]["PreconditionRequired"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Problem"];
+        };
+    };
     getInstanceIdlePolicy: {
         parameters: {
             query?: never;
@@ -3892,7 +4056,7 @@ export interface operations {
                 "X-Tenant-ID": components["parameters"]["TenantId"];
                 /** @description Persist and reuse the same key and body after an ambiguous submission result. */
                 "Idempotency-Key": components["parameters"]["IdempotencyKey"];
-                /** @description Exactly one strong quoted positive integer ETag from the latest instance read. Weak tags, lists and * are rejected. Missing header returns 428; mismatched version returns 412. Replays with the original idempotency key use the original precondition. */
+                /** @description Exactly one strong quoted positive integer ETag from the latest read of the target resource. Weak tags, lists and * are rejected. Missing header returns 428; mismatched version returns 412. Replays with the original idempotency key use the original precondition. */
                 "If-Match": components["parameters"]["IfMatch"];
             };
             path: {
@@ -4042,7 +4206,7 @@ export interface operations {
                 "X-Tenant-ID": components["parameters"]["TenantId"];
                 /** @description Persist and reuse the same key and body after an ambiguous submission result. */
                 "Idempotency-Key": components["parameters"]["IdempotencyKey"];
-                /** @description Exactly one strong quoted positive integer ETag from the latest instance read. Weak tags, lists and * are rejected. Missing header returns 428; mismatched version returns 412. Replays with the original idempotency key use the original precondition. */
+                /** @description Exactly one strong quoted positive integer ETag from the latest read of the target resource. Weak tags, lists and * are rejected. Missing header returns 428; mismatched version returns 412. Replays with the original idempotency key use the original precondition. */
                 "If-Match": components["parameters"]["IfMatch"];
             };
             path: {
@@ -4121,7 +4285,7 @@ export interface operations {
                 "X-Tenant-ID": components["parameters"]["TenantId"];
                 /** @description Persist and reuse the same key and body after an ambiguous submission result. */
                 "Idempotency-Key": components["parameters"]["IdempotencyKey"];
-                /** @description Exactly one strong quoted positive integer ETag from the latest instance read. Weak tags, lists and * are rejected. Missing header returns 428; mismatched version returns 412. Replays with the original idempotency key use the original precondition. */
+                /** @description Exactly one strong quoted positive integer ETag from the latest read of the target resource. Weak tags, lists and * are rejected. Missing header returns 428; mismatched version returns 412. Replays with the original idempotency key use the original precondition. */
                 "If-Match": components["parameters"]["IfMatch"];
             };
             path: {
@@ -4200,7 +4364,7 @@ export interface operations {
                 "X-Tenant-ID": components["parameters"]["TenantId"];
                 /** @description Persist and reuse the same key and body after an ambiguous submission result. */
                 "Idempotency-Key": components["parameters"]["IdempotencyKey"];
-                /** @description Exactly one strong quoted positive integer ETag from the latest instance read. Weak tags, lists and * are rejected. Missing header returns 428; mismatched version returns 412. Replays with the original idempotency key use the original precondition. */
+                /** @description Exactly one strong quoted positive integer ETag from the latest read of the target resource. Weak tags, lists and * are rejected. Missing header returns 428; mismatched version returns 412. Replays with the original idempotency key use the original precondition. */
                 "If-Match": components["parameters"]["IfMatch"];
             };
             path: {
@@ -4279,7 +4443,7 @@ export interface operations {
                 "X-Tenant-ID": components["parameters"]["TenantId"];
                 /** @description Persist and reuse the same key and body after an ambiguous submission result. */
                 "Idempotency-Key": components["parameters"]["IdempotencyKey"];
-                /** @description Exactly one strong quoted positive integer ETag from the latest instance read. Weak tags, lists and * are rejected. Missing header returns 428; mismatched version returns 412. Replays with the original idempotency key use the original precondition. */
+                /** @description Exactly one strong quoted positive integer ETag from the latest read of the target resource. Weak tags, lists and * are rejected. Missing header returns 428; mismatched version returns 412. Replays with the original idempotency key use the original precondition. */
                 "If-Match": components["parameters"]["IfMatch"];
             };
             path: {
@@ -4358,7 +4522,7 @@ export interface operations {
                 "X-Tenant-ID": components["parameters"]["TenantId"];
                 /** @description Persist and reuse the same key and body after an ambiguous submission result. */
                 "Idempotency-Key": components["parameters"]["IdempotencyKey"];
-                /** @description Exactly one strong quoted positive integer ETag from the latest instance read. Weak tags, lists and * are rejected. Missing header returns 428; mismatched version returns 412. Replays with the original idempotency key use the original precondition. */
+                /** @description Exactly one strong quoted positive integer ETag from the latest read of the target resource. Weak tags, lists and * are rejected. Missing header returns 428; mismatched version returns 412. Replays with the original idempotency key use the original precondition. */
                 "If-Match": components["parameters"]["IfMatch"];
             };
             path: {
@@ -5338,7 +5502,7 @@ export interface operations {
                 "X-Tenant-ID": components["parameters"]["TenantId"];
                 /** @description Persist and reuse the same key and body after an ambiguous submission result. */
                 "Idempotency-Key": components["parameters"]["IdempotencyKey"];
-                /** @description Exactly one strong quoted positive integer ETag from the latest instance read. Weak tags, lists and * are rejected. Missing header returns 428; mismatched version returns 412. Replays with the original idempotency key use the original precondition. */
+                /** @description Exactly one strong quoted positive integer ETag from the latest read of the target resource. Weak tags, lists and * are rejected. Missing header returns 428; mismatched version returns 412. Replays with the original idempotency key use the original precondition. */
                 "If-Match": components["parameters"]["IfMatch"];
             };
             path: {
@@ -5572,7 +5736,7 @@ export interface operations {
                 "X-Tenant-ID": components["parameters"]["TenantId"];
                 /** @description Persist and reuse the same key and body after an ambiguous submission result. */
                 "Idempotency-Key": components["parameters"]["IdempotencyKey"];
-                /** @description Exactly one strong quoted positive integer ETag from the latest instance read. Weak tags, lists and * are rejected. Missing header returns 428; mismatched version returns 412. Replays with the original idempotency key use the original precondition. */
+                /** @description Exactly one strong quoted positive integer ETag from the latest read of the target resource. Weak tags, lists and * are rejected. Missing header returns 428; mismatched version returns 412. Replays with the original idempotency key use the original precondition. */
                 "If-Match": components["parameters"]["IfMatch"];
             };
             path: {
@@ -5636,7 +5800,7 @@ export interface operations {
                 "X-Tenant-ID": components["parameters"]["TenantId"];
                 /** @description Persist and reuse the same key and body after an ambiguous submission result. */
                 "Idempotency-Key": components["parameters"]["IdempotencyKey"];
-                /** @description Exactly one strong quoted positive integer ETag from the latest instance read. Weak tags, lists and * are rejected. Missing header returns 428; mismatched version returns 412. Replays with the original idempotency key use the original precondition. */
+                /** @description Exactly one strong quoted positive integer ETag from the latest read of the target resource. Weak tags, lists and * are rejected. Missing header returns 428; mismatched version returns 412. Replays with the original idempotency key use the original precondition. */
                 "If-Match": components["parameters"]["IfMatch"];
             };
             path: {
@@ -5974,7 +6138,7 @@ export interface operations {
                 "X-Tenant-ID": components["parameters"]["TenantId"];
                 /** @description Persist and reuse the same key and body after an ambiguous submission result. */
                 "Idempotency-Key": components["parameters"]["IdempotencyKey"];
-                /** @description Exactly one strong quoted positive integer ETag from the latest instance read. Weak tags, lists and * are rejected. Missing header returns 428; mismatched version returns 412. Replays with the original idempotency key use the original precondition. */
+                /** @description Exactly one strong quoted positive integer ETag from the latest read of the target resource. Weak tags, lists and * are rejected. Missing header returns 428; mismatched version returns 412. Replays with the original idempotency key use the original precondition. */
                 "If-Match": components["parameters"]["IfMatch"];
             };
             path: {

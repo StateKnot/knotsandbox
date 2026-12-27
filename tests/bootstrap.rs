@@ -30,6 +30,42 @@ fn spec() -> BootstrapSpec {
 
 #[tokio::test]
 #[ignore = "Requires prepared disposable PostgreSQL and separate owner/runtime logins"]
+async fn bootstrap_idle_defaults_and_service_template_are_repeatable_and_cannot_be_overwritten()
+-> anyhow::Result<()> {
+    let (owner, _) = connections().await?;
+    let mut input = serde_json::to_value(spec())?;
+    input["project"]["idle_timeout_seconds"] = json!(120);
+    input["approved_template"]["workload_profile"] = json!("PERSISTENT_SERVICE");
+    let parse = |v: &Value| parse_spec(v.to_string().as_bytes(), false);
+    let configured = parse(&input)?;
+    assert!(
+        apply_bootstrap(&owner, &configured, None, false)
+            .await?
+            .changed
+    );
+    assert!(
+        !apply_bootstrap(&owner, &configured, None, false)
+            .await?
+            .changed
+    );
+    let mut different = input.clone();
+    different["project"]["idle_timeout_seconds"] = json!(121);
+    assert!(matches!(
+        apply_bootstrap(&owner, &parse(&different)?, None, false).await,
+        Err(AdminError::Conflict("project idle default"))
+    ));
+    different["project"]["idle_timeout_seconds"] = json!(3600);
+    assert!(parse(&different).is_err());
+    input["approved_template"]["workload_profile"] = json!("TASK");
+    assert!(matches!(
+        apply_bootstrap(&owner, &parse(&input)?, None, false).await,
+        Err(AdminError::Conflict("template version"))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires prepared disposable PostgreSQL and separate owner/runtime logins"]
 async fn optional_backup_quotas_can_be_added_without_rewriting_existing_limits()
 -> anyhow::Result<()> {
     let (owner, _) = connections().await?;

@@ -38,6 +38,7 @@ pub(super) async fn seed_nonempty_history(owner: &PgPool, scopes: &[Scope]) -> a
             workspace: WorkspaceSpec { size_gib: 20 },
             ttl_seconds: Some(3600),
             client_reference: Some("historical-upgrade-acceptance".into()),
+            workload_profile: Default::default(),
         };
         let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
             .fetch_one(&mut *tx)

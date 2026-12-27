@@ -300,6 +300,7 @@ impl Fixture {
                 workspace: WorkspaceSpec { size_gib: 20 },
                 ttl_seconds: Some(300),
                 client_reference: Some("database-integration".to_owned()),
+                workload_profile: Default::default(),
             },
         })
     }

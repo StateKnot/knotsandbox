@@ -15,6 +15,23 @@ pub struct CreateInstance {
     pub workspace: WorkspaceSpec,
     pub ttl_seconds: Option<i64>,
     pub client_reference: Option<String>,
+    // Omitted on legacy task requests, including in their idempotency digest.
+    #[serde(default, skip_serializing_if = "WorkloadProfile::is_task")]
+    pub workload_profile: WorkloadProfile,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum WorkloadProfile {
+    #[default]
+    Task,
+    PersistentService,
+}
+
+impl WorkloadProfile {
+    pub(crate) fn is_task(&self) -> bool {
+        *self == Self::Task
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
