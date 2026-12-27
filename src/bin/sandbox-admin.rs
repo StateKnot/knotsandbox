@@ -3,7 +3,7 @@ use std::{fs::File, io::Read, path::PathBuf};
 
 use clap::{ArgGroup, Parser, Subcommand};
 use sandbox_platform::{
-    admin::{MAX_BOOTSTRAP_BYTES, apply_bootstrap, parse_spec},
+    admin::{MAX_BOOTSTRAP_BYTES, TemplateApproval, apply_bootstrap, parse_spec},
     db::{Database, DatabaseProcessRole},
     node_enrollment::{EnrollmentPlan, MAX_ENROLLMENT_BYTES, enroll_node},
     runtime::KubernetesRuntime,
@@ -39,6 +39,12 @@ struct Args {
     apply: bool,
     #[arg(long, env = "SANDBOX_ADMIN_DATABASE_URL", hide_env_values = true)]
     database_url: Option<String>,
+    /// Directory of signed template evidence. Required for --apply.
+    #[arg(long)]
+    template_evidence: Option<PathBuf>,
+    /// Independently pinned SHA-256 of the approver's Ed25519 SPKI DER.
+    #[arg(long, env = "SANDBOX_TEMPLATE_SIGNER_SHA256", hide_env_values = true)]
+    template_signer_sha256: Option<String>,
     /// Required only for a previously uninitialized installation; never rotates an existing epoch.
     #[arg(long)]
     initialize_cluster_epoch: Option<Uuid>,
@@ -320,6 +326,16 @@ async fn main() -> anyhow::Result<()> {
     .take((MAX_BOOTSTRAP_BYTES + 1) as u64)
     .read_to_end(&mut bytes)?;
     let spec = parse_spec(&bytes, args.allow_loopback_http)?;
+    let approval = match (
+        args.template_evidence.as_deref(),
+        args.template_signer_sha256.as_deref(),
+    ) {
+        (Some(dir), Some(pin)) => Some(TemplateApproval::verify(&spec, dir, pin)?),
+        (None, None) if args.validate_only => None,
+        _ => anyhow::bail!(
+            "signed template approval is required: supply --template-evidence and an independent signer pin"
+        ),
+    };
     if args
         .initialize_cluster_epoch
         .is_some_and(|epoch| epoch.is_nil())
@@ -329,10 +345,12 @@ async fn main() -> anyhow::Result<()> {
     if args.validate_only {
         println!(
             "{}",
-            serde_json::json!({"validated":true,"database_checked":false,"spec_sha256":spec.sha256()?,"tenant_id":spec.tenant.id,"project_id":spec.project.id})
+            serde_json::json!({"validated":true,"database_checked":false,"spec_sha256":spec.sha256()?,"template_approval":approval.as_ref().map(TemplateApproval::receipt),"tenant_id":spec.tenant.id,"project_id":spec.project.id})
         );
         return Ok(());
     }
+    let approval =
+        approval.ok_or_else(|| anyhow::anyhow!("signed template approval is required"))?;
     let url = args
         .database_url
         .as_deref()
@@ -341,6 +359,7 @@ async fn main() -> anyhow::Result<()> {
     let report = apply_bootstrap(
         &database,
         &spec,
+        &approval,
         args.initialize_cluster_epoch,
         args.allow_loopback_http,
     )

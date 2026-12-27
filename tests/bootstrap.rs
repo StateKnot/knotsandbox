@@ -5,13 +5,29 @@
 
 use anyhow::{Context, ensure};
 use sandbox_platform::{
-    admin::{AdminError, BootstrapSpec, apply_bootstrap, parse_spec},
+    admin::{
+        AdminError, BootstrapReport, BootstrapSpec, TemplateApproval, apply_bootstrap, parse_spec,
+    },
     db::Database,
 };
 use serde_json::{Value, json};
 use sqlx::{Postgres, Transaction};
 use url::Url;
 use uuid::Uuid;
+
+#[path = "bootstrap/template_approval.rs"]
+mod template_approval;
+
+async fn apply_signed(
+    db: &Database,
+    spec: &BootstrapSpec,
+    epoch: Option<Uuid>,
+    allow_loopback_http: bool,
+) -> Result<BootstrapReport, AdminError> {
+    let proof = template_approval::Evidence::issue(spec);
+    let verified = TemplateApproval::verify(spec, &proof.path(), proof.pin())?;
+    apply_bootstrap(db, spec, &verified, epoch, allow_loopback_http).await
+}
 
 fn spec() -> BootstrapSpec {
     let tenant = Uuid::new_v4();
@@ -39,26 +55,26 @@ async fn bootstrap_idle_defaults_and_service_template_are_repeatable_and_cannot_
     let parse = |v: &Value| parse_spec(v.to_string().as_bytes(), false);
     let configured = parse(&input)?;
     assert!(
-        apply_bootstrap(&owner, &configured, None, false)
+        apply_signed(&owner, &configured, None, false)
             .await?
             .changed
     );
     assert!(
-        !apply_bootstrap(&owner, &configured, None, false)
+        !apply_signed(&owner, &configured, None, false)
             .await?
             .changed
     );
     let mut different = input.clone();
     different["project"]["idle_timeout_seconds"] = json!(121);
     assert!(matches!(
-        apply_bootstrap(&owner, &parse(&different)?, None, false).await,
+        apply_signed(&owner, &parse(&different)?, None, false).await,
         Err(AdminError::Conflict("project idle default"))
     ));
     different["project"]["idle_timeout_seconds"] = json!(3600);
     assert!(parse(&different).is_err());
     input["approved_template"]["workload_profile"] = json!("TASK");
     assert!(matches!(
-        apply_bootstrap(&owner, &parse(&input)?, None, false).await,
+        apply_signed(&owner, &parse(&input)?, None, false).await,
         Err(AdminError::Conflict("template version"))
     ));
     Ok(())
@@ -70,24 +86,16 @@ async fn optional_backup_quotas_can_be_added_without_rewriting_existing_limits()
 -> anyhow::Result<()> {
     let (owner, _) = connections().await?;
     let original = spec();
-    apply_bootstrap(&owner, &original, None, false).await?;
+    apply_signed(&owner, &original, None, false).await?;
     let mut extended = original.clone();
     extended.quotas.tenant.backup_gib = Some(200);
     extended.quotas.project.backup_gib = Some(40);
     extended.quotas.tenant.backup_temp_gib = Some(80);
     extended.quotas.project.backup_temp_gib = Some(40);
-    let first = apply_bootstrap(&owner, &extended, None, false).await?;
+    let first = apply_signed(&owner, &extended, None, false).await?;
     assert!(first.changed);
-    assert!(
-        !apply_bootstrap(&owner, &extended, None, false)
-            .await?
-            .changed
-    );
-    assert!(
-        !apply_bootstrap(&owner, &original, None, false)
-            .await?
-            .changed
-    );
+    assert!(!apply_signed(&owner, &extended, None, false).await?.changed);
+    assert!(!apply_signed(&owner, &original, None, false).await?.changed);
     let mut tx = tenant_tx(&owner, original.tenant.id).await?;
     let quotas:Vec<(String,Option<Uuid>,i64)>=sqlx::query_as("SELECT dimension,project_id,limit_value FROM quota_accounts WHERE tenant_id=$1 AND dimension IN('BACKUP_GIB','BACKUP_TEMP_GIB') ORDER BY dimension,project_id NULLS FIRST").bind(original.tenant.id).fetch_all(&mut *tx).await?;
     assert_eq!(
@@ -102,7 +110,7 @@ async fn optional_backup_quotas_can_be_added_without_rewriting_existing_limits()
     tx.commit().await?;
     extended.quotas.project.backup_gib = Some(41);
     assert!(matches!(
-        apply_bootstrap(&owner, &extended, None, false).await,
+        apply_signed(&owner, &extended, None, false).await,
         Err(AdminError::Conflict("quota limits"))
     ));
     Ok(())
@@ -168,7 +176,7 @@ async fn explicit_feature_permissions_bootstrap_without_wildcard_or_tenant_grant
             "unpublished restore action {action} must remain unavailable to bootstrap"
         );
     }
-    apply_bootstrap(&owner, &configured, None, false).await?;
+    apply_signed(&owner, &configured, None, false).await?;
     let mut tx = tenant_tx(&owner, configured.tenant.id).await?;
     let grants: Vec<(Option<Uuid>, String)> = sqlx::query_as(
         "SELECT project_id,action FROM grants WHERE tenant_id=$1 AND principal_id=$2 ORDER BY action"
@@ -201,7 +209,7 @@ async fn bootstrap_is_atomic_repeatable_preserves_limits_and_rejects_identity_re
     .await
     .context("Run the database integration suite before bootstrap tests")?;
     let original = spec();
-    let first = apply_bootstrap(&owner, &original, Some(configured.0), false).await?;
+    let first = apply_signed(&owner, &original, Some(configured.0), false).await?;
     assert!(first.changed);
     assert_eq!((first.cluster_epoch, first.safe_mode), configured);
 
@@ -214,7 +222,7 @@ async fn bootstrap_is_atomic_repeatable_preserves_limits_and_rejects_identity_re
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    let replay = apply_bootstrap(&owner, &original, None, false).await?;
+    let replay = apply_signed(&owner, &original, None, false).await?;
     assert!(!replay.changed);
     assert_ne!(replay.request_id, first.request_id);
     assert_eq!(replay.spec_sha256, first.spec_sha256);
@@ -244,7 +252,7 @@ async fn bootstrap_is_atomic_repeatable_preserves_limits_and_rejects_identity_re
     rebind.initial_principal.issuer = original.initial_principal.issuer.clone();
     rebind.initial_principal.subject = original.initial_principal.subject.clone();
     assert!(matches!(
-        apply_bootstrap(&owner, &rebind, None, false).await,
+        apply_signed(&owner, &rebind, None, false).await,
         Err(AdminError::Conflict("identity binding"))
     ));
     let mut tx = tenant_tx(&owner, rebind.tenant.id).await?;
@@ -259,7 +267,7 @@ async fn bootstrap_is_atomic_repeatable_preserves_limits_and_rejects_identity_re
         .project_actions
         .push("instances:delete".into());
     assert!(matches!(
-        apply_bootstrap(&owner, &grant_change, None, false).await,
+        apply_signed(&owner, &grant_change, None, false).await,
         Err(AdminError::Conflict("principal grants"))
     ));
 
@@ -270,7 +278,7 @@ async fn bootstrap_is_atomic_repeatable_preserves_limits_and_rejects_identity_re
     quota_change.approved_template.name = "must-roll-back".into();
     quota_change.quotas.project.instances = 3;
     assert!(matches!(
-        apply_bootstrap(&owner, &quota_change, None, false).await,
+        apply_signed(&owner, &quota_change, None, false).await,
         Err(AdminError::Conflict("quota limits"))
     ));
     let mut tx = tenant_tx(&owner, original.tenant.id).await?;
@@ -299,15 +307,15 @@ async fn bootstrap_is_atomic_repeatable_preserves_limits_and_rejects_identity_re
         .await?;
     tx.commit().await?;
     assert!(matches!(
-        apply_bootstrap(&owner, &original, None, false).await,
+        apply_signed(&owner, &original, None, false).await,
         Err(AdminError::Conflict("principal"))
     ));
     assert!(matches!(
-        apply_bootstrap(&runtime, &original, None, false).await,
+        apply_signed(&runtime, &original, None, false).await,
         Err(AdminError::OwnerRequired)
     ));
     assert!(matches!(
-        apply_bootstrap(&owner, &spec(), Some(Uuid::new_v4()), false).await,
+        apply_signed(&owner, &spec(), Some(Uuid::new_v4()), false).await,
         Err(AdminError::Conflict("cluster epoch"))
     ));
     let still_configured: (Uuid, bool) = sqlx::query_as(
@@ -333,16 +341,8 @@ async fn bootstrap_tenant_identity_permissions_are_explicit_repeatable_and_do_no
         "service_clients:write".into(),
         "tenant_audit:read".into(),
     ];
-    assert!(
-        apply_bootstrap(&owner, &request, None, false)
-            .await?
-            .changed
-    );
-    assert!(
-        !apply_bootstrap(&owner, &request, None, false)
-            .await?
-            .changed
-    );
+    assert!(apply_signed(&owner, &request, None, false).await?.changed);
+    assert!(!apply_signed(&owner, &request, None, false).await?.changed);
     let mut tx = tenant_tx(&owner, request.tenant.id).await?;
     let count: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM grants WHERE tenant_id=$1 AND principal_id=$2 AND project_id IS NULL",
@@ -361,7 +361,7 @@ async fn bootstrap_tenant_identity_permissions_are_explicit_repeatable_and_do_no
     .await?;
     tx.commit().await?;
     assert!(matches!(
-        apply_bootstrap(&owner, &request, None, false).await,
+        apply_signed(&owner, &request, None, false).await,
         Err(AdminError::Conflict("tenant principal membership"))
     ));
     request.initial_principal.tenant_actions = vec!["*".into()];

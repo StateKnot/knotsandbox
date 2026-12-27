@@ -107,9 +107,83 @@ The runtime must independently enforce that policy and the explicitly configured
 cluster DNS endpoint. Registering a policy is not evidence that a CNI enforces it.
 
 `image_ref` is a repository without tag or digest, and `image_digest` is a mandatory
-lowercase SHA-256 digest. The operator is responsible for the image approval evidence,
-signature, vulnerability assessment and runner compatibility before using `--apply`.
-The CLI cannot infer those from a well-formed digest.
+lowercase SHA-256 digest. Every `--apply`, including a retry, now requires signed
+approval for this tenant and the entire template version. Existing deployment
+scripts must supply both the evidence directory and an independent signer pin.
+Rust callers pass the result of `TemplateApproval::verify` by reference as the
+third argument to `apply_bootstrap`.
+
+## Signed template approval
+
+Provision the approver's Ed25519 public key fingerprint separately in trusted
+installation configuration. Use `sha256:` followed by the 64 lowercase hex digits
+of SHA-256 over its 44-byte DER SubjectPublicKeyInfo. Never obtain the pin from
+the bundle under review. Only the owner controls CLI flags and environment.
+Keep the signing key on the certification system.
+
+The certifier must check the image by digest, review its software bill of
+materials (SBOM), assess vulnerabilities and test startup with the specified
+runner and workload profile. It signs its verdicts and the hashes of the exact
+report bytes. Bootstrap verifies the attestation offline. It trusts the certifier
+for those checks and does not pull an image, interpret reports or run a scanner.
+
+Deliver these six regular files together on a Unix filesystem. Use a real
+directory path without symlinks or `..` components. Each file must be nonempty.
+
+| File | Format |
+| --- | --- |
+| `signer.der` | Ed25519 public key in the DER encoding described above |
+| `approval.json` | UTF-8 JSON up to 16 KiB, no duplicate or unknown fields |
+| `approval.sig` | Raw 64-byte Ed25519 signature over the exact JSON file, including any final newline |
+| `sbom`, `scan-report`, `startup-report` | Original evidence bytes, at most 16 MiB each |
+
+To produce `approval.json`, use the following fields. Replace the example times,
+tenant, template and all three digest placeholders with the actual values before
+signing. Use the same `sha256:` encoding for report digests. Both verdicts must
+be `PASS`. Omitting `workload_profile` means `TASK` in both files.
+
+```json
+{
+  "schema": "knotsandbox.template-approval.v1",
+  "tenant_id": "00000000-0000-4000-8000-000000000101",
+  "template": {
+    "id": "00000000-0000-4000-8000-000000000104",
+    "name": "python-approved",
+    "version": 1,
+    "image_ref": "registry.example.com/sandbox/python",
+    "image_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "runner_version": "1.0.0"
+  },
+  "issued_at": "2026-12-01T12:00:00Z",
+  "expires_at": "2026-12-01T12:30:00Z",
+  "sbom_digest": "REPLACE_WITH_SBOM_DIGEST",
+  "scan_report_digest": "REPLACE_WITH_SCAN_REPORT_DIGEST",
+  "startup_report_digest": "REPLACE_WITH_STARTUP_REPORT_DIGEST",
+  "scan_result": "PASS",
+  "startup_result": "PASS"
+}
+```
+
+For example, a certifier using OpenSSL 3 can export the public key and sign the
+reviewed file from the bundle directory. The private key stays outside it.
+
+```sh
+openssl pkey -in "$APPROVER_KEY" -pubout -outform DER -out signer.der
+openssl pkeyutl -sign -rawin -inkey "$APPROVER_KEY" -in approval.json -out approval.sig
+```
+
+Validity is `issued_at <= now < expires_at`. Synchronize the owner and database
+clocks. Bootstrap rechecks the database clock before template insertion and
+again immediately before commit, including after audit lock waits. A failed
+check rolls back the installation. A renewed decision for the same immutable
+template can authorize a retry. Keep the original reports and signed bytes
+in the certification archive for independent review. The returned and audited
+`template_approval` receipt contains only the signer, statement and three report
+digests plus the two timestamps.
+
+This is an owner bootstrap check. Expiry does not revoke an installed version
+or certify historical rows. Review older templates separately and revoke unsafe
+versions using the existing operational controls. Protect owner SQL access.
 
 ## Optional idle defaults and persistent services
 
@@ -140,7 +214,17 @@ cargo run --locked --bin sandbox-admin -- \
 
 Validation reads at most 65537 bytes, accepts at most 65536, rejects unknown JSON
 fields and does not contact any database or IdP. The result includes the normalized
-specification SHA-256 and `database_checked: false`.
+specification SHA-256 and `database_checked: false`. Without either approval
+input the result has `template_approval: null` and checks only the specification.
+Supplying just one input fails. To verify the bundle too, provide the pin via
+`SANDBOX_TEMPLATE_SIGNER_SHA256` or the flag shown below.
+
+```sh
+cargo run --locked --bin sandbox-admin -- \
+  --file install/bootstrap.json --validate-only \
+  --template-evidence install/approval \
+  --template-signer-sha256 "$TRUSTED_SIGNER_SHA256"
+```
 
 For the first installation, deliberately allocate and record a cluster epoch UUID
 in the operator configuration. Pass that exact value explicitly:
@@ -148,6 +232,8 @@ in the operator configuration. Pass that exact value explicitly:
 ```sh
 cargo run --locked --bin sandbox-admin -- \
   --file install/bootstrap.json --apply \
+  --template-evidence install/approval \
+  --template-signer-sha256 "$TRUSTED_SIGNER_SHA256" \
   --initialize-cluster-epoch 00000000-0000-4000-8000-000000000106
 ```
 

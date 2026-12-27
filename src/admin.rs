@@ -14,6 +14,9 @@ use uuid::Uuid;
 
 use crate::db::Database;
 
+mod template_approval;
+pub use template_approval::{ApprovalReceipt, TemplateApproval};
+
 pub const MAX_BOOTSTRAP_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Error)]
@@ -106,7 +109,7 @@ pub struct BootstrapPrincipal {
     pub tenant_actions: Vec<String>,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct BootstrapTemplate {
     pub id: Uuid,
@@ -190,6 +193,7 @@ pub struct BootstrapReport {
     pub safe_mode: bool,
     pub request_id: Uuid,
     pub spec_sha256: String,
+    pub template_approval: ApprovalReceipt,
     pub changed: bool,
 }
 
@@ -458,10 +462,12 @@ impl BootstrapSpec {
 pub async fn apply_bootstrap(
     database: &Database,
     spec: &BootstrapSpec,
+    approval: &TemplateApproval,
     initialize_cluster_epoch: Option<Uuid>,
     allow_loopback_http: bool,
 ) -> Result<BootstrapReport, AdminError> {
     spec.validate(allow_loopback_http)?;
+    approval.check(spec, chrono::Utc::now())?;
     if initialize_cluster_epoch.is_some_and(|epoch| epoch.is_nil()) {
         return Err(AdminError::Invalid("cluster epoch must not be nil"));
     }
@@ -669,6 +675,12 @@ pub async fn apply_bootstrap(
     if membership_enabled != Some(true) {
         return Err(AdminError::Conflict("tenant principal membership"));
     }
+    approval.check(
+        spec,
+        sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&mut *tx)
+            .await?,
+    )?;
     let template = &spec.approved_template;
     let capabilities = if template.workload_profile.is_task() {
         json!({})
@@ -715,10 +727,18 @@ pub async fn apply_bootstrap(
     let spec_sha256 = spec.sha256()?;
     sqlx::query("INSERT INTO audit_events(tenant_id,project_id,actor_principal_id,request_id,resource_id,action,outcome,details) VALUES($1,$2,NULL,$3,$2,'platform:bootstrap','SUCCEEDED',$4)")
         .bind(spec.tenant.id).bind(project.id).bind(request_id)
-        .bind(json!({"authorization_source":"database_table_owner","database_role":database_role,"spec_sha256":spec_sha256,"initial_principal_id":principal.id,"project_actions":desired_actions,"tenant_actions":principal.tenant_actions,"template_version_id":template.id,"security_policy_version_id":policy.id,"cluster_epoch":cluster_epoch,"safe_mode":safe_mode,"changed":changed}))
+        .bind(json!({"authorization_source":"database_table_owner","database_role":database_role,"spec_sha256":spec_sha256,"initial_principal_id":principal.id,"project_actions":desired_actions,"tenant_actions":principal.tenant_actions,"template_version_id":template.id,"template_approval":approval.receipt(),"security_policy_version_id":policy.id,"cluster_epoch":cluster_epoch,"safe_mode":safe_mode,"changed":changed}))
         .execute(&mut *tx).await?;
+    // Owner locks, quota updates and audit inserts can all wait for concurrent work.
+    approval.check(
+        spec,
+        sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&mut *tx)
+            .await?,
+    )?;
     tx.commit().await?;
     Ok(BootstrapReport {
+        template_approval: approval.receipt().clone(),
         tenant_id: spec.tenant.id,
         project_id: project.id,
         principal_id: principal.id,

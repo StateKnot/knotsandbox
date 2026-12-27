@@ -64,7 +64,7 @@ SUITES = [
     ("output_startup", "sandbox_platform", "output_short_lived_token_is_issued_after_startup_preflight_wait", "output_short_lived_token_is_issued_after_startup_preflight_wait"),
     ("action_scope", "sandbox_platform", "action_scope_ceiling_blocks_mutations_streams_and_delegation", ""),
     ("bootstrap_prerequisite", "database", "forced_rls_isolates_rows_and_transaction_context_does_not_leak", ""),
-    ("bootstrap", "bootstrap", "", ""),
+    ("bootstrap", "bootstrap", "", "signed_bootstrap_pins_template_and_records_only_evidence_digests"),
     ("grants", "grants", "", "terminal_grant_sdk_enforces_scopes_project_boundaries_and_versioned_revocation"),
     ("capabilities", "capabilities", "", "capabilities_report_only_implemented_contract_and_live_project_limits_after_explicit_authorization"),
     ("executions", "executions", "", ""),
@@ -72,7 +72,7 @@ SUITES = [
 ]
 # A broader local acceptance caller may supply exact expected counts. The
 # standalone review matrix retains its established selection and resources.
-EXPECTED_COUNTS = {"grants": 5, "fresh_database_setup": 1, "output_startup": 1, "resource_accounting": 9, "resource_accounting_http": 9, "timers": 9, "pod_observation": 8, "pod_observation_http": 1, "db_cancellation": 1, "bff_pg": 6, "automation_upgrade": 1, "worker_dispatch": 4, "worker_continuation": 6}
+EXPECTED_COUNTS = {"bootstrap": 8, "grants": 5, "fresh_database_setup": 1, "output_startup": 1, "resource_accounting": 9, "resource_accounting_http": 9, "timers": 9, "pod_observation": 8, "pod_observation_http": 1, "db_cancellation": 1, "bff_pg": 6, "automation_upgrade": 1, "worker_dispatch": 4, "worker_continuation": 6}
 
 
 def public_fingerprints():
@@ -101,7 +101,11 @@ def artifacts(path):
             raise RuntimeError("Cargo artifact symlink forbidden")
         candidates.setdefault(key, set()).add(raw.resolve())
     selected = {}
-    for name, test in [(name, True) for name in {suite[1] for suite in SUITES}] + [("sandboxd", False)]:
+    tests = {suite[1] for suite in SUITES}
+    tools = {"sandboxd"}
+    if "bootstrap" in tests:
+        tools.add("sandbox-admin")
+    for name, test in [(name, True) for name in tests] + [(name, False) for name in tools]:
         paths = candidates.get((name, test), set())
         if len(paths) != 1:
             raise RuntimeError("exact ordinary Cargo artifact missing: " + name)
@@ -111,7 +115,7 @@ def artifacts(path):
             raise RuntimeError("ordinary executable required")
         selected[name] = path
     target = selected["sandboxd"].parent
-    if any(path.parent != target / "deps" for name, path in selected.items() if name != "sandboxd"):
+    if any(path.parent != (target if name in tools else target / "deps") for name, path in selected.items()):
         raise RuntimeError("all artifacts must share one Cargo target layout")
     return selected
 
