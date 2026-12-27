@@ -736,7 +736,7 @@ export function Accounts({
                 <small id="terminal-grant-help">
                   此授权仅允许申请交互终端。使用时还需单独授予
                   instances:hard_stop，
-                  断线或撤权可能触发整机停机。控制台暂不支持连接，微服务须使用独立终端网关。
+                  断线或撤权可能触发整机停机。控制台须配置终端网关，微服务直连独立终端网关。
                 </small>
               )}
             </label>

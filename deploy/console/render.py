@@ -64,7 +64,7 @@ http {{
     add_header Strict-Transport-Security 'max-age=31536000' always;
     add_header X-Content-Type-Options nosniff always;
     add_header Referrer-Policy no-referrer always;
-    add_header Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'" always;
+    add_header Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' wss://{host}; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'" always;
     add_header Permissions-Policy 'camera=(), microphone=(), geolocation=()' always;
     proxy_http_version 1.1;
     proxy_ssl_verify on;
@@ -87,6 +87,13 @@ http {{
     location = /auth/login {{ proxy_pass https://sandbox_api; }}
     location = /auth/session {{ proxy_pass https://sandbox_api; }}
     location = /auth/logout {{ proxy_pass https://sandbox_api; }}
+    location = /auth/terminal {{
+      proxy_set_header Host {host};
+      proxy_set_header X-Forwarded-Proto https;
+      proxy_set_header Connection upgrade;
+      proxy_set_header Upgrade $http_upgrade;
+      proxy_pass https://sandbox_api;
+    }}
     location = /auth/callback {{ proxy_pass https://sandbox_api; }}
     location ~ '^/v1/file-transfers/[0-9a-f-]{{36}}/content/[0-9]{{1,2}}$' {{ client_max_body_size 1m; proxy_pass https://sandbox_api; }}
     location /v1/ {{ proxy_pass https://sandbox_api; }}

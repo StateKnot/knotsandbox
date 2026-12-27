@@ -326,16 +326,24 @@ impl StreamRuntime {
     }
 
     pub(crate) fn acquire(&self, actor: &Actor) -> Result<Connection, ApiError> {
+        self.acquire_for(actor.tenant_id, actor.principal_id)
+    }
+
+    pub(crate) fn acquire_for(
+        &self,
+        tenant: Uuid,
+        principal: Uuid,
+    ) -> Result<Connection, ApiError> {
         let mut counts = self.counts.lock().map_err(|_| overloaded())?;
-        let key = (actor.tenant_id, actor.principal_id);
+        let key = (tenant, principal);
         if counts.total >= 64
-            || counts.tenants.get(&actor.tenant_id).copied().unwrap_or(0) >= 16
+            || counts.tenants.get(&tenant).copied().unwrap_or(0) >= 16
             || counts.principals.get(&key).copied().unwrap_or(0) >= 4
         {
             return Err(overloaded());
         }
         counts.total += 1;
-        *counts.tenants.entry(actor.tenant_id).or_default() += 1;
+        *counts.tenants.entry(tenant).or_default() += 1;
         *counts.principals.entry(key).or_default() += 1;
         Ok(Connection {
             runtime: self.clone(),

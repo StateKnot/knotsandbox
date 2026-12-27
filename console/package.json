@@ -17,6 +17,7 @@
     "format:check": "prettier --check src tests scripts vite.config.ts playwright.config.ts tsconfig.json package.json"
   },
   "dependencies": {
+    "@xterm/headless": "6.0.0",
     "openapi-fetch": "0.17.0",
     "react": "19.3.0",
     "react-dom": "19.3.0"

@@ -1,6 +1,45 @@
 # 交互终端传输协议
 
-微服务使用独立的 `sandboxd --role terminal` 进程申请票据和建立交互连接。管理 API 的 `terminal_sessions=false` 只描述该监听器。控制台目前只管理项目授权。真实集群、来宾隔离和生产负载仍待验收。
+微服务使用独立的 `sandboxd --role terminal` 进程申请票据和建立交互连接。浏览器可通过控制台后端（BFF）访问同一个网关。真实集群、来宾隔离和生产负载仍待验收。
+
+## 控制台接入
+
+1. 先按下文部署独立终端进程，并为其配置只对可信服务开放的 HTTPS 入口，支持 HTTP/1.1 WebSocket 升级。关闭代理重试、重定向、帧录制及敏感请求头和响应正文日志。限制 BFF 的出站范围，允许访问指定网关即可，无须给管理 API 授予 Kubernetes exec 权限或终端数据库角色。
+2. 在 [浏览器登录配置](browser-bff.md) 的 `SANDBOX_BROWSER_CONFIG_FILE` 顶层加入以下可选字段。网关地址使用独立的规范 HTTPS 源，不带路径或尾部斜杠。将签发网关证书的 CA 以只读 PEM 文件挂载到每个 API 副本，确保证书覆盖指定域名。未配置时路由关闭。
+
+```json
+{
+  "terminal_gateway": {
+    "origin": "https://terminal.example.internal:8443",
+    "ca_file": "/etc/sandbox/terminal-ca.pem"
+  }
+}
+```
+
+3. 更新控制台代理和静态资源，确保同源 `/auth/terminal` 传递 Upgrade、Origin 和登录 Cookie。登录后检查项目能力 `api_features.terminal_sessions`。只有启用了适配器的 Cookie 请求才会返回 true。此字段不保证网关健康或用户授权。微服务继续显式配置独立网关地址。
+4. 在实例详情中选择“交互终端”。实例必须运行且执行槽空闲。核对实例名称、连接时长和停机风险后再连接。窗口可切换 80×24、100×30 或 120×36。输出经按需加载的终端解析器处理，仅显示当前屏幕的文本单元，不执行 HTML、链接或剪贴板指令。结束时优先在来宾 shell 执行 `exit`，再检查事件和实例状态。**刷新、切页、注销、到期和断线都可能触发整机安全停机。**
+
+### 浏览器协议与排错
+
+使用同源 WSS 和唯一子协议 `knotsandbox.console.v1`。地址不带查询串。浏览器只携带 HttpOnly 会话 Cookie，升级成功后 5 秒内发送单个不超过 1024 字节的 UTF-8 首帧。以下占位符须由当前会话、实例快照和本次操作的 UUID 填充。
+
+```json
+{
+  "type": "start",
+  "tenant_id": "<tenant UUID>",
+  "principal_id": "<principal UUID>",
+  "csrf_token": "<current session CSRF token>",
+  "instance_id": "<instance UUID>",
+  "confirm_stop_instance_id": "<same instance UUID>",
+  "spec_version": 7,
+  "idempotency_key": "<fresh request UUID>",
+  "duration_seconds": 45
+}
+```
+
+后端将版本转为强 If-Match，使用固定 HTTPS 目标和当前用户身份申请并兑换一次性票据。请求时长不得超过登录会话、访问令牌、授权或计算租期的剩余时间。收到 `{"type":"ready"}` 后才可发送二进制输入和下文规定的 resize 帧。此消息仅确认上游协议升级。服务端每秒复查会话，单次查询最多等待 2 秒，失败即断开。终端与事件流共用每副本 64、每租户 16、每主体 4 的连接上限。
+
+关闭码 4400 表示输入格式错误，4403 表示会话或权限检查未通过，4408 表示到期，4409 表示状态或版本冲突，4429 表示容量不足，4503 表示连接异常。不得自动重试。先核对实例、活动槽与事件，必要时等待未兑换票据失效。回滚时先排空活跃终端，再撤下选配字段和控制台入口。保留网关、Worker 及账本直至未决派发完成清理。
 
 ## 微服务接入
 

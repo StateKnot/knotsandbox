@@ -164,7 +164,7 @@ async fn static_console(
         .into_response()
 }
 
-async fn serve_https(
+pub(super) async fn serve_https(
     listener: TcpListener,
     router: Router,
 ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
@@ -1032,7 +1032,7 @@ async fn run_console(mode: ConsoleMode) -> anyhow::Result<()> {
             cursor_signer:CursorSigner::from_json(include_str!("../tests/fixtures/history/cursor-keys.json"))?,
             output_reader:None,metrics:None,default_ttl_seconds:300,max_ttl_seconds:86400 });
         let browser = Arc::new(BrowserRuntime::new(app.clone(),BrowserConfig{
-            oidc:BrowserOidc::test_transport(settings,secret.clone())?,keys:SessionKeys::from_file(&key_file)? }));
+            oidc:BrowserOidc::test_transport(settings,secret.clone())?,keys:SessionKeys::from_file(&key_file)?,terminal:None }));
         browser.check_schema().await?;
         let proxy = Router::new().fallback(proxy_idp).layer(DefaultBodyLimit::max(128*1024))
             .with_state(IdpProxy { backend:backend.clone(),realm:realm.clone(),client:client.clone() });

@@ -9,6 +9,12 @@ class ConsoleDeployment(unittest.TestCase):
   c=renderer.configuration('https://console.example.com','sandbox-api.sandbox-system.svc.cluster.local:8080')
   self.assertIn("if ($host != 'console.example.com')",c)
   self.assertIn('proxy_next_upstream off',c);self.assertIn('proxy_buffering off',c)
+  route=c.split('location = /auth/terminal {',1)[1].split('}',1)[0]
+  for header in ('Host console.example.com','X-Forwarded-Proto https','Connection upgrade','Upgrade $http_upgrade'):
+   self.assertIn('proxy_set_header '+header+';',route)
+  self.assertIn('proxy_pass https://sandbox_api;',route)
+  self.assertIn("connect-src 'self' wss://console.example.com;",c)
+  self.assertNotIn("'unsafe-inline'",c)
   self.assertIn('client_max_body_size 1m',c);self.assertIn('client_max_body_size 64k',c)
   self.assertIn("frame-ancestors 'none'",c);self.assertIn('ssl_protocols TLSv1.2 TLSv1.3',c)
   self.assertIn('proxy_ssl_verify on',c);self.assertIn('proxy_ssl_trusted_certificate /api-ca/ca.crt',c)

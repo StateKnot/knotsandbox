@@ -14,10 +14,18 @@ struct Settings {
     oidc: OidcSettings,
     client_secret_file: PathBuf,
     session_key_file: PathBuf,
+    terminal_gateway: Option<TerminalSettings>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TerminalSettings {
+    origin: String,
+    ca_file: PathBuf,
 }
 pub struct BrowserConfig {
     pub oidc: BrowserOidc,
     pub keys: SessionKeys,
+    pub(crate) terminal: Option<crate::bff::terminal::Gateway>,
 }
 fn read(path: &Path, max: usize, private: bool) -> anyhow::Result<Vec<u8>> {
     anyhow::ensure!(
@@ -74,7 +82,21 @@ impl BrowserConfig {
             secret.trim_end_matches(['\r', '\n']).to_owned(),
         )?;
         let keys = SessionKeys::from_file(&settings.session_key_file)?;
-        Ok(Self { oidc, keys })
+        let terminal = settings
+            .terminal_gateway
+            .map(|gateway| {
+                crate::bff::terminal::Gateway::new(
+                    gateway.origin,
+                    &oidc.settings().public_origin,
+                    &read(&gateway.ca_file, 65536, false)?,
+                )
+            })
+            .transpose()?;
+        Ok(Self {
+            oidc,
+            keys,
+            terminal,
+        })
     }
 }
 
@@ -109,6 +131,27 @@ mod tests {
         assert!(
             BrowserConfig::from_file(&settings, "https://other-identity.example.test").is_err()
         );
+        let mut enabled = value.clone();
+        let ca =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/admission/server-ca.pem");
+        for (origin, valid) in [
+            ("https://terminal.example.test:8443", true),
+            ("http://terminal.example.test", false),
+            ("https://console.example.test", false),
+            ("https://user@terminal.example.test", false),
+            ("https://terminal.example.test/redirect", false),
+            ("https://terminal.example.test/?url=other", false),
+        ] {
+            enabled["terminal_gateway"] = serde_json::json!({"origin":origin,"ca_file":ca});
+            std::fs::write(&settings, enabled.to_string()).expect("fixture gateway");
+            assert_eq!(
+                BrowserConfig::from_file(&settings, "https://identity.example.test/realms/sandbox")
+                    .is_ok(),
+                valid,
+                "{origin}"
+            );
+        }
+        std::fs::write(&settings, value.to_string()).expect("restore fixture");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

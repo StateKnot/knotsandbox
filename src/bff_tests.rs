@@ -519,6 +519,9 @@ fn jwt(value: Value, id: bool) -> String {
 }
 impl Fixture {
     async fn start() -> anyhow::Result<Self> {
+        Self::with_terminal(None).await
+    }
+    async fn with_terminal(terminal: Option<terminal::Gateway>) -> anyhow::Result<Self> {
         let owner_url = url::Url::parse(&std::env::var("TEST_MIGRATION_DATABASE_URL")?)?;
         let runtime_url = url::Url::parse(&std::env::var("TEST_DATABASE_URL")?)?;
         anyhow::ensure!(
@@ -723,6 +726,7 @@ impl Fixture {
             BrowserConfig {
                 oidc: BrowserOidc::test_transport(settings, SECRET.into())?,
                 keys: SessionKeys::from_file(&path)?,
+                terminal,
             },
         ));
         let api = Router::new()
@@ -764,6 +768,9 @@ impl Fixture {
         let router = runtime
             .clone()
             .attach(api)
+            .layer(axum::Extension(crate::event_stream::StreamRuntime::new(
+                tokio_util::sync::CancellationToken::new(),
+            )))
             .layer(middleware::from_fn(crate::api::request_boundary));
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let base = format!("http://{}", listener.local_addr()?);
@@ -1548,3 +1555,6 @@ fn browser_cookie_capabilities_reject_duplicates_and_noncanonical_tokens() {
     assert!(digest("invalid+state").is_err());
     assert!(digest(&"s".repeat(22)).is_ok());
 }
+
+#[path = "bff_terminal_tests.rs"]
+mod browser_terminal;

@@ -3356,6 +3356,43 @@ paths:
           $ref: '#/components/responses/Unavailable'
         default:
           $ref: '#/components/responses/Problem'
+  /auth/terminal:
+    get:
+      tags:
+      - BrowserIdentity
+      operationId: connectBrowserTerminal
+      summary: Upgrade a same-origin browser connection to a single interactive session
+      security:
+      - browserCookie: []
+      description: >-
+        Available only when a separate HTTPS gateway is configured. No query, bearer,
+        ticket or HTTP body. Within five seconds send one start frame with session CSRF,
+        tenant_id, principal_id, instance_id, matching confirm_stop_instance_id,
+        spec_version, idempotency_key and duration_seconds. Wait for the ready frame
+        before sending binary input or resize. See docs/terminal-transport.md.
+        A disconnect may stop the whole instance. Never reconnect automatically.
+      parameters:
+      - name: Origin
+        in: header
+        required: true
+        schema:
+          type: string
+          format: uri
+      - name: Sec-WebSocket-Protocol
+        in: header
+        required: true
+        schema:
+          type: string
+          enum: [knotsandbox.console.v1]
+      responses:
+        '101':
+          description: Browser transport upgraded. No ticket has been issued yet.
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        default:
+          $ref: '#/components/responses/Problem'
   /auth/logout:
     post:
       tags:
@@ -5602,7 +5639,7 @@ components:
           type: boolean
         terminal_sessions:
           type: boolean
-          description: Whether this control API listener hosts terminals. Separate terminal listeners require explicit configuration.
+          description: True for authenticated cookie callers when this listener hosts the browser terminal adapter. Bearer callers use a separate terminal listener. Does not imply grants or health.
         execution_output_download:
           type: boolean
           description: Bounded verified output pagination is implemented and a separate

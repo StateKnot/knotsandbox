@@ -712,6 +712,7 @@ struct CapabilitiesQuery {
 
 async fn get_capabilities(
     Extension(configured): Extension<ConfiguredFeatures>,
+    terminal: Option<Extension<crate::bff::terminal::Available>>,
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     query: Result<Query<CapabilitiesQuery>, QueryRejection>,
@@ -731,6 +732,7 @@ async fn get_capabilities(
     capabilities.api_features.execution_output_streaming = state.output_reader.is_some();
     capabilities.api_features.runtime_metrics = state.metrics.is_some();
     capabilities.api_features.file_transfer = configured.files;
+    capabilities.api_features.terminal_sessions = terminal.is_some();
     capabilities.api_features.scheduled_tasks = configured.automations;
     capabilities.api_features.event_automation = configured.automations;
     capabilities.api_features.automation_notifications = configured.automations;

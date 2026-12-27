@@ -236,6 +236,18 @@ enum Control {
     Resize { cols: u16, rows: u16 },
 }
 
+pub(crate) fn resize(json: &str) -> Result<(u16, u16), TerminalError> {
+    if json.len() > 128 {
+        return Err(TerminalError::Protocol);
+    }
+    let Control::Resize { cols, rows } =
+        serde_json::from_str(json).map_err(|_| TerminalError::Protocol)?;
+    if !(1..=4096).contains(&cols) || !(1..=4096).contains(&rows) {
+        return Err(TerminalError::Protocol);
+    }
+    Ok((cols, rows))
+}
+
 fn input(message: User) -> Result<Option<Remote>, TerminalError> {
     let mut bytes = Vec::new();
     match message {
@@ -243,12 +255,8 @@ fn input(message: User) -> Result<Option<Remote>, TerminalError> {
             bytes.push(0);
             bytes.extend_from_slice(&raw);
         }
-        User::Text(json) if json.len() <= 128 => {
-            let Control::Resize { cols, rows } =
-                serde_json::from_str(json.as_str()).map_err(|_| TerminalError::Protocol)?;
-            if !(1..=4096).contains(&cols) || !(1..=4096).contains(&rows) {
-                return Err(TerminalError::Protocol);
-            }
+        User::Text(json) => {
+            let (cols, rows) = resize(json.as_str())?;
             bytes.push(4);
             serde_json::to_writer(
                 &mut bytes,

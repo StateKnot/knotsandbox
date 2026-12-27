@@ -10,6 +10,7 @@ export default defineConfig({
     "runtime-metrics.spec.ts",
     "resource-accounting.spec.ts",
     "idle-policy.spec.ts",
+    "terminal.spec.ts",
   ],
   fullyParallel: false,
   workers: 1,

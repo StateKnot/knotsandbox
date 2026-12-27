@@ -1409,6 +1409,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/auth/terminal": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Upgrade a same-origin browser connection to a single interactive session
+         * @description Available only when a separate HTTPS gateway is configured. No query, bearer, ticket or HTTP body. Within five seconds send one start frame with session CSRF, tenant_id, principal_id, instance_id, matching confirm_stop_instance_id, spec_version, idempotency_key and duration_seconds. Wait for the ready frame before sending binary input or resize. See docs/terminal-transport.md. A disconnect may stop the whole instance. Never reconnect automatically.
+         */
+        get: operations["connectBrowserTerminal"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/auth/logout": {
         parameters: {
             query?: never;
@@ -2300,7 +2320,7 @@ export interface components {
             domain_event_history: boolean;
             audit_history: boolean;
             file_transfer: boolean;
-            /** @description Whether this control API listener hosts terminals. Separate terminal listeners require explicit configuration. */
+            /** @description True for authenticated cookie callers when this listener hosts the browser terminal adapter. Bearer callers use a separate terminal listener. Does not imply grants or health. */
             terminal_sessions: boolean;
             /** @description Bounded verified output pagination is implemented and a separate read-only object-store identity is configured. This does not assert live dependency health or grant output permission to the caller. */
             execution_output_download: boolean;
@@ -6391,6 +6411,30 @@ export interface operations {
             401: components["responses"]["Unauthenticated"];
             403: components["responses"]["Forbidden"];
             503: components["responses"]["Unavailable"];
+            default: components["responses"]["Problem"];
+        };
+    };
+    connectBrowserTerminal: {
+        parameters: {
+            query?: never;
+            header: {
+                Origin: string;
+                "Sec-WebSocket-Protocol": "knotsandbox.console.v1";
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Browser transport upgraded. No ticket has been issued yet. */
+            101: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
             default: components["responses"]["Problem"];
         };
     };

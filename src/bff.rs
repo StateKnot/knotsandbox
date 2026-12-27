@@ -28,6 +28,8 @@ use uuid::Uuid;
 
 const SESSION_COOKIE: &str = "__Host-sandbox-session";
 const LOGIN_COOKIE: &str = "__Host-sandbox-login";
+#[path = "bff_terminal.rs"]
+pub(crate) mod terminal;
 pub struct BrowserRuntime {
     pub(crate) app: Arc<AppState>,
     pub(crate) config: BrowserConfig,
@@ -191,7 +193,13 @@ impl BrowserRuntime {
             .route("/auth/login", post(begin_login))
             .route("/auth/callback", get(callback))
             .route("/auth/session", get(session))
-            .route("/auth/logout", post(logout))
+            .route("/auth/logout", post(logout));
+        let auth = if self.config.terminal.is_some() {
+            auth.route("/auth/terminal", get(terminal::connect))
+        } else {
+            auth
+        };
+        let auth = auth
             .layer(DefaultBodyLimit::max(4096))
             .with_state(self.clone());
         api.merge(auth)
@@ -620,6 +628,9 @@ async fn browser_boundary(
         let bearer = HeaderValue::from_str(&format!("Bearer {}", payload.tokens.access_token))
             .map_err(|_| rejected())?;
         request.headers_mut().insert("authorization", bearer);
+        if runtime.config.terminal.is_some() {
+            request.extensions_mut().insert(terminal::Available);
+        }
         Ok(())
     }
     .await;

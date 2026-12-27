@@ -1,0 +1,30 @@
+.terminal-pane pre {
+  white-space: pre;
+  overflow: auto;
+  max-height: 65vh;
+  margin: 0.75rem 0;
+  padding: 1rem;
+  border-radius: 0.5rem;
+  background: #101c28;
+  color: #e2f3ed;
+  font:
+    14px/1.4 ui-monospace,
+    "SFMono-Regular",
+    Consolas,
+    monospace;
+  direction: ltr;
+  unicode-bidi: isolate;
+}
+.terminal-pane pre:focus {
+  outline: 3px solid #3db7a1;
+  outline-offset: 2px;
+}
+.terminal-pane label {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+.terminal-pane select,
+.terminal-pane input {
+  width: auto;
+}

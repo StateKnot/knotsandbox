@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { Accounts } from "./Accounts.tsx";
 import { AutomationInbox } from "./AutomationInbox.tsx";
 import { ResourceAccounting } from "./ResourceAccounting.tsx";
@@ -1081,6 +1081,7 @@ function Confirm({
     </>
   );
 }
+const InteractiveTerminal = lazy(() => import("./Terminal.tsx"));
 function InstancePane({
   context,
   id,
@@ -1117,6 +1118,14 @@ function InstancePane({
     true,
   );
   const instance = detail.data?.instance;
+  const terminalEnabled =
+    caps?.project_id === project &&
+    caps.api_features?.terminal_sessions === true &&
+    !capsLoading &&
+    !capsError &&
+    instance?.id === id &&
+    instance.project_id === project &&
+    instance.tenant_id === context.session.tenant_id;
   return (
     <section className="card instance-pane">
       <div className="section-heading">
@@ -1165,6 +1174,7 @@ function InstancePane({
                 ["resources", "资源账本"],
                 ["idle", "闲置策略"],
                 ["execute", "执行与输出"],
+                ...(terminalEnabled ? [["terminal", "交互终端"]] : []),
                 ["files", "文件"],
                 ["diagnosis", "健康诊断"],
                 ["backup", "备份"],
@@ -1216,6 +1226,15 @@ function InstancePane({
                 aria-labelledby={`tab-${tab}`}
                 tabIndex={0}
               >
+                {tab === "terminal" && terminalEnabled && (
+                  <Suspense fallback={<p>正在加载终端…</p>}>
+                    <InteractiveTerminal
+                      key={`${id}:${context.session.principal_id}:${context.session.csrf_token}:${instance.spec_version}`}
+                      session={context.session}
+                      instance={instance}
+                    />
+                  </Suspense>
+                )}
                 {tab === "details" && (
                   <>
                     <Lifecycle
