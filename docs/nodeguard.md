@@ -11,10 +11,13 @@
 - kubelet `containerRuntimeEndpoint`: `unix:///run/sandbox-nodeguard/cri.sock`。
 - kubelet `imageServiceEndpoint`: `unix:///run/containerd/containerd.sock`。nodeguard 转发全部 RuntimeService，包括新增流式读方法；ImageService 独立直连，不负责启动容器。
 - nodeguard 上游固定为 `/run/containerd/containerd.sock`；外部调用者不能指定上游地址。
-- 所有 `kata-qemu` Run 请求均须已有精确启动许可，即使请求没有平台标签。未知 handler 和带平台标签的 runc 请求拒绝；受集群准入约束的系统 runc 请求透明转发。
-- 每个 Pod UID 最多转发一个 RunPodSandbox。已成功或结果不明的 Run 都不会自动重试。kubelet 请求新 sandbox 时拒绝，需要平台安全终止原实例后通过新 Pod UID 启动。
+- 每次 `kata-qemu` Run 都需要精确启动许可，即使请求没有平台标签。每个托管 Pod UID 最多转发一次 RunPodSandbox。Run 已成功或结果不明时，平台需先安全终止原实例，再通过新 Pod UID 启动。
+- 仅系统 Pod 可使用 `runc` 或空 handler。Nodeguard 在启动核对、Run 和未登记沙箱的状态回查时检查 Pod UID 和平台标签。账本中已有该 UID 或沙箱 ID 时拒绝系统通路。许可到期、关闭、结果未知和节点重启均保留归属。缺少 UID、UID 标签不一致或账本不可读时也拒绝转发启动请求。
+- 系统 Pod 的 CreateContainer 需携带与运行时一致的沙箱元数据，沙箱和容器均不得带有托管标识。如升级后启动核对失败，检查 kubelet 的 RuntimeClass、原始 CRI 元数据与节点账本。保留现场并按节点隔离流程处理，禁止清空账本恢复服务。运行中的代理仍允许 Stop 和 Remove，清理成功后仍须另行确认进程和挂载退出。
 - 启动许可到期只限制后续 Run/Create/Start。已有 VM 的 exec/health 要求门禁仍 OPEN；计算 TTL、调用授权和执行 attempt 的实时校验由控制面及 CONNECT 准入实施。
 - 注册绑定 tenant/project/instance/workspace、generation、launch、Pod/PVC/PV UID、CSI handle，以及 cluster epoch、Node UID/name、boot ID 和运行配置 SHA256。
+
+系统通路的判断以查询时本机已提交的账本为准。登记前尚无记录且没有平台标识的请求仍依赖集群准入和可信 kubelet。注册与外部 CRI 调用没有跨系统事务，必须保持先登记、后启动的顺序。
 
 固定安装同时禁用 containerd 的 `io.containerd.monitor.container.v1.restart` 自发恢复插件；否则持久 restart label 可以绕过 CRI 前门启动旧任务。实际 kubelet env 也纳入 profile，禁止命令行覆盖两个受控 endpoint。持续 fencing 证据与剩余云/存储边界见 [审查记录](nodeguard-fencing-review.md)。
 

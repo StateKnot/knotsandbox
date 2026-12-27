@@ -46,6 +46,12 @@ fn response(config: String) -> StatusResponse {
         ..Default::default()
     }
 }
+#[cfg(target_os = "linux")]
+pub(in crate::nodeguard) fn fixture_status(path: &str) -> StatusResponse {
+    let mut config = configuration();
+    config["containerd"]["runtimes"]["kata-qemu"]["options"]["ConfigPath"] = json!(path);
+    response(config.to_string())
+}
 fn accepted(value: Value) -> bool {
     check(&response(value.to_string()), Path::new("/public/kata.toml")).is_ok()
 }

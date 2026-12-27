@@ -321,6 +321,28 @@ impl GateJournal {
         serde_json::from_str(&value.ok_or(GuardError::Closed)?).map_err(Into::into)
     }
 
+    // A closed or previous-boot launch still owns its UID. Never use the
+    // current-boot permit lookup to decide whether system passthrough is safe.
+    #[cfg(target_os = "linux")]
+    pub(super) async fn require_unmanaged(
+        &self,
+        uid: &str,
+        sandbox_id: Option<&str>,
+    ) -> Result<(), GuardError> {
+        let managed: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM guard_launches WHERE pod_uid=$1)
+                 OR EXISTS(SELECT 1 FROM guard_sandboxes WHERE sandbox_id=$2)",
+        )
+        .bind(uid)
+        .bind(sandbox_id)
+        .fetch_one(&self.pool)
+        .await?;
+        if managed {
+            return Err(GuardError::IdentityMismatch);
+        }
+        Ok(())
+    }
+
     pub async fn pod_for_sandbox(&self, id: &str) -> Result<Uuid, GuardError> {
         opaque_id(id)?;
         let value: Option<String> =
@@ -671,6 +693,8 @@ impl GateJournal {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(super) use tests::observation as test_observation;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -795,7 +819,7 @@ mod tests {
             challenge_expires_at: Utc::now() + chrono::Duration::minutes(1),
         }
     }
-    fn observation() -> SandboxObservation {
+    pub(in crate::nodeguard) fn observation() -> SandboxObservation {
         SandboxObservation {
             sandbox_id: "b".repeat(64),
             cgroup: CgroupIdentity {

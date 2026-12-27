@@ -154,6 +154,8 @@ fn check(response: &StatusResponse, expected_kata: &Path) -> Result<(), GuardErr
 #[cfg(all(target_os = "linux", test))]
 #[path = "runtime_profile_native_tests.rs"]
 mod native_tests;
+#[cfg(all(target_os = "linux", test))]
+pub(super) use tests::fixture_status;
 #[cfg(test)]
 #[path = "runtime_profile_tests.rs"]
 mod tests;

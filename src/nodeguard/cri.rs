@@ -154,18 +154,23 @@ impl CriProxy {
         .into_inner()
         .items;
         for sandbox in sandboxes {
-            if sandbox.runtime_handler == "kata-qemu" || managed_label(&sandbox.labels) {
+            if sandbox.runtime_handler == "kata-qemu" {
                 let pod = self.journal.pod_for_sandbox(&sandbox.id).await?;
-                if sandbox.runtime_handler != "kata-qemu"
-                    || sandbox
-                        .metadata
-                        .as_ref()
-                        .is_none_or(|m| m.uid != pod.to_string())
+                if sandbox
+                    .metadata
+                    .as_ref()
+                    .is_none_or(|m| m.uid != pod.to_string())
                 {
                     return Err(GuardError::Unknown);
                 }
-            } else if !system_handler(&sandbox.runtime_handler) {
-                return Err(GuardError::IdentityMismatch);
+            } else {
+                self.require_system_pod(
+                    &sandbox.runtime_handler,
+                    sandbox.metadata.as_ref(),
+                    &sandbox.labels,
+                    Some(&sandbox.id),
+                )
+                .await?;
             }
         }
         let observations = self.journal.unterminated_observations().await?;
@@ -175,9 +180,36 @@ impl CriProxy {
             .map_err(|_| GuardError::Unknown)??;
         self.journal.verify_coverage().await
     }
-    async fn sandbox(&self, id: &str) -> Result<Option<Uuid>, Status> {
-        if let Ok(pod) = self.journal.pod_for_sandbox(id).await {
-            return Ok(Some(pod));
+    async fn require_system_pod(
+        &self,
+        handler: &str,
+        metadata: Option<&PodSandboxMetadata>,
+        labels: &std::collections::HashMap<String, String>,
+        sandbox_id: Option<&str>,
+    ) -> Result<(), GuardError> {
+        let uid = &metadata.ok_or(GuardError::Invalid)?.uid;
+        if !matches!(handler, "" | "runc")
+            || uid.is_empty()
+            || uid.chars().any(char::is_whitespace)
+            || !system_labels_match(labels, uid)
+        {
+            return Err(GuardError::IdentityMismatch);
+        }
+        // Preserve opaque system UIDs, but compare UUIDs exactly as register does.
+        let canonical = Uuid::parse_str(uid).ok().map(|id| id.to_string());
+        self.journal
+            .require_unmanaged(canonical.as_deref().unwrap_or(uid), sandbox_id)
+            .await
+    }
+    async fn sandbox(
+        &self,
+        id: &str,
+        create: Option<&CreateContainerRequest>,
+    ) -> Result<Option<Uuid>, Status> {
+        match self.journal.pod_for_sandbox(id).await {
+            Ok(pod) => return Ok(Some(pod)),
+            Err(GuardError::Closed) => {}
+            Err(error) => return Err(failure(error)),
         }
         let response = self
             .upstream
@@ -190,17 +222,42 @@ impl CriProxy {
             .into_inner()
             .status
             .ok_or_else(|| failure("Missing sandbox"))?;
-        if response.id != id
-            || !system_handler(&response.runtime_handler)
-            || managed_label(&response.labels)
-        {
+        if response.id != id {
             return Err(failure("Unknown managed sandbox"));
         }
+        if let Some(request) = create {
+            // CRI repeats the immutable PodSandboxConfig on Create. Never let
+            // an unrelated system sandbox authorize a different Pod's create.
+            let metadata = response
+                .metadata
+                .as_ref()
+                .ok_or_else(|| failure("Missing metadata"))?;
+            if !request.sandbox_config.as_ref().is_some_and(|pod| {
+                pod.metadata.as_ref() == Some(metadata)
+                    && system_labels_match(&pod.labels, &metadata.uid)
+            }) || !request
+                .config
+                .as_ref()
+                .is_some_and(|container| system_labels_match(&container.labels, &metadata.uid))
+            {
+                return Err(failure("Conflicting system Pod identity"));
+            }
+        }
+        self.require_system_pod(
+            &response.runtime_handler,
+            response.metadata.as_ref(),
+            &response.labels,
+            Some(id),
+        )
+        .await
+        .map_err(failure)?;
         Ok(None)
     }
     async fn container(&self, id: &str) -> Result<Option<Uuid>, Status> {
-        if let Ok(pod) = self.journal.pod_for_container(id).await {
-            return Ok(Some(pod));
+        match self.journal.pod_for_container(id).await {
+            Ok(pod) => return Ok(Some(pod)),
+            Err(GuardError::Closed) => {}
+            Err(error) => return Err(failure(error)),
         }
         let rows = self
             .upstream
@@ -217,17 +274,17 @@ impl CriProxy {
         if rows.len() != 1 || rows[0].id != id {
             return Err(failure("Unknown container"));
         }
-        self.sandbox(&rows[0].pod_sandbox_id).await
+        self.sandbox(&rows[0].pod_sandbox_id, None).await
     }
-    async fn allow_container(&self, id: &str) -> Result<(), Status> {
-        if let Some(pod) = self.container(id).await? {
+    async fn allow_container(&self, id: &str) -> Result<Option<Uuid>, Status> {
+        let owner = self.container(id).await?;
+        if let Some(pod) = owner {
             self.journal.require_open(pod).await.map_err(failure)?;
         }
-        Ok(())
+        Ok(owner)
     }
     async fn allow_interactive_container(&self, id: &str) -> Result<(), Status> {
-        self.allow_container(id).await?;
-        if let Some(pod) = self.container(id).await?
+        if let Some(pod) = self.allow_container(id).await?
             && !matches!(
                 self.journal.launch(pod).await.map_err(failure)?.purpose,
                 super::protocol::LaunchPurpose::Workload
@@ -239,11 +296,12 @@ impl CriProxy {
         }
         Ok(())
     }
-    async fn allow_sandbox(&self, id: &str) -> Result<(), Status> {
-        if let Some(pod) = self.sandbox(id).await? {
+    async fn allow_sandbox(&self, id: &str) -> Result<Option<Uuid>, Status> {
+        let owner = self.sandbox(id, None).await?;
+        if let Some(pod) = owner {
             self.journal.require_open(pod).await.map_err(failure)?;
         }
-        Ok(())
+        Ok(owner)
     }
     async fn run_owned(
         &self,
@@ -398,8 +456,11 @@ fn purpose_labels_match(
 ) -> bool {
     super::backup_gate::purpose_labels_match(labels, launch)
 }
-fn system_handler(value: &str) -> bool {
-    matches!(value, "" | "runc")
+fn system_labels_match(labels: &std::collections::HashMap<String, String>, uid: &str) -> bool {
+    !managed_label(labels)
+        && labels
+            .get("io.kubernetes.pod.uid")
+            .is_none_or(|value| value == uid)
 }
 fn managed_label(labels: &std::collections::HashMap<String, String>) -> bool {
     labels.contains_key("sandbox.platform/backup-id")
@@ -419,17 +480,22 @@ impl super::cri_proto::runtime_service_server::RuntimeService for CriProxy {
     ) -> Result<Response<RunPodSandboxResponse>, Status> {
         self.owned_rpc(move |this| async move {
             let request = request.into_inner();
-            let managed = request
+            if request.runtime_handler == "kata-qemu" {
+                return this.run_owned(request).await.map(Response::new);
+            }
+            let config = request
                 .config
                 .as_ref()
-                .is_some_and(|c| managed_label(&c.labels));
-            if system_handler(&request.runtime_handler) && !managed {
-                return this.upstream.clone().run_pod_sandbox(request).await;
-            }
-            if request.runtime_handler != "kata-qemu" {
-                return Err(failure("Unsupported managed profile"));
-            }
-            this.run_owned(request).await.map(Response::new)
+                .ok_or_else(|| failure("Missing configuration"))?;
+            this.require_system_pod(
+                &request.runtime_handler,
+                config.metadata.as_ref(),
+                &config.labels,
+                None,
+            )
+            .await
+            .map_err(failure)?;
+            this.upstream.clone().run_pod_sandbox(request).await
         })
         .await
     }
@@ -439,7 +505,10 @@ impl super::cri_proto::runtime_service_server::RuntimeService for CriProxy {
     ) -> Result<Response<CreateContainerResponse>, Status> {
         self.owned_rpc(move |this| async move {
             let request = request.into_inner();
-            let Some(pod) = this.sandbox(&request.pod_sandbox_id).await? else {
+            let Some(pod) = this
+                .sandbox(&request.pod_sandbox_id, Some(&request))
+                .await?
+            else {
                 return this.upstream.clone().create_container(request).await;
             };
             this.create_owned(request, pod).await.map(Response::new)
@@ -620,9 +689,9 @@ impl super::cri_proto::runtime_service_server::RuntimeService for CriProxy {
         request: Request<PortForwardRequest>,
     ) -> Result<Response<PortForwardResponse>, Status> {
         self.owned_rpc(move |this| async move {
-            this.allow_sandbox(&request.get_ref().pod_sandbox_id)
-                .await?;
-            if let Some(pod) = this.sandbox(&request.get_ref().pod_sandbox_id).await?
+            if let Some(pod) = this
+                .allow_sandbox(&request.get_ref().pod_sandbox_id)
+                .await?
                 && !matches!(
                     this.journal.launch(pod).await.map_err(failure)?.purpose,
                     super::protocol::LaunchPurpose::Workload
@@ -806,10 +875,13 @@ mod tests {
     use crate::nodeguard::protocol::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::Notify;
+    #[derive(Default)]
     struct Runtime {
         calls: Arc<AtomicUsize>,
+        status_reads: Arc<AtomicUsize>,
         entered: Arc<Notify>,
         release: Arc<Notify>,
+        sandbox: Option<PodSandbox>,
     }
     #[tonic::async_trait]
     impl RuntimeService for Runtime {
@@ -818,7 +890,7 @@ mod tests {
             request: Request<RunPodSandboxRequest>,
         ) -> Result<Response<RunPodSandboxResponse>, Status> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            if request.get_ref().runtime_handler == "runc" {
+            if matches!(request.get_ref().runtime_handler.as_str(), "runc" | "") {
                 return Ok(Response::new(RunPodSandboxResponse {
                     pod_sandbox_id: "b".repeat(64),
                 }));
@@ -831,31 +903,48 @@ mod tests {
             &self,
             _: Request<VersionRequest>,
         ) -> Result<Response<VersionResponse>, Status> {
-            Err(Status::unimplemented("test runtime"))
+            Ok(Response::new(VersionResponse {
+                version: "0.1.0".into(),
+                runtime_name: "containerd".into(),
+                runtime_version: "2.3.5".into(),
+                runtime_api_version: "v1".into(),
+            }))
         }
         async fn stop_pod_sandbox(
             &self,
             _: Request<StopPodSandboxRequest>,
         ) -> Result<Response<StopPodSandboxResponse>, Status> {
-            Err(Status::unimplemented("test runtime"))
+            Ok(Response::new(StopPodSandboxResponse {}))
         }
         async fn remove_pod_sandbox(
             &self,
             _: Request<RemovePodSandboxRequest>,
         ) -> Result<Response<RemovePodSandboxResponse>, Status> {
-            Err(Status::unimplemented("test runtime"))
+            Ok(Response::new(RemovePodSandboxResponse {}))
         }
         async fn pod_sandbox_status(
             &self,
             _: Request<PodSandboxStatusRequest>,
         ) -> Result<Response<PodSandboxStatusResponse>, Status> {
-            Err(Status::unimplemented("test runtime"))
+            self.status_reads.fetch_add(1, Ordering::SeqCst);
+            Ok(Response::new(PodSandboxStatusResponse {
+                status: self.sandbox.as_ref().map(|pod| PodSandboxStatus {
+                    id: pod.id.clone(),
+                    metadata: pod.metadata.clone(),
+                    labels: pod.labels.clone(),
+                    runtime_handler: pod.runtime_handler.clone(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
         }
         async fn list_pod_sandbox(
             &self,
             _: Request<ListPodSandboxRequest>,
         ) -> Result<Response<ListPodSandboxResponse>, Status> {
-            Err(Status::unimplemented("test runtime"))
+            Ok(Response::new(ListPodSandboxResponse {
+                items: self.sandbox.iter().cloned().collect(),
+            }))
         }
         type StreamPodSandboxesStream =
             futures_util::stream::Empty<Result<StreamPodSandboxesResponse, Status>>;
@@ -869,7 +958,10 @@ mod tests {
             &self,
             _: Request<CreateContainerRequest>,
         ) -> Result<Response<CreateContainerResponse>, Status> {
-            Err(Status::unimplemented("test runtime"))
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Response::new(CreateContainerResponse {
+                container_id: "c".repeat(64),
+            }))
         }
         async fn start_container(
             &self,
@@ -893,7 +985,18 @@ mod tests {
             &self,
             _: Request<ListContainersRequest>,
         ) -> Result<Response<ListContainersResponse>, Status> {
-            Err(Status::unimplemented("test runtime"))
+            Ok(Response::new(ListContainersResponse {
+                containers: vec![Container {
+                    id: "c".repeat(64),
+                    pod_sandbox_id: self
+                        .sandbox
+                        .as_ref()
+                        .ok_or_else(|| Status::not_found("test sandbox"))?
+                        .id
+                        .clone(),
+                    ..Default::default()
+                }],
+            }))
         }
         type StreamContainersStream =
             futures_util::stream::Empty<Result<StreamContainersResponse, Status>>;
@@ -925,7 +1028,8 @@ mod tests {
             &self,
             _: Request<ExecSyncRequest>,
         ) -> Result<Response<ExecSyncResponse>, Status> {
-            Err(Status::unimplemented("test runtime"))
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Response::new(ExecSyncResponse::default()))
         }
         async fn exec(&self, _: Request<ExecRequest>) -> Result<Response<ExecResponse>, Status> {
             Err(Status::unimplemented("test runtime"))
@@ -940,7 +1044,8 @@ mod tests {
             &self,
             _: Request<PortForwardRequest>,
         ) -> Result<Response<PortForwardResponse>, Status> {
-            Err(Status::unimplemented("test runtime"))
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Response::new(PortForwardResponse::default()))
         }
         async fn container_stats(
             &self,
@@ -992,7 +1097,9 @@ mod tests {
             &self,
             _: Request<StatusRequest>,
         ) -> Result<Response<StatusResponse>, Status> {
-            Err(Status::unimplemented("test runtime"))
+            Ok(Response::new(
+                crate::nodeguard::runtime_profile::fixture_status("/test-only-never-observed"),
+            ))
         }
         async fn checkpoint_container(
             &self,
@@ -1093,8 +1200,34 @@ mod tests {
             }),
         }
     }
+    fn system_config(uid: String) -> PodSandboxConfig {
+        PodSandboxConfig {
+            metadata: Some(PodSandboxMetadata {
+                name: "node-agent".into(),
+                namespace: "kube-system".into(),
+                uid,
+                attempt: 0,
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn system_run() -> RunPodSandboxRequest {
+        RunPodSandboxRequest {
+            runtime_handler: "runc".into(),
+            config: Some(system_config(Uuid::new_v4().to_string())),
+        }
+    }
+
+    fn assert_denied<T: std::fmt::Debug>(response: Result<Response<T>, Status>) {
+        assert!(
+            matches!(&response, Err(status) if status.code() == tonic::Code::FailedPrecondition),
+            "{response:?}"
+        );
+    }
+
     async fn runtime_channel(
-        runtime: Runtime,
+        runtime: impl RuntimeService,
     ) -> anyhow::Result<(
         Channel,
         tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
@@ -1117,14 +1250,211 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn startup_rejects_owned_sandbox_id_even_if_reported_uid_changed() -> anyhow::Result<()> {
+        let r = registration();
+        let directory = tempfile::tempdir()?;
+        let journal =
+            GateJournal::open(&directory.path().join("journal.sqlite3"), r.node.clone()).await?;
+        journal.verify_coverage().await?;
+        journal.register(&r).await?;
+        let observation = crate::nodeguard::journal::test_observation();
+        let permit = journal
+            .begin_start(r.launch.pod_uid, StartKind::Run)
+            .await?;
+        journal.settle(&permit, Some(&observation), None).await?;
+        let (channel, server) = runtime_channel(Runtime {
+            sandbox: Some(PodSandbox {
+                id: observation.sandbox_id,
+                metadata: system_config(Uuid::new_v4().to_string()).metadata,
+                runtime_handler: "runc".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await?;
+        let proxy = CriProxy {
+            journal,
+            observer: Arc::new(HostObserver::test_unobserved(r.node)),
+            upstream: RuntimeServiceClient::new(channel),
+            tasks: TaskTracker::new(),
+            read_shutdown: CancellationToken::new(),
+        };
+        assert!(matches!(
+            proxy.verify_startup().await,
+            Err(GuardError::IdentityMismatch)
+        ));
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn previous_boot_ownership_survives_unlabelled_system_inventory() -> anyhow::Result<()> {
+        let r = registration();
+        let directory = tempfile::tempdir()?;
+        let db = directory.path().join("journal.sqlite3");
+        let journal = GateJournal::open(&db, r.node.clone()).await?;
+        journal.verify_coverage().await?;
+        journal.register(&r).await?;
+        journal.shutdown().await;
+        let mut node = r.node.clone();
+        node.boot_id = Uuid::new_v4();
+        for registered in [true, false] {
+            // Different names and missing labels must not override a durable UID.
+            let config = system_config(if registered {
+                r.launch.pod_uid.simple().to_string()
+            } else {
+                Uuid::new_v4().to_string()
+            });
+            let id = "b".repeat(64);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let status_reads = Arc::new(AtomicUsize::new(0));
+            let (channel, server) = runtime_channel(Runtime {
+                calls: calls.clone(),
+                status_reads: status_reads.clone(),
+                sandbox: Some(PodSandbox {
+                    id: id.clone(),
+                    metadata: config.metadata.clone(),
+                    runtime_handler: "runc".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await?;
+            let proxy = CriProxy {
+                journal: GateJournal::open(&db, node.clone()).await?,
+                observer: Arc::new(HostObserver::test_unobserved(node.clone())),
+                upstream: RuntimeServiceClient::new(channel),
+                tasks: TaskTracker::new(),
+                read_shutdown: CancellationToken::new(),
+            };
+            let startup = proxy.verify_startup().await;
+            // A running proxy can see the same drift in a later status reply.
+            let exec = proxy
+                .exec_sync(Request::new(ExecSyncRequest {
+                    container_id: "c".repeat(64),
+                    ..Default::default()
+                }))
+                .await;
+            let forward = proxy
+                .port_forward(Request::new(PortForwardRequest {
+                    pod_sandbox_id: id.clone(),
+                    ..Default::default()
+                }))
+                .await;
+            assert_eq!(status_reads.load(Ordering::SeqCst), 2);
+            let create = proxy
+                .create_container(Request::new(CreateContainerRequest {
+                    pod_sandbox_id: id.clone(),
+                    sandbox_config: Some(config.clone()),
+                    config: Some(ContainerConfig::default()),
+                }))
+                .await;
+            let start = proxy
+                .run_pod_sandbox(Request::new(RunPodSandboxRequest {
+                    runtime_handler: String::new(),
+                    config: Some(config),
+                }))
+                .await;
+            if registered {
+                assert!(
+                    matches!(startup, Err(GuardError::IdentityMismatch)),
+                    "{startup:?}"
+                );
+                assert_denied(create);
+                assert_denied(exec);
+                assert_denied(forward);
+                assert_denied(start);
+                assert_eq!(calls.load(Ordering::SeqCst), 0);
+            } else {
+                startup?;
+                create?;
+                exec?;
+                forward?;
+                start?;
+                let mismatch = CreateContainerRequest {
+                    pod_sandbox_id: id.clone(),
+                    sandbox_config: run(&r).config,
+                    config: Some(ContainerConfig::default()),
+                };
+                assert_denied(proxy.create_container(Request::new(mismatch)).await);
+                assert_eq!(calls.load(Ordering::SeqCst), 4);
+            }
+            proxy.journal.shutdown().await;
+            server.abort();
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ambiguous_system_runs_fail_closed_but_cleanup_remains_available() -> anyhow::Result<()>
+    {
+        let directory = tempfile::tempdir()?;
+        let r = registration();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (channel, server) = runtime_channel(Runtime {
+            calls: calls.clone(),
+            ..Default::default()
+        })
+        .await?;
+        let journal =
+            GateJournal::open(&directory.path().join("journal.sqlite3"), r.node.clone()).await?;
+        journal.verify_coverage().await?;
+        let proxy = CriProxy {
+            journal,
+            observer: Arc::new(HostObserver::test_unobserved(r.node)),
+            upstream: RuntimeServiceClient::new(channel),
+            tasks: TaskTracker::new(),
+            read_shutdown: CancellationToken::new(),
+        };
+        let mut conflict = system_config(Uuid::new_v4().to_string());
+        conflict
+            .labels
+            .insert("io.kubernetes.pod.uid".into(), Uuid::new_v4().to_string());
+        let mut labelled = system_config(Uuid::new_v4().to_string());
+        labelled
+            .labels
+            .insert("sandbox.platform/purpose".into(), "backup".into());
+        for config in [
+            None,
+            Some(PodSandboxConfig::default()),
+            Some(system_config(String::new())),
+            Some(conflict),
+            Some(labelled),
+        ] {
+            let request = RunPodSandboxRequest {
+                config,
+                runtime_handler: "runc".into(),
+            };
+            assert_denied(proxy.run_pod_sandbox(Request::new(request)).await);
+        }
+        // An unreadable journal cannot prove system ownership. Cleanup
+        // must still be possible without reopening a start permit.
+        proxy.journal.clone().shutdown().await;
+        assert_denied(proxy.run_pod_sandbox(Request::new(system_run())).await);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        proxy
+            .stop_pod_sandbox(Request::new(StopPodSandboxRequest {
+                pod_sandbox_id: "b".repeat(64),
+            }))
+            .await?;
+        proxy
+            .remove_pod_sandbox(Request::new(RemovePodSandboxRequest {
+                pod_sandbox_id: "b".repeat(64),
+            }))
+            .await?;
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn guest_replacement_rejects_managed_runs_before_writing_attempts() -> anyhow::Result<()>
     {
         let calls = Arc::new(AtomicUsize::new(0));
         let release = Arc::new(Notify::new());
         let (channel, server) = runtime_channel(Runtime {
             calls: calls.clone(),
-            entered: Arc::new(Notify::new()),
             release: release.clone(),
+            ..Default::default()
         })
         .await?;
         let r = registration();
@@ -1173,9 +1503,11 @@ mod tests {
             .await?;
         assert_eq!(closed.forwarded_starts, 0);
         assert_eq!(closed.state, ObservationState::WaitingRuntime);
-        let mut system = run(&r);
-        system.runtime_handler = "runc".into();
-        proxy.run_pod_sandbox(Request::new(system)).await?;
+        let mut fallback = run(&r);
+        fallback.runtime_handler = "runc".into();
+        assert_denied(proxy.run_pod_sandbox(Request::new(fallback)).await);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        proxy.run_pod_sandbox(Request::new(system_run())).await?;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         server.abort();
         Ok(())
@@ -1191,6 +1523,7 @@ mod tests {
             calls: calls.clone(),
             entered: entered.clone(),
             release: release.clone(),
+            ..Default::default()
         })
         .await?;
         let r = registration();
@@ -1206,9 +1539,15 @@ mod tests {
             tasks: TaskTracker::new(),
             read_shutdown: CancellationToken::new(),
         };
-        let mut system = run(&r);
-        system.runtime_handler = "runc".into();
-        assert!(proxy.run_pod_sandbox(Request::new(system)).await.is_ok());
+        let (endpoint, guard) = runtime_channel(proxy.clone()).await?;
+        let mut kubelet = RuntimeServiceClient::new(endpoint);
+        for handler in ["runc", ""] {
+            let mut fallback = run(&r);
+            fallback.runtime_handler = handler.into();
+            assert_denied(kubelet.run_pod_sandbox(fallback).await);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        kubelet.run_pod_sandbox(system_run()).await?;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         let request = run(&r);
         let handle = {
@@ -1239,6 +1578,7 @@ mod tests {
         );
         assert!(proxy.run_pod_sandbox(Request::new(run(&r))).await.is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+        guard.abort();
         server.abort();
         Ok(())
     }
