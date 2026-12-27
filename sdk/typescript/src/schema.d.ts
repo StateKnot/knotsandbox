@@ -978,6 +978,52 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/templates": {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Tenant selection UUID; the verified principal must have current product grants. */
+                "X-Tenant-ID": components["parameters"]["TenantId"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List approved immutable template versions for instance creation
+         * @description Requires both capabilities:read and instances:create for the requested project. Only approved versions belonging to its tenant are included. Descending creation time then UUID. Each page rechecks authorization. Use the immutable ID in the create request. Approval, quota and safety gates are checked independently when creating an instance. Set name and version together without limit or cursor for an exact lookup. No matching approved version returns an empty page.
+         */
+        get: operations["listTemplates"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/security-profiles": {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Tenant selection UUID; the verified principal must have current product grants. */
+                "X-Tenant-ID": components["parameters"]["TenantId"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List approved security profiles for instance creation
+         * @description Requires both capabilities:read and instances:create for the requested project. Only approved versions belonging to its tenant are included. Descending creation time then UUID. Each page rechecks authorization. Use the immutable ID in the create request. Approval, quota and safety gates are checked independently when creating an instance. Set name and version together without limit or cursor for an exact lookup. No matching approved version returns an empty page.
+         */
+        get: operations["listSecurityProfiles"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/capabilities": {
         parameters: {
             query?: never;
@@ -2631,6 +2677,54 @@ export interface components {
             limits: components["schemas"]["AutomationCapabilityLimits"];
             /** @constant */
             assurance: "API_CONTRACT_ONLY";
+        };
+        /** @description Positive PostgreSQL bigint encoded in decimal to preserve precision. */
+        CatalogVersionNumber: string;
+        TemplateVersion: {
+            /** Format: uuid */
+            template_version_id: string;
+            name: string;
+            version: components["schemas"]["CatalogVersionNumber"];
+            /** Format: date-time */
+            created_at: string;
+            image_digest: string;
+            runner_version: string;
+            /**
+             * @description Effective template default for idle-stop protection. TTL still applies.
+             * @enum {string}
+             */
+            workload_profile: "TASK" | "PERSISTENT_SERVICE";
+        };
+        SecurityProfile: {
+            /**
+             * Format: uuid
+             * @description Immutable policy version ID. Same value as security_policy_version_id on the created instance.
+             */
+            security_profile_id: string;
+            name: string;
+            version: components["schemas"]["CatalogVersionNumber"];
+            /** Format: date-time */
+            created_at: string;
+        };
+        TemplateVersionPage: {
+            /** Format: uuid */
+            tenant_id: string;
+            /** Format: uuid */
+            project_id: string;
+            /** Format: date-time */
+            cutoff: string;
+            items: components["schemas"]["TemplateVersion"][];
+            next_cursor: string | null;
+        };
+        SecurityProfilePage: {
+            /** Format: uuid */
+            tenant_id: string;
+            /** Format: uuid */
+            project_id: string;
+            /** Format: date-time */
+            cutoff: string;
+            items: components["schemas"]["SecurityProfile"][];
+            next_cursor: string | null;
         };
         Capabilities: {
             /** @constant */
@@ -5642,6 +5736,84 @@ export interface operations {
             404: components["responses"]["NotFound"];
             503: components["responses"]["Unavailable"];
             default: components["responses"]["Problem"];
+        };
+    };
+    listTemplates: {
+        parameters: {
+            query: {
+                project_id: string;
+                /** @description Exact catalog name. Requires version and excludes pagination. */
+                name?: string;
+                /** @description Exact positive decimal int64 version. Requires name and excludes pagination. */
+                version?: components["schemas"]["CatalogVersionNumber"];
+                limit?: number;
+                /** @description Signed continuation bound to this catalog, caller, tenant, project and page size. Expires after 24 hours. */
+                cursor?: string;
+            };
+            header: {
+                /** @description Tenant selection UUID; the verified principal must have current product grants. */
+                "X-Tenant-ID": components["parameters"]["TenantId"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Approved versions visible at read time */
+            200: {
+                headers: {
+                    "X-Request-ID": components["headers"]["RequestId"];
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TemplateVersionPage"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    listSecurityProfiles: {
+        parameters: {
+            query: {
+                project_id: string;
+                /** @description Exact catalog name. Requires version and excludes pagination. */
+                name?: string;
+                /** @description Exact positive decimal int64 version. Requires name and excludes pagination. */
+                version?: components["schemas"]["CatalogVersionNumber"];
+                limit?: number;
+                /** @description Signed continuation bound to this catalog, caller, tenant, project and page size. Expires after 24 hours. */
+                cursor?: string;
+            };
+            header: {
+                /** @description Tenant selection UUID; the verified principal must have current product grants. */
+                "X-Tenant-ID": components["parameters"]["TenantId"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Approved versions visible at read time */
+            200: {
+                headers: {
+                    "X-Request-ID": components["headers"]["RequestId"];
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SecurityProfilePage"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["Unavailable"];
         };
     };
     getCapabilities: {

@@ -48,6 +48,35 @@ def schema_validator(name):
 
 
 class ApiContract(unittest.TestCase):
+    def test_creation_catalog_pages_are_scoped_and_do_not_expose_private_configuration(self):
+        uid = "054b2852-e684-43d1-9511-139e1a656c2c"
+        stamp = "2026-12-28T00:00:00.000001Z"
+        common = dict(name="approved", version="9223372036854775807", created_at=stamp)
+        template = dict(common, template_version_id=uid, image_digest="sha256:" + "a"*64,
+                        runner_version="1.2.3", workload_profile="TASK")
+        profile = dict(common, security_profile_id=uid)
+        for route, schema, row in [
+            ("templates", "TemplateVersionPage", template),
+            ("security-profiles", "SecurityProfilePage", profile),
+        ]:
+            endpoint = DOCUMENT["paths"]["/v1/" + route]
+            self.assertEqual(set(endpoint), {"parameters", "get"})
+            self.assertEqual(endpoint["parameters"], [{"$ref": "#/components/parameters/TenantId"}])
+            method = endpoint["get"]
+            self.assertEqual({p["name"] for p in method["parameters"]}, {"project_id", "limit", "cursor", "name", "version"})
+            self.assertEqual(method["responses"]["200"]["content"]["application/json"]["schema"],
+                             {"$ref": "#/components/schemas/" + schema})
+            page = dict(tenant_id=uid, project_id=uid, cutoff=stamp, next_cursor=None, items=[row])
+            check = schema_validator(schema)
+            check.validate(page)
+            check.validate(dict(page, items=[]))
+            for extra in [dict(image_ref="private"), dict(capabilities={}), dict(rules={}),
+                          dict(version=1), dict(version="0"), dict(version="01")]:
+                self.assertFalse(check.is_valid(dict(page, items=[dict(row, **extra)])))
+            for invalid in [dict(page, items=[row]*101), dict(page, project_id=None),
+                            dict(page, next_cursor=""), dict(page, items=[profile if row is template else template])]:
+                self.assertFalse(check.is_valid(invalid))
+
     def test_project_idle_defaults_only_supply_a_duration_to_new_instances(self):
         route = DOCUMENT["paths"]["/v1/projects/{id}/idle-policy"]
         self.assertIn("ETag", route["get"]["responses"]["200"]["headers"])

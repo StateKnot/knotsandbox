@@ -11,6 +11,47 @@ npm test
 
 `dist` contains the ESM implementation and declarations after building. The package is private until the full release gates pass. API additions require regenerating `src/schema.d.ts` and checking the diff.
 
+## Selecting immutable versions
+
+Use the [creation catalogs](../../docs/capabilities.md#instance-creation-catalogs)
+with both `capabilities:read` and `instances:create`. Pass version numbers as
+decimal strings so the client preserves every digit. This example requires a
+reviewed digest as well as the configured name and version.
+
+```ts
+import type { SandboxClient } from "@sandbox-platform/client";
+
+export async function selectVersions(
+  client: SandboxClient, tenantId: string, projectId: string,
+  template: { name: string; version: string; digest: string },
+  policy: { name: string; version: string },
+) {
+  const exact = (name: string, version: string) => ({
+    params: { header: { "X-Tenant-ID": tenantId }, query: { project_id: projectId, name, version } },
+  });
+  const images = await client.GET("/v1/templates", exact(template.name, template.version));
+  if (images.error) throw new Error(images.error.code);
+  const image = images.data?.items[0];
+  if (!image || images.data?.items.length !== 1 || images.data.next_cursor !== null ||
+      images.data.tenant_id !== tenantId || images.data.project_id !== projectId ||
+      image.name !== template.name || image.version !== template.version ||
+      image.image_digest !== template.digest) throw new Error("TEMPLATE_UNAVAILABLE");
+
+  const profiles = await client.GET("/v1/security-profiles", exact(policy.name, policy.version));
+  if (profiles.error) throw new Error(profiles.error.code);
+  const profile = profiles.data?.items[0];
+  if (!profile || profiles.data?.items.length !== 1 || profiles.data.next_cursor !== null ||
+      profiles.data.tenant_id !== tenantId || profiles.data.project_id !== projectId ||
+      profile.name !== policy.name || profile.version !== policy.version)
+    throw new Error("SECURITY_PROFILE_UNAVAILABLE");
+  return { templateId: image.template_version_id, securityPolicyId: profile.security_profile_id };
+}
+```
+
+Resolve once for a new job. Persist these two IDs, the exact create body and
+the idempotency key before sending the request below. On ambiguous failure,
+reuse that stored request even if catalog visibility changed.
+
 ## Calling the API
 
 File data uses `uploadFilePart` and `downloadFile` from this package; the ordinary JSON transport rejects file content routes. Upload parts are immutable, at most 1 MiB, and are sent exactly once. A failed or interrupted PUT returns `outcomeUnknown=true`: query the transfer before recovery and never automatically resend bytes. Downloads return at most 100 MiB only after matching the retained transfer version, complete byte length and SHA-256. See [the file API flow](../../docs/file-transfers.md) for admission, staging, commit, quotas and whole-instance timeout behavior.

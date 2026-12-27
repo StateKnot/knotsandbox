@@ -29,6 +29,7 @@ use crate::{
 };
 
 mod audit_export;
+mod catalog;
 
 pub struct AppState {
     pub database: Database,
@@ -91,6 +92,11 @@ pub fn router_with_automations(
         .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))
         .route("/health/ready", get(ready))
         .route("/v1/capabilities", get(get_capabilities))
+        .route("/v1/templates", get(catalog::list::<catalog::Template>))
+        .route(
+            "/v1/security-profiles",
+            get(catalog::list::<catalog::SecurityProfile>),
+        )
         .route("/v1/operator/access", get(operator_access))
         .route(
             "/v1/operator/nodes/{id}/image-status",

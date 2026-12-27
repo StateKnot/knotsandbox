@@ -1,5 +1,46 @@
 # Capability discovery
 
+## Instance creation catalogs
+
+| GET path | Use this field from the chosen row in `POST /v1/instances` |
+| --- | --- |
+| `/v1/templates` | `template_version_id` |
+| `/v1/security-profiles` | `security_profile_id` (returned as `security_policy_version_id` on the instance) |
+
+Supply a Bearer token, `X-Tenant-ID` and a required `project_id` query parameter.
+Both `capabilities:read` and `instances:create` must cover this project at the
+same time. Action-scoped tokens must contain both actions even if the database
+grant is a wildcard. A missing grant or inaccessible project yields 404.
+The API rechecks identity and authority after reading each page.
+The project selects the authorization context. Catalog versions are tenant-wide.
+
+Use one of the following query modes for either catalog.
+
+- For a configured version, add both `name` and `version`, for example
+  `/v1/templates?project_id=00000000-0000-4000-8000-000000000102&name=python-approved&version=1`.
+  Use an exact name and a positive decimal int64 with no leading zeros.
+  Omit `cursor` and `limit`. The response contains zero or one approved entry.
+  Treat an empty result as unavailable. Never silently substitute another version.
+- For browsing, omit `name` and `version`. Use `limit=1..100` (default 50).
+  Results are newest first by creation time and UUID. Pass `next_cursor` as
+  `cursor` with the same catalog, tenant, principal, project and page size
+  until it is null. A signed cursor expires after 24 hours. The fixed cutoff
+  limits creation time. Approvals can change between pages.
+
+Both responses include `tenant_id`, `project_id`, `cutoff`, `items` and
+`next_cursor`. Each item includes the immutable ID, name, decimal **string**
+version and creation time. Template rows also report the digest, runner version
+and effective template workload profile. A persistent service always disables
+idle stops. Compute TTL still applies. The API omits repository URLs, raw
+capabilities and policy rules.
+
+Only `APPROVED` versions appear. This inventory cannot certify legacy images,
+guarantee capacity or reserve a version. Creation rechecks approval.
+Persist the selected IDs with the request and idempotency key before submitting.
+Use those exact values on retry. See the [TypeScript example](../sdk/typescript/README.md#selecting-immutable-versions).
+
+## Project capabilities
+
 Call `GET /v1/capabilities?project_id=<uuid>` with a verified OAuth access token, `X-Tenant-ID` and the explicit `capabilities:read` project grant. A tenant/project/principal/grant that is disabled, revoked, expired or inaccessible returns the same not-found response. Bootstrap can grant this action to a calling microservice independently of mutation permissions.
 
 The response reports API/build version, implemented API features, the three accepted CPU/memory flavors and request limits. These are protocol capabilities, not current free capacity or a grant to perform every advertised action. It does not expose project namespace/storage configuration, tenant-wide quotas or template records.

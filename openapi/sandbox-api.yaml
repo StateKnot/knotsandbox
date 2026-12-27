@@ -2173,6 +2173,120 @@ paths:
         '404': { "$ref": "#/components/responses/NotFound" }
         '503': { "$ref": "#/components/responses/Unavailable" }
         default: { "$ref": "#/components/responses/Problem" }
+  "/v1/templates":
+    parameters:
+    - "$ref": "#/components/parameters/TenantId"
+    get:
+      tags: [Capabilities]
+      operationId: listTemplates
+      summary: List approved immutable template versions for instance creation
+      description: >-
+        Requires both capabilities:read and instances:create for the requested
+        project. Only approved versions belonging to its tenant are included.
+        Descending creation time then UUID. Each page rechecks authorization.
+        Use the immutable ID in the create request. Approval, quota and safety
+        gates are checked independently when creating an instance.
+        Set name and version together without limit or cursor for an exact
+        lookup. No matching approved version returns an empty page.
+      parameters:
+      - name: project_id
+        in: query
+        required: true
+        schema: {type: string, format: uuid}
+      - name: name
+        in: query
+        description: Exact catalog name. Requires version and excludes pagination.
+        schema: {type: string, minLength: 1, maxLength: 128}
+      - name: version
+        in: query
+        description: Exact positive decimal int64 version. Requires name and excludes pagination.
+        schema: {"$ref": "#/components/schemas/CatalogVersionNumber"}
+      - name: limit
+        in: query
+        schema: {type: integer, minimum: 1, maximum: 100, default: 50}
+      - name: cursor
+        in: query
+        description: Signed continuation bound to this catalog, caller, tenant, project and page size. Expires after 24 hours.
+        schema: {type: string, minLength: 1, maxLength: 2048}
+      responses:
+        '200':
+          description: Approved versions visible at read time
+          headers:
+            X-Request-ID:
+              "$ref": "#/components/headers/RequestId"
+            Cache-Control:
+              schema: {type: string, const: no-store}
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/TemplateVersionPage"
+        '400':
+          "$ref": "#/components/responses/BadRequest"
+        '401':
+          "$ref": "#/components/responses/Unauthenticated"
+        '403':
+          "$ref": "#/components/responses/Forbidden"
+        '404':
+          "$ref": "#/components/responses/NotFound"
+        '503':
+          "$ref": "#/components/responses/Unavailable"
+  "/v1/security-profiles":
+    parameters:
+    - "$ref": "#/components/parameters/TenantId"
+    get:
+      tags: [Capabilities]
+      operationId: listSecurityProfiles
+      summary: List approved security profiles for instance creation
+      description: >-
+        Requires both capabilities:read and instances:create for the requested
+        project. Only approved versions belonging to its tenant are included.
+        Descending creation time then UUID. Each page rechecks authorization.
+        Use the immutable ID in the create request. Approval, quota and safety
+        gates are checked independently when creating an instance.
+        Set name and version together without limit or cursor for an exact
+        lookup. No matching approved version returns an empty page.
+      parameters:
+      - name: project_id
+        in: query
+        required: true
+        schema: {type: string, format: uuid}
+      - name: name
+        in: query
+        description: Exact catalog name. Requires version and excludes pagination.
+        schema: {type: string, minLength: 1, maxLength: 128}
+      - name: version
+        in: query
+        description: Exact positive decimal int64 version. Requires name and excludes pagination.
+        schema: {"$ref": "#/components/schemas/CatalogVersionNumber"}
+      - name: limit
+        in: query
+        schema: {type: integer, minimum: 1, maximum: 100, default: 50}
+      - name: cursor
+        in: query
+        description: Signed continuation bound to this catalog, caller, tenant, project and page size. Expires after 24 hours.
+        schema: {type: string, minLength: 1, maxLength: 2048}
+      responses:
+        '200':
+          description: Approved versions visible at read time
+          headers:
+            X-Request-ID:
+              "$ref": "#/components/headers/RequestId"
+            Cache-Control:
+              schema: {type: string, const: no-store}
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/SecurityProfilePage"
+        '400':
+          "$ref": "#/components/responses/BadRequest"
+        '401':
+          "$ref": "#/components/responses/Unauthenticated"
+        '403':
+          "$ref": "#/components/responses/Forbidden"
+        '404':
+          "$ref": "#/components/responses/NotFound"
+        '503':
+          "$ref": "#/components/responses/Unavailable"
   "/v1/capabilities":
     parameters:
     - "$ref": "#/components/parameters/TenantId"
@@ -6226,6 +6340,71 @@ components:
         does not assert caller permissions, available quota, worker health, delivery
         completion or cloud runtime certification. Live authority is rechecked for
         each occurrence. Capability discovery itself submits no automation.
+    CatalogVersionNumber:
+      type: string
+      description: Positive PostgreSQL bigint encoded in decimal to preserve precision.
+      pattern: '^[1-9][0-9]{0,18}$'
+    TemplateVersion:
+      type: object
+      additionalProperties: false
+      required: [template_version_id, name, version, created_at, image_digest, runner_version, workload_profile]
+      properties:
+        template_version_id: {type: string, format: uuid}
+        name: {type: string, minLength: 1, maxLength: 128}
+        version: {"$ref": "#/components/schemas/CatalogVersionNumber"}
+        created_at: {type: string, format: date-time}
+        image_digest: {type: string, pattern: '^sha256:[0-9a-f]{64}$'}
+        runner_version: {type: string, minLength: 1, maxLength: 64}
+        workload_profile:
+          type: string
+          enum: [TASK, PERSISTENT_SERVICE]
+          description: Effective template default for idle-stop protection. TTL still applies.
+    SecurityProfile:
+      type: object
+      additionalProperties: false
+      required: [security_profile_id, name, version, created_at]
+      properties:
+        security_profile_id:
+          type: string
+          format: uuid
+          description: Immutable policy version ID. Same value as security_policy_version_id on the created instance.
+        name: {type: string, minLength: 1, maxLength: 128}
+        version: {"$ref": "#/components/schemas/CatalogVersionNumber"}
+        created_at: {type: string, format: date-time}
+    TemplateVersionPage:
+      type: object
+      additionalProperties: false
+      required: [tenant_id, project_id, cutoff, items, next_cursor]
+      properties:
+        tenant_id: {type: string, format: uuid}
+        project_id: {type: string, format: uuid}
+        cutoff: {type: string, format: date-time}
+        items:
+          type: array
+          maxItems: 100
+          items:
+            "$ref": "#/components/schemas/TemplateVersion"
+        next_cursor:
+          type: [string, 'null']
+          minLength: 1
+          maxLength: 2048
+    SecurityProfilePage:
+      type: object
+      additionalProperties: false
+      required: [tenant_id, project_id, cutoff, items, next_cursor]
+      properties:
+        tenant_id: {type: string, format: uuid}
+        project_id: {type: string, format: uuid}
+        cutoff: {type: string, format: date-time}
+        items:
+          type: array
+          maxItems: 100
+          items:
+            "$ref": "#/components/schemas/SecurityProfile"
+        next_cursor:
+          type: [string, 'null']
+          minLength: 1
+          maxLength: 2048
     Capabilities:
       type: object
       required:

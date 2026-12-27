@@ -204,37 +204,63 @@ impl Database {
         project: Uuid,
         action: &str,
     ) -> Result<(), ApiError> {
-        if let Some(identity) = &actor.authorization {
-            if !identity.permits(action) {
-                return Err(ApiError::new(
-                    StatusCode::FORBIDDEN,
-                    "INSUFFICIENT_SCOPE",
-                    "OAuth action scope is missing",
-                ));
-            }
-            // Evaluate identity and product authority in one statement snapshot;
-            // project/grant waits cannot reuse an earlier successful token check.
-            // The outer volatile clock is read only after both materialized checks.
-            let (identity_live, allowed, token_live): (bool,bool,bool) = sqlx::query_as(r#"WITH identity AS MATERIALIZED (
-                SELECT EXISTS(SELECT 1 FROM sandbox_resolve_identity($5,$6,$7) i WHERE i.principal_id=$2 AND i.enabled) AS live
-            ), permitted AS MATERIALIZED (
-                SELECT sandbox_principal_enabled($2) AS principal_live,coalesce(bool_or(g.expires_at IS NULL) FILTER(WHERE p.enabled AND t.enabled),false) AS indefinite,max(g.expires_at) FILTER(WHERE p.enabled AND t.enabled) AS grant_until
-                FROM grants g JOIN projects p ON p.tenant_id=g.tenant_id AND p.id=$3 JOIN tenants t ON t.id=g.tenant_id WHERE g.tenant_id=$1 AND g.principal_id=$2 AND (g.project_id=$3 OR g.project_id IS NULL) AND (g.action=$4 OR g.action='*') AND g.enabled AND g.revoked_at IS NULL
-            ), evaluated AS MATERIALIZED (SELECT identity.live,permitted.*,clock_timestamp() AS as_of FROM identity CROSS JOIN permitted)
-            SELECT live,principal_live AND (indefinite OR coalesce(grant_until>as_of,false)),as_of<to_timestamp($8::double precision) FROM evaluated"#)
-                .bind(actor.tenant_id).bind(actor.principal_id).bind(project).bind(action)
-                .bind(&identity.issuer).bind(&identity.subject).bind(&identity.client_id).bind(identity.expires_at)
-                .fetch_one(&mut **tx).await?;
-            if !identity_live || !token_live || identity.expires_at <= Utc::now().timestamp() {
-                return Err(crate::request::unauthenticated());
-            }
-            if !allowed {
-                return Err(ApiError::forbidden());
-            }
-            return Ok(());
+        if actor.authorization.is_some() {
+            return Self::authorize_http(tx, actor, project, &[action]).await;
         }
         let allowed: bool = sqlx::query_scalar("SELECT sandbox_principal_enabled($2) AND EXISTS (SELECT 1 FROM grants g JOIN projects p ON p.tenant_id=g.tenant_id AND p.id=$3 JOIN tenants t ON t.id=g.tenant_id WHERE g.tenant_id=$1 AND g.principal_id=$2 AND (g.project_id=$3 OR g.project_id IS NULL) AND (g.action=$4 OR g.action='*') AND g.enabled AND g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at>clock_timestamp()) AND p.enabled AND t.enabled)")
             .bind(actor.tenant_id).bind(actor.principal_id).bind(project).bind(action).fetch_one(&mut **tx).await?;
+        if !allowed {
+            return Err(ApiError::forbidden());
+        }
+        Ok(())
+    }
+
+    /// Check all distinct required grants in one statement snapshot. Separate
+    /// statements could combine permissions that were never live together.
+    pub(crate) async fn authorize_http(
+        tx: &mut Transaction<'_, Postgres>,
+        actor: &Actor,
+        project: Uuid,
+        actions: &[&str],
+    ) -> Result<(), ApiError> {
+        let identity = actor
+            .authorization
+            .as_ref()
+            .ok_or_else(crate::request::unauthenticated)?;
+        if actions.is_empty() || !actions.iter().all(|action| identity.permits(action)) {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "INSUFFICIENT_SCOPE",
+                "OAuth action scope is missing",
+            ));
+        }
+        // A wildcard or multiple grants may cover each action. Take the
+        // longest valid coverage per action, then the earliest required expiry.
+        let (identity_live, allowed, token_live): (bool,bool,bool) = sqlx::query_as(r#"WITH identity AS MATERIALIZED (
+            SELECT EXISTS(SELECT 1 FROM sandbox_resolve_identity($5,$6,$7) i WHERE i.principal_id=$2 AND i.enabled) AS live
+        ), coverage AS (
+            SELECT required.action, bool_or(g.expires_at IS NULL) AS indefinite, max(g.expires_at) AS grant_until
+            FROM unnest($4::text[]) required(action)
+            JOIN grants g ON g.action=required.action OR g.action='*'
+            JOIN projects p ON p.tenant_id=g.tenant_id AND p.id=$3 AND p.enabled
+            JOIN tenants t ON t.id=g.tenant_id AND t.enabled
+            WHERE g.tenant_id=$1 AND g.principal_id=$2 AND (g.project_id=$3 OR g.project_id IS NULL)
+              AND g.enabled AND g.revoked_at IS NULL
+            GROUP BY required.action
+        ), permitted AS MATERIALIZED (
+            SELECT sandbox_principal_enabled($2) AS principal_live, count(*)=cardinality($4) AS complete,
+                   min(grant_until) FILTER (WHERE NOT indefinite) AS deadline FROM coverage
+        ), evaluated AS MATERIALIZED (
+            SELECT identity.live,permitted.*,clock_timestamp() AS as_of FROM identity CROSS JOIN permitted
+        )
+        SELECT live,principal_live AND complete AND (deadline IS NULL OR deadline>as_of),
+               as_of<to_timestamp($8::double precision) FROM evaluated"#)
+            .bind(actor.tenant_id).bind(actor.principal_id).bind(project).bind(actions)
+            .bind(&identity.issuer).bind(&identity.subject).bind(&identity.client_id).bind(identity.expires_at)
+            .fetch_one(&mut **tx).await?;
+        if !identity_live || !token_live || identity.expires_at <= Utc::now().timestamp() {
+            return Err(crate::request::unauthenticated());
+        }
         if !allowed {
             return Err(ApiError::forbidden());
         }

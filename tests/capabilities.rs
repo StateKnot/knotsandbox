@@ -136,54 +136,7 @@ async fn capabilities_report_only_implemented_contract_and_live_project_limits_a
         matches!(fixture.database.capabilities(&fixture.actor,other_project,300,86400).await,Err(e) if e.status==StatusCode::NOT_FOUND)
     );
 
-    let jwk: Value = serde_json::from_str(include_str!("fixtures/auth/jwk-a.json"))?;
-    let kid = jwk["kid"].as_str().context("No kid")?.to_owned();
-    let keys = json!({"keys":[jwk]});
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let address = listener.local_addr()?;
-    let server = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            Router::new().route(
-                "/jwks",
-                get(move || {
-                    let keys = keys.clone();
-                    async move { axum::Json(keys) }
-                }),
-            ),
-        )
-        .await
-    });
-    fixture.bind_client_id("capabilities-test").await?;
-    let auth = JwtAuthenticator::new(AuthConfig {
-        scope_profile: Default::default(),
-        issuer: "https://issuer.example.test".into(),
-        audience: "sandbox-api".into(),
-        jwks_url: format!("http://{address}/jwks"),
-        required_scopes: vec!["sandbox:access".into()],
-        jwks_ttl_seconds: 300,
-        clock_skew_seconds: 0,
-        allow_loopback_http: true,
-        max_token_lifetime_seconds: 300,
-    })?;
-    let mut header = Header::new(Algorithm::RS256);
-    header.typ = Some("at+jwt".into());
-    header.kid = Some(kid);
-    let now = chrono::Utc::now().timestamp();
-    let token = encode(
-        &header,
-        &json!({"iss":"https://issuer.example.test","sub":fixture.actor.principal_id.to_string(),"aud":"sandbox-api","client_id":"capabilities-test","jti":Uuid::new_v4().to_string(),"iat":now,"exp":now+300,"scope":"sandbox:access"}),
-        &EncodingKey::from_rsa_der(include_bytes!("fixtures/auth/rsa-a.der")),
-    )?;
-    let app = router(Arc::new(AppState {
-        output_reader: None,
-        metrics: None,
-        database: fixture.database.clone(),
-        auth,
-        cursor_signer: CursorSigner::from_json(include_str!("fixtures/history/cursor-keys.json"))?,
-        default_ttl_seconds: 300,
-        max_ttl_seconds: 86400,
-    }));
+    let (app, token, server) = signed_app(&fixture, Default::default(), "sandbox:access").await?;
     let path = format!("/v1/capabilities?project_id={project}");
     let request = || {
         Request::builder()
@@ -235,4 +188,63 @@ async fn capabilities_report_only_implemented_contract_and_live_project_limits_a
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
     server.abort();
     Ok(())
+}
+
+#[path = "capabilities/catalog.rs"]
+mod catalog;
+
+async fn signed_app(
+    fixture: &Fixture,
+    scope_profile: sandbox_platform::auth::ScopeProfile,
+    scopes: &str,
+) -> anyhow::Result<(Router, String, tokio::task::JoinHandle<std::io::Result<()>>)> {
+    let jwk: Value = serde_json::from_str(include_str!("fixtures/auth/jwk-a.json"))?;
+    let kid = jwk["kid"].as_str().context("No kid")?.to_owned();
+    let keys = json!({"keys":[jwk]});
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            Router::new().route(
+                "/jwks",
+                get(move || {
+                    let keys = keys.clone();
+                    async move { axum::Json(keys) }
+                }),
+            ),
+        )
+        .await
+    });
+    fixture.bind_client_id("capabilities-test").await?;
+    let auth = JwtAuthenticator::new(AuthConfig {
+        scope_profile,
+        issuer: "https://issuer.example.test".into(),
+        audience: "sandbox-api".into(),
+        jwks_url: format!("http://{address}/jwks"),
+        required_scopes: vec!["sandbox:access".into()],
+        jwks_ttl_seconds: 300,
+        clock_skew_seconds: 0,
+        allow_loopback_http: true,
+        max_token_lifetime_seconds: 300,
+    })?;
+    let mut header = Header::new(Algorithm::RS256);
+    header.typ = Some("at+jwt".into());
+    header.kid = Some(kid);
+    let now = chrono::Utc::now().timestamp();
+    let token = encode(
+        &header,
+        &json!({"iss":"https://issuer.example.test","sub":fixture.actor.principal_id.to_string(),"aud":"sandbox-api","client_id":"capabilities-test","jti":Uuid::new_v4().to_string(),"iat":now,"exp":now+300,"scope":scopes}),
+        &EncodingKey::from_rsa_der(include_bytes!("fixtures/auth/rsa-a.der")),
+    )?;
+    let app = router(Arc::new(AppState {
+        output_reader: None,
+        metrics: None,
+        database: fixture.database.clone(),
+        auth,
+        cursor_signer: CursorSigner::from_json(include_str!("fixtures/history/cursor-keys.json"))?,
+        default_ttl_seconds: 300,
+        max_ttl_seconds: 86400,
+    }));
+    Ok((app, token, server))
 }
