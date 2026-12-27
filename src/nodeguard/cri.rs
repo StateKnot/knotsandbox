@@ -113,7 +113,14 @@ impl CriProxy {
             read_shutdown,
         })
     }
+    async fn verify_guest_identity(&self) -> Result<(), GuardError> {
+        let observer = self.observer.clone();
+        tokio::task::spawn_blocking(move || observer.verify_guest_identity())
+            .await
+            .map_err(|_| GuardError::Unknown)?
+    }
     pub async fn verify_startup(&self) -> Result<(), GuardError> {
+        self.verify_guest_identity().await?;
         let version = tokio::time::timeout(
             Duration::from_secs(5),
             self.upstream.clone().version(VersionRequest {
@@ -268,30 +275,38 @@ impl CriProxy {
         if !super::host::pod_cgroup_root(pod, cgroup).is_ok_and(|root| root == cgroup) {
             return Err(failure("Cgroup differs from Pod"));
         }
+        // Known drift must not consume a durable launch attempt. System Pod
+        // passthrough and cleanup remain available on a quarantined guest.
+        self.verify_guest_identity().await.map_err(failure)?;
         let permit = self
             .journal
             .begin_start(pod, StartKind::Run)
             .await
             .map_err(failure)?;
-        let response = tokio::time::timeout(
-            Duration::from_secs(120),
-            super::runtime_observation::observe_run(
-                launch.launch_id,
-                self.upstream.clone().run_pod_sandbox(request),
-            ),
-        )
-        .await;
         let result = async {
-            let response = response
-                .map_err(|_| failure("Unknown runtime timeout"))??
-                .into_inner();
+            // A journal writer may have delayed the permit. Any mismatch
+            // after admission follows the existing unknown-start path.
+            self.verify_guest_identity().await.map_err(failure)?;
+            let response = tokio::time::timeout(
+                Duration::from_secs(120),
+                super::runtime_observation::observe_run(
+                    launch.launch_id,
+                    self.upstream.clone().run_pod_sandbox(request),
+                ),
+            )
+            .await
+            .map_err(|_| failure("Unknown runtime timeout"))??
+            .into_inner();
             let observer = self.observer.clone();
             let sandbox_id = response.pod_sandbox_id.clone();
-            let observed =
-                tokio::task::spawn_blocking(move || observer.capture(&sandbox_id, &launch))
-                    .await
-                    .map_err(failure)?
-                    .map_err(failure)?;
+            let observed = tokio::task::spawn_blocking(move || {
+                let observed = observer.capture(&sandbox_id, &launch)?;
+                observer.verify_guest_identity()?;
+                Ok::<_, GuardError>(observed)
+            })
+            .await
+            .map_err(failure)?
+            .map_err(failure)?;
             self.journal
                 .settle(&permit, Some(&observed), None)
                 .await
@@ -1078,12 +1093,12 @@ mod tests {
             }),
         }
     }
-    #[tokio::test]
-    async fn real_grpc_closed_gate_and_cancelled_caller_never_replay_ambiguous_run()
-    -> anyhow::Result<()> {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let entered = Arc::new(Notify::new());
-        let release = Arc::new(Notify::new());
+    async fn runtime_channel(
+        runtime: Runtime,
+    ) -> anyhow::Result<(
+        Channel,
+        tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
+    )> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let incoming = futures_util::stream::unfold(listener, |l| async {
@@ -1092,22 +1107,98 @@ mod tests {
         });
         let server = tokio::spawn(
             tonic::transport::Server::builder()
-                .add_service(RuntimeServiceServer::new(Runtime {
-                    calls: calls.clone(),
-                    entered: entered.clone(),
-                    release: release.clone(),
-                }))
+                .add_service(RuntimeServiceServer::new(runtime))
                 .serve_with_incoming(incoming),
         );
+        let channel = Endpoint::from_shared(format!("http://{address}"))?
+            .connect()
+            .await?;
+        Ok((channel, server))
+    }
+
+    #[tokio::test]
+    async fn guest_replacement_rejects_managed_runs_before_writing_attempts() -> anyhow::Result<()>
+    {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(Notify::new());
+        let (channel, server) = runtime_channel(Runtime {
+            calls: calls.clone(),
+            entered: Arc::new(Notify::new()),
+            release: release.clone(),
+        })
+        .await?;
+        let r = registration();
+        let directory = tempfile::tempdir()?;
+        let active = directory.path().join("active");
+        let original = directory.path().join("original");
+        std::fs::create_dir(&active)?;
+        let path = active.join("guest.image");
+        std::fs::write(&path, b"fixture")?;
+        let observer = HostObserver::test_with_guest_file(r.node.clone(), path.clone())?;
+        let journal =
+            GateJournal::open(&directory.path().join("journal.sqlite3"), r.node.clone()).await?;
+        journal.verify_coverage().await?;
+        journal.register(&r).await?;
+        let proxy = CriProxy {
+            journal,
+            observer: Arc::new(observer),
+            upstream: RuntimeServiceClient::new(channel),
+            tasks: TaskTracker::new(),
+            read_shutdown: CancellationToken::new(),
+        };
+        // Even an identical copy does not own the measured inode.
+        std::fs::rename(&active, &original)?;
+        std::fs::create_dir(&active)?;
+        std::fs::copy(original.join("guest.image"), &path)?;
+        release.notify_one();
+        assert!(proxy.run_pod_sandbox(Request::new(run(&r))).await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        // Restore the original path without touching the pinned file's ctime.
+        // A fresh check would pass. The observer that saw the swap stays closed.
+        std::fs::rename(&active, directory.path().join("replacement"))?;
+        std::fs::rename(&original, &active)?;
+        HostObserver::test_with_guest_file(r.node.clone(), path)?.verify_guest_identity()?;
+        assert!(proxy.run_pod_sandbox(Request::new(run(&r))).await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let closed = proxy
+            .journal
+            .close(&CloseRequest {
+                protocol: 1,
+                challenge_id: Uuid::new_v4(),
+                node: r.node.clone(),
+                launch: r.launch.clone(),
+                reason: CloseReason::Stop,
+                challenge_expires_at: chrono::Utc::now() + chrono::Duration::minutes(1),
+            })
+            .await?;
+        assert_eq!(closed.forwarded_starts, 0);
+        assert_eq!(closed.state, ObservationState::WaitingRuntime);
+        let mut system = run(&r);
+        system.runtime_handler = "runc".into();
+        proxy.run_pod_sandbox(Request::new(system)).await?;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn real_grpc_closed_gate_and_cancelled_caller_never_replay_ambiguous_run()
+    -> anyhow::Result<()> {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let (channel, server) = runtime_channel(Runtime {
+            calls: calls.clone(),
+            entered: entered.clone(),
+            release: release.clone(),
+        })
+        .await?;
         let r = registration();
         let directory = tempfile::tempdir()?;
         let journal =
             GateJournal::open(&directory.path().join("journal.sqlite3"), r.node.clone()).await?;
         journal.verify_coverage().await?;
         journal.register(&r).await?;
-        let channel = Endpoint::from_shared(format!("http://{address}"))?
-            .connect()
-            .await?;
         let proxy = CriProxy {
             journal,
             observer: Arc::new(HostObserver::test_unobserved(r.node.clone())),

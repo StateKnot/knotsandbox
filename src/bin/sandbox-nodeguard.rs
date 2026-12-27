@@ -1,5 +1,6 @@
 #[cfg(target_os = "linux")]
 mod linux {
+    use anyhow::Context;
     use clap::Parser;
     use sandbox_platform::{
         nodeguard::{
@@ -35,6 +36,9 @@ mod linux {
         /// One-time provisioning only, before enabling managed runtime traffic.
         #[arg(long)]
         initialize_journal: bool,
+        /// Check the installed Kata CPU guest without opening the journal or contacting CRI.
+        #[arg(long, conflicts_with_all = ["initialize_journal", "config"])]
+        check_kata_guest: bool,
     }
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -95,6 +99,11 @@ mod linux {
     pub async fn run() -> anyhow::Result<()> {
         sandbox_platform::logging::init()?;
         let args = Args::parse();
+        if args.check_kata_guest {
+            HostObserver::check_kata_guest().context("Kata CPU guest verification failed")?;
+            println!("Kata CPU guest configuration, kernel and disk verified");
+            return Ok(());
+        }
         let config: Config = serde_json::from_slice(&read(&args.config, true)?)?;
         control_address(config.listen)?;
         let profile_bytes = read(&config.profile_file, true)?;
@@ -103,7 +112,10 @@ mod linux {
             "Certified runtime profile hash differs"
         );
         let profile: HostProfile = serde_json::from_slice(&profile_bytes)?;
-        let observer = Arc::new(HostObserver::new(profile, config.node.clone())?);
+        let observer = Arc::new(
+            HostObserver::new(profile, config.node.clone())
+                .context("Kata runtime or node identity verification failed")?,
+        );
         directory(Path::new("/var/lib/sandbox-nodeguard"))?;
         directory(Path::new("/run/sandbox-nodeguard"))?;
         let lock = OpenOptions::new()

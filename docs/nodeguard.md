@@ -45,9 +45,9 @@ CRI 原始 socket、nodeguard socket、Kata runtime 二进制、cgroup 控制面
 
 配置、profile、私钥须 root 拥有、0600；证书和 CA 不得被 group/other 写入。目录 `/var/lib/sandbox-nodeguard` 和 `/run/sandbox-nodeguard` 为 root:root 0700，代理 socket 0600。服务独占 `daemon.lock`，防止两个代理同时读写同一账本。
 
-1. 节点保持隔离，安装固定 runtime 和配置；先启动 containerd，不允许托管租户工作负载。
+1. 节点保持隔离，安装固定 runtime 和配置，先启动 containerd，不允许托管租户工作负载。按[安装说明](../deploy/nodeguard/README.md)执行 `/opt/sandbox-nodeguard/sandbox-nodeguard --check-kata-guest`。此命令独立验证锁定的 CPU 来宾配置、内核、磁盘和别名。七文件 profile 格式不变。
 2. 提供本次 Node UID/boot ID/profile 的受信任注册资料和双专用 CA 证书。服务端证书 SAN 为 `<node_uid>.nodeguard.sandbox.internal`；客户端 CA 只签发终止控制器身份。控制端口仅允许该控制器网络访问。
-3. 运行 `sandbox-nodeguard --initialize-journal` 一次。它先独占创建并 fsync 永久标记，再初始化 SQLite WAL/FULL-sync 账本，并检查现有 CRI 运行体覆盖情况。已有数据库或标记不能被此命令覆盖。
+3. 运行 `sandbox-nodeguard --initialize-journal` 一次。程序在打开账本前复验来宾和节点身份，通过后独占创建并 fsync 永久标记，再初始化 SQLite WAL/FULL-sync 账本，并检查现有 CRI 运行体覆盖情况。已有数据库或标记不能被此命令覆盖。
 4. 使用普通服务模式启动，随后启用指向代理的 kubelet。不得通过 PrivateMounts、ProtectSystem、容器化运行或其他会改变 mount namespace 的 systemd 隔离设置使服务偏离宿主初始 mount namespace。
 5. 相同 boot 的进程重启先关闭启动门禁，恢复全部账本中尚未取得终止证据的观察记录，包括已从 CRI 列表消失的 VM。恢复失败保持 UNKNOWN；不能因 CRI 列表为空推断无 VM。
 6. 数据库、永久标记缺失，boot/profile/Node 身份改变或不完整初始化都拒绝自动恢复。先隔离并完成可信 fencing，再按运维登记流程处理；不得删除账本并把仍可能运行的旧节点当成新节点。

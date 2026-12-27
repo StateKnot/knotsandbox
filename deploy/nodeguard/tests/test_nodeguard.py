@@ -221,6 +221,18 @@ class NodeguardPlanTests(unittest.TestCase):
         self.assertNotIn('PrivateMounts=yes',(ROOT/'sandbox-nodeguard.service').read_text())
         self.assertNotIn('ProtectSystem=',(ROOT/'sandbox-nodeguard.service').read_text())
 
+    def test_guest_check_precedes_enabling_the_runtime_and_writing_enrollment(self):
+        tasks = yaml.safe_load((ROOT / 'install.yaml').read_text())[0]['tasks']
+        binary = '/opt/sandbox-nodeguard/sandbox-nodeguard'
+        commands = [task.get('ansible.builtin.command', {}).get('argv', []) for task in tasks]
+        preflight = commands.index([binary, '--check-kata-guest'])
+        verification = next(i for i, task in enumerate(tasks) if task.get('register') == 'guard_binary')
+        self.assertEqual(preflight, verification + 2)
+        self.assertIn('ansible.builtin.assert', tasks[verification + 1])
+        self.assertLess(preflight, next(i for i, task in enumerate(tasks) if 'ansible.builtin.import_role' in task))
+        self.assertLess(preflight, next(i for i, argv in enumerate(commands) if '--request' in argv))
+        self.assertLess(preflight, commands.index([binary, '--initialize-journal']))
+
     def test_service_stop_preserves_the_process_while_durable_work_is_draining(self):
         unit=configparser.ConfigParser(interpolation=None)
         unit.read(ROOT/'sandbox-nodeguard.service')

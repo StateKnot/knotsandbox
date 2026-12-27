@@ -51,7 +51,17 @@ CRI runtime 前门为 `/run/sandbox-nodeguard/cri.sock`，image endpoint 仍直�
 
 当前 CPU 节点登记只接受 Kata Go 4.2.0 标准 QEMU 来宾配置。`kernel` 必须为 `/opt/kata/share/kata-containers/vmlinux.container`，`image` 必须为 `/opt/kata/share/kata-containers/kata-containers.img`，`initrd` 应留空或省略。运行时与来宾代理的 `enable_debug`、来宾代理的 `debug_console_enabled` 必须显式为布尔值 `false`，`vm_cache_number` 必须为整数 `0`。调试内核、GPU 镜像和其他启动盘需要单独认证。
 
-安装阶段由 `kata-files.yaml` 比对锁定归档成员。登记阶段只检查上述配置值并记录配置文件摘要，不会重新读取来宾磁盘内容。登记被拒时应先比对节点上的安装包和配置，按原安装流程恢复并重新验收。已经登记的节点仍需单独复核。
+集群安装时由 `kata-files.yaml` 比对锁定归档成员。Nodeguard 安装器校验程序后、分发证书和启用 handler 前，会运行以下只读检查。可在隔离的目标节点上以 root 手工复验。命令不读取登记资料、不写账本、不连接 CRI，成功返回 0。
+
+```sh
+/opt/sandbox-nodeguard/sandbox-nodeguard --check-kata-guest
+```
+
+Nodeguard 要求 `/etc/kata-containers/configuration-qemu.toml` 与锁定版本的官方模板经 `deploy/cluster/configure-kata.py` 处理后的字节完全一致，手工调整格式也会被拒绝。内核和磁盘别名必须直接指向同目录的 `vmlinux-6.18.35-202` 和 `kata-ubuntu-resolute.image`。路径各级须由 root 拥有，目录和文件不可由组或其他用户写入。每次独立检查、初始化和服务启动都要读取并核对配置、内核和磁盘的长度与 SHA-256，需为约 295 MiB 的读取预留启动时间。检查失败时不会创建新的初始化标记。
+
+服务持有 12 个文件描述符，覆盖目录、别名和原文件。每次托管 `RunPodSandbox` 在申请许可前、获得许可后和捕获运行体后复查文件身份及元数据，无需逐 Pod 重读整盘。发现变化或无法读取时，本进程停止转发新的托管启动。已取得许可的异常尝试按未知结果处理，系统 Pod 转发和清理路径仍保留。该检查不能消除外部特权进程在检查与 QEMU 打开文件之间修改路径的风险。运行期间禁止原地替换。
+
+出现拒绝时先隔离节点，核对安装包、配置和权限，按维护流程恢复受信任版本。复验通过后重启 Nodeguard 并核对账本恢复结果。不要删除已有标记或重新初始化。已登记节点需要在升级时单独复核。升级 Kata 或修改硬化脚本时，须同步复核 `src/nodeguard/host/kata_guest.rs` 的版本、链接目标、长度和摘要，并重新进行真实来宾验收。
 
 当前安装组合固定 Linux amd64、containerd 2.3.5 的 v4 配置、`/var/lib/containerd`、`/run/containerd` 和本地 Unix socket。生成器显式配置默认 `overlayfs`，并通过锁定上游模板生成以下 image handler 映射；collector 要求唯一的 `kata-qemu` 映射，拒绝缺失、旧拼写、其他平台或 snapshotter 冲突：
 

@@ -129,6 +129,10 @@
     - name: Require release checksum
       ansible.builtin.assert:
         that: guard_binary.stat.checksum == sandbox_nodeguard_settings.binary_sha256
+    - name: Verify the installed CPU guest before enabling the Kata handler
+      ansible.builtin.command:
+        argv: [/opt/sandbox-nodeguard/sandbox-nodeguard, --check-kata-guest]
+      changed_when: false
     - name: Install node-specific certificate material
       ansible.builtin.copy:
         src: '{{ item.source }}'

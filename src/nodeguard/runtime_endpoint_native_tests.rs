@@ -600,7 +600,10 @@ async fn replacement_round(
         )?,
         profile_sha256: hex::encode(Sha256::digest(profile_bytes)),
     };
-    let observer = Arc::new(HostObserver::new(profile.clone(), node.clone())?);
+    let observer = Arc::new(HostObserver::for_runtime_probe(
+        profile.clone(),
+        node.clone(),
+    )?);
     let journal =
         GateJournal::open(&directory.path().join("journal.sqlite3"), node.clone()).await?;
     let mut original = None;

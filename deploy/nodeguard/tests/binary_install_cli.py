@@ -36,6 +36,9 @@ def binary_tasks(assets, root):
     tasks = play['tasks']
     verify = next(i for i, task in enumerate(tasks) if task.get('register') == 'guard_binary')
     selected.extend(tasks[:verify + 2])
+    guest_check = tasks[verify + 2]
+    assert guest_check['ansible.builtin.command']['argv'][1:] == ['--check-kata-guest']
+    selected.append(guest_check)
     initialize = next(task for task in tasks if '--initialize-journal' in
                       task.get('ansible.builtin.command', {}).get('argv', []))
     selected.append(initialize)
@@ -48,8 +51,9 @@ def binary_tasks(assets, root):
             args = task.get(f'ansible.builtin.{module}')
             if args and args[field] != '{{ item }}':
                 args[field] = str(in_node(root, args[field]))
-    argv = initialize['ansible.builtin.command']['argv']
-    argv[0] = str(in_node(root, argv[0]))
+    for command in (guest_check, initialize):
+        argv = command['ansible.builtin.command']['argv']
+        argv[0] = str(in_node(root, argv[0]))
     return selected
 
 
@@ -106,6 +110,10 @@ def check_case(assets, workspace, case):
         assert subprocess.check_output([helper], text=True).strip() == 'helper-ok'
     else:
         assert not shared.exists(), f'{case}: installer created shared libexec'
+    if case == 'guest-drift':
+        assert run.returncode != 0 and (private / 'guest-checked').exists(), run.stdout
+        assert not (private / 'initialized-path').exists(), run.stdout
+        return
     if case not in ('existing', 'absent', 'interrupted'):
         assert run.returncode != 0, f'{case}: installation succeeded'
         assert not (root / 'etc/sandbox-nodeguard').exists(), run.stdout
@@ -124,6 +132,7 @@ def check_case(assets, workspace, case):
     unit.read(assets / 'sandbox-nodeguard.service')
     executable, *options = shlex.split(unit['Service']['ExecStart'])
     assert binary == in_node(root, executable) and binary.read_bytes() == source.read_bytes()
+    assert (private / 'guest-checked').exists()
     assert (private / 'initialized-path').read_text().strip() == str(binary)
     assert identity(binary) == (0, 0, 0o700) and identity(private) == (0, 0, 0o700)
     assert options == ['--config', '/etc/sandbox-nodeguard/config.json']
@@ -143,9 +152,11 @@ def main():
             workspace.mkdir(mode=0o755)
         workspace.chmod(0o755)
         (workspace / 'nodeguard-fixture').write_text(
-            '#!/bin/sh\ncase "$1" in\n--initialize-journal) echo "$0" > "${0%/*}/initialized-path";;\n'
+            '#!/bin/sh\ncase "$1" in\n'
+            '--check-kata-guest) touch "${0%/*}/guest-checked"; case "$0" in */guest-drift/*) exit 61;; esac;;\n'
+            '--initialize-journal) echo "$0" > "${0%/*}/initialized-path";;\n'
             '--config) echo service-ok;;\n*) exit 2;;\nesac\n')
-        for case in ['existing', 'absent', 'interrupted', 'different-release',
+        for case in ['existing', 'absent', 'interrupted', 'guest-drift', 'different-release',
                      'linked-private', 'linked-binary', 'missing-opt', 'writable-opt']:
             check_case(args.assets.resolve(), workspace, case)
             print(f'PASS {case}', flush=True)

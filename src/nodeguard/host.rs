@@ -1,6 +1,8 @@
 //! Linux observations of registered Kata processes. No guest input and no caller
 //! supplied PID, path, executable or cgroup is accepted by the control protocol.
 #[cfg(target_os = "linux")]
+mod kata_guest;
+#[cfg(target_os = "linux")]
 use super::journal::opaque_id;
 use super::{GuardError, protocol::*};
 #[cfg(target_os = "linux")]
@@ -246,6 +248,7 @@ mod linux {
     }
     pub struct HostObserver {
         profile: HostProfile,
+        guest: kata_guest::Guest,
         node: NodeBinding,
         sandboxes: Mutex<BTreeMap<String, PinnedSandbox>>,
     }
@@ -355,6 +358,15 @@ mod linux {
     }
     impl HostObserver {
         #[cfg(test)]
+        pub(crate) fn test_with_guest_file(
+            node: NodeBinding,
+            path: PathBuf,
+        ) -> std::io::Result<Self> {
+            let mut observer = Self::test_unobserved(node);
+            observer.guest = kata_guest::Guest::test_file(path)?;
+            Ok(observer)
+        }
+        #[cfg(test)]
         pub(crate) fn test_unobserved(node: NodeBinding) -> Self {
             let file = PinnedFile {
                 path: PathBuf::from("/test-only-never-observed"),
@@ -362,6 +374,7 @@ mod linux {
             };
             Self {
                 node,
+                guest: kata_guest::Guest::test_fixture(),
                 profile: HostProfile {
                     protocol: 1,
                     runtime_handler: "kata-qemu".into(),
@@ -378,7 +391,27 @@ mod linux {
                 sandboxes: Mutex::new(BTreeMap::new()),
             }
         }
+        pub fn check_kata_guest() -> Result<(), GuardError> {
+            kata_guest::Guest::verify().map(drop)
+        }
         pub fn new(profile: HostProfile, node: NodeBinding) -> Result<Self, GuardError> {
+            kata_guest::require_profile(&profile.kata_configuration)?;
+            Self::from_guest(profile, node, kata_guest::Guest::verify()?)
+        }
+        // These probes install a synthetic CRI endpoint and seven fixture files.
+        // They exercise the existing boot, file and loaded-handler checks only.
+        #[cfg(test)]
+        pub(crate) fn for_runtime_probe(
+            profile: HostProfile,
+            node: NodeBinding,
+        ) -> Result<Self, GuardError> {
+            Self::from_guest(profile, node, kata_guest::Guest::test_fixture())
+        }
+        fn from_guest(
+            profile: HostProfile,
+            node: NodeBinding,
+            guest: kata_guest::Guest,
+        ) -> Result<Self, GuardError> {
             profile.validate()?;
             if !node.validate() {
                 return Err(GuardError::Invalid);
@@ -407,14 +440,20 @@ mod linux {
             if !Path::new("/sys/fs/cgroup/cgroup.controllers").is_file() {
                 return Err(GuardError::Invalid);
             }
+            guest.check()?;
             Ok(Self {
                 profile,
+                guest,
                 node,
                 sandboxes: Mutex::new(BTreeMap::new()),
             })
         }
         pub(in crate::nodeguard) fn expected_kata_configuration(&self) -> &Path {
             &self.profile.kata_configuration.path
+        }
+
+        pub(in crate::nodeguard) fn verify_guest_identity(&self) -> Result<(), GuardError> {
+            self.guest.check()
         }
 
         pub fn capture(
@@ -997,6 +1036,7 @@ mod linux {
                 // registration. Production capture still requires all roles.
                 let observer = HostObserver {
                     profile,
+                    guest: kata_guest::Guest::test_fixture(),
                     node,
                     sandboxes: Mutex::new(BTreeMap::from([(
                         obs.sandbox_id.clone(),

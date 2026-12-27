@@ -65,7 +65,7 @@ async fn startup_case(
         profile_sha256: hex::encode(Sha256::digest(profile_bytes)),
     };
     let expected_kata = profile.kata_configuration.path.clone();
-    let observer = Arc::new(HostObserver::new(profile, node.clone())?);
+    let observer = Arc::new(HostObserver::for_runtime_probe(profile, node.clone())?);
     let directory = tempfile::tempdir()?;
     let journal =
         GateJournal::open(&directory.path().join("journal.sqlite3"), node.clone()).await?;
