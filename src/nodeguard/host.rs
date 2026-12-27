@@ -206,7 +206,11 @@ fn read_text(path: &Path, limit: usize) -> Result<String, GuardError> {
 }
 #[cfg(target_os = "linux")]
 fn digest_file(path: &Path) -> Result<String, GuardError> {
-    let mut file = std::fs::File::open(path)?;
+    digest_reader(std::fs::File::open(path)?)
+}
+
+#[cfg(target_os = "linux")]
+fn digest_reader(mut file: impl Read) -> Result<String, GuardError> {
     let mut hash = Sha256::new();
     let mut block = [0u8; 65536];
     let mut total = 0u64;
@@ -263,10 +267,49 @@ mod linux {
         }
         Ok(metadata)
     }
-    fn proc_identity(pid: u32, profile: &HostProfile) -> Result<ProcessIdentity, GuardError> {
+    fn open_pidfd(pid: u32) -> Result<OwnedFd, GuardError> {
+        if !(2..=i32::MAX as u32).contains(&pid) {
+            return Err(GuardError::Invalid);
+        }
+        pidfd_open(
+            Pid::from_raw(pid as i32).ok_or(GuardError::Invalid)?,
+            PidfdFlags::NONBLOCK,
+        )
+        .map_err(errno)
+    }
+
+    impl PinnedProcess {
+        fn require_live(&self) -> Result<(), GuardError> {
+            let fd = self.fd.as_ref().ok_or(GuardError::Unknown)?;
+            let mut fds = [PollFd::new(fd, PollFlags::IN)];
+            if poll(
+                &mut fds,
+                Some(&Timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                }),
+            )
+            .map_err(errno)?
+                != 0
+            {
+                return Err(GuardError::Unknown);
+            }
+            Ok(())
+        }
+    }
+
+    // The caller opens the pidfd before measuring the executable. A readable pidfd
+    // after measurement invalidates even a same-number, same-tick replacement.
+    fn measure_process(
+        pid: u32,
+        fd: OwnedFd,
+        profile: &HostProfile,
+    ) -> Result<PinnedProcess, GuardError> {
         let root = PathBuf::from(format!("/proc/{pid}"));
-        let start_time_ticks = parse_start_time(&read_text(&root.join("stat"), 65536)?)?;
-        let executable = std::fs::read_link(root.join("exe"))?;
+        let start_time = || parse_start_time(&read_text(&root.join("stat"), 65536)?);
+        let start_time_ticks = start_time()?;
+        let exe = root.join("exe");
+        let executable = std::fs::read_link(&exe)?;
         let (role, file) = if executable == profile.qemu.path {
             (ProcessRole::Hypervisor, &profile.qemu)
         } else if executable == profile.virtiofs.path {
@@ -276,52 +319,110 @@ mod linux {
         } else {
             return Err(GuardError::IdentityMismatch);
         };
-        let executable_sha256 = digest_file(&root.join("exe"))?;
-        if executable_sha256 != file.sha256 {
+        // Keep the inode open while hashing the running executable. Recheck
+        // procfs against that descriptor, not a cached digest of the path.
+        let image = File::open(&exe)?;
+        let before = image.metadata()?;
+        let executable_sha256 = digest_reader(&image)?;
+        let after = std::fs::metadata(&exe)?;
+        if executable_sha256 != file.sha256
+            || !before.is_file()
+            || before.dev() != after.dev()
+            || before.ino() != after.ino()
+            || before.len() != after.len()
+            || before.ctime() != after.ctime()
+            || before.ctime_nsec() != after.ctime_nsec()
+            || std::fs::read_link(&exe)? != executable
+            || start_time()? != start_time_ticks
+        {
             return Err(GuardError::IdentityMismatch);
         }
-        Ok(ProcessIdentity {
-            role,
-            pid,
-            start_time_ticks,
-            executable_sha256,
-        })
+        let pinned = PinnedProcess {
+            identity: ProcessIdentity {
+                role,
+                pid,
+                start_time_ticks,
+                executable_sha256,
+            },
+            fd: Some(fd),
+        };
+        pinned.require_live()?;
+        Ok(pinned)
     }
-    fn pin_process(
+
+    fn restore_process(
         expected: &ProcessIdentity,
         profile: &HostProfile,
-        restore: bool,
     ) -> Result<PinnedProcess, GuardError> {
-        let before = match proc_identity(expected.pid, profile) {
-            Ok(found) if found == *expected => found,
-            Ok(_) if restore => {
-                return Ok(PinnedProcess {
-                    identity: expected.clone(),
-                    fd: None,
-                });
+        let exited = || PinnedProcess {
+            identity: expected.clone(),
+            fd: None,
+        };
+        let fd = match open_pidfd(expected.pid) {
+            Ok(fd) => fd,
+            Err(GuardError::Io(error))
+                if error.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error()) =>
+            {
+                return Ok(exited());
             }
-            Err(GuardError::Io(e)) if restore && e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(PinnedProcess {
-                    identity: expected.clone(),
-                    fd: None,
-                });
-            }
-            Ok(_) => return Err(GuardError::IdentityMismatch),
             Err(error) => return Err(error),
         };
-        let fd = pidfd_open(
-            Pid::from_raw(expected.pid as i32).ok_or(GuardError::Invalid)?,
-            PidfdFlags::NONBLOCK,
+        let current = measure_process(expected.pid, fd, profile)?;
+        if current.identity == *expected {
+            Ok(current)
+        } else if current.identity.start_time_ticks != expected.start_time_ticks {
+            // A different lifetime owns this PID. Never signal it.
+            Ok(exited())
+        } else {
+            // exec can change the role without changing PID or start time.
+            // Conflicting live identity is not proof of death.
+            Err(GuardError::IdentityMismatch)
+        }
+    }
+    fn vm_pid(path: &Path) -> Result<(File, u32), GuardError> {
+        use rustix::fs::{Mode, OFlags, open};
+        let file: File = open(
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
         )
-        .map_err(errno)?;
-        let after = proc_identity(expected.pid, profile)?;
-        if before != after {
+        .map_err(errno)?
+        .into();
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+            return Err(GuardError::Invalid);
+        }
+        let mut text = String::new();
+        if (&file).take(33).read_to_string(&mut text)? > 32 {
+            return Err(GuardError::Invalid);
+        }
+        let pid = text.trim().parse().map_err(|_| GuardError::Invalid)?;
+        Ok((file, pid))
+    }
+
+    #[cfg(test)]
+    mod runtime_process_tests;
+
+    fn pin_runtime_processes(
+        profile: &HostProfile,
+        qemu_pid: u32,
+        pids: &BTreeSet<u32>,
+    ) -> Result<Vec<PinnedProcess>, GuardError> {
+        if pids.len() != 3 || !pids.contains(&qemu_pid) {
             return Err(GuardError::IdentityMismatch);
         }
-        Ok(PinnedProcess {
-            identity: after,
-            fd: Some(fd),
-        })
+        let mut processes: Vec<PinnedProcess> = Vec::with_capacity(3);
+        for &pid in pids {
+            let pinned = measure_process(pid, open_pidfd(pid)?, profile)?;
+            let role = pinned.identity.role;
+            if (pid == qemu_pid) != (role == ProcessRole::Hypervisor)
+                || processes.iter().any(|p| p.identity.role == role)
+            {
+                return Err(GuardError::IdentityMismatch);
+            }
+            processes.push(pinned);
+        }
+        Ok(processes)
     }
     fn list_processes(
         path: &Path,
@@ -463,11 +564,8 @@ mod linux {
         ) -> Result<SandboxObservation, GuardError> {
             opaque_id(sandbox_id)?;
             let pid_path = PathBuf::from(format!("/run/vc/vm/{sandbox_id}/pid"));
-            trusted_file(&pid_path)?;
-            let qemu_pid: u32 = read_text(&pid_path, 32)?
-                .trim()
-                .parse()
-                .map_err(|_| GuardError::Invalid)?;
+            let (original_pid_file, qemu_pid) = vm_pid(&pid_path)?;
+            let pid_file = original_pid_file.metadata()?;
             let relative = parse_cgroup(&read_text(
                 &PathBuf::from(format!("/proc/{qemu_pid}/cgroup")),
                 65536,
@@ -479,33 +577,40 @@ mod linux {
             let metadata = cgroup.metadata()?;
             let mut pids = BTreeSet::new();
             list_processes(&path, 0, &mut pids, &mut 0)?;
-            if !pids.contains(&qemu_pid) {
-                return Err(GuardError::IdentityMismatch);
-            }
-            let mut processes = Vec::new();
-            let mut roles = BTreeSet::new();
-            for pid in pids {
-                let identity = proc_identity(pid, &self.profile)?;
+            let processes = pin_runtime_processes(&self.profile, qemu_pid, &pids)?;
+            for process in &processes {
+                let pid = process.identity.pid;
                 let process_group = parse_cgroup(&read_text(
                     &PathBuf::from(format!("/proc/{pid}/cgroup")),
                     65536,
                 )?)?;
                 if process_group != parent
-                    && !process_group
-                        .strip_prefix(&parent)
-                        .is_some_and(|v| v.starts_with('/'))
+                    && (pid == qemu_pid
+                        || !process_group
+                            .strip_prefix(&parent)
+                            .is_some_and(|v| v.starts_with('/')))
                 {
                     return Err(GuardError::IdentityMismatch);
                 }
-                roles.insert(match identity.role {
-                    ProcessRole::Hypervisor => 0,
-                    ProcessRole::Virtiofs => 1,
-                    ProcessRole::Shim => 2,
-                });
-                processes.push(pin_process(&identity, &self.profile, false)?);
             }
-            if roles.len() != 3 || processes.len() != 3 {
+            // Hashing can outlast a runtime restart. Do not settle an old
+            // process set against a replaced PID file or cgroup directory.
+            let mut current = BTreeSet::new();
+            list_processes(&path, 0, &mut current, &mut 0)?;
+            let directory = std::fs::metadata(&path)?;
+            let (latest_pid_file, current_pid) = vm_pid(&pid_path)?;
+            let current_pid_file = latest_pid_file.metadata()?;
+            if current != pids
+                || directory.dev() != metadata.dev()
+                || directory.ino() != metadata.ino()
+                || current_pid_file.dev() != pid_file.dev()
+                || current_pid_file.ino() != pid_file.ino()
+                || current_pid != qemu_pid
+            {
                 return Err(GuardError::IdentityMismatch);
+            }
+            for process in &processes {
+                process.require_live()?;
             }
             let observation = SandboxObservation {
                 sandbox_id: sandbox_id.to_owned(),
@@ -594,20 +699,7 @@ mod linux {
                     return Err(GuardError::IdentityMismatch);
                 }
                 for process in &pinned.processes {
-                    let fd = process.fd.as_ref().ok_or(GuardError::Unknown)?;
-                    let mut fds = [PollFd::new(fd, PollFlags::IN)];
-                    if poll(
-                        &mut fds,
-                        Some(&Timespec {
-                            tv_sec: 0,
-                            tv_nsec: 0,
-                        }),
-                    )
-                    .map_err(errno)?
-                        != 0
-                    {
-                        return Err(GuardError::Unknown);
-                    }
+                    process.require_live()?;
                     let path = PathBuf::from(format!("/proc/{}/cgroup", process.identity.pid));
                     let group = relative_cgroup_path(&parse_cgroup(&read_text(&path, 65536)?)?)?;
                     if group != observation.cgroup.relative_path
@@ -674,7 +766,7 @@ mod linux {
                     let processes = observation
                         .processes
                         .iter()
-                        .map(|p| pin_process(p, &self.profile, true))
+                        .map(|p| restore_process(p, &self.profile))
                         .collect::<Result<Vec<_>, _>>()?;
                     map.insert(
                         observation.sandbox_id.clone(),
@@ -977,9 +1069,10 @@ mod linux {
                 .spawn()
                 .context("KERNEL_PROCESS_SPAWN")?;
             let result = (|| {
-                let identity =
-                    proc_identity(child.id(), &profile).context("KERNEL_PROC_IDENTITY")?;
-                let pinned = pin_process(&identity, &profile, false).context("KERNEL_PIDFD_PIN")?;
+                let fd = open_pidfd(child.id()).context("KERNEL_PIDFD_PIN")?;
+                let pinned =
+                    measure_process(child.id(), fd, &profile).context("KERNEL_PROC_IDENTITY")?;
+                let identity = pinned.identity.clone();
                 let raw_group = read_text(
                     &PathBuf::from(format!("/proc/{}/cgroup", child.id())),
                     65536,
@@ -1115,8 +1208,8 @@ mod linux {
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .spawn()?;
-            let identity = proc_identity(child.id(), &profile)?;
-            let pinned = pin_process(&identity, &profile, false)?;
+            let pinned = measure_process(child.id(), open_pidfd(child.id())?, &profile)?;
+            let identity = pinned.identity.clone();
             let fd = pinned
                 .fd
                 .as_ref()
@@ -1148,7 +1241,7 @@ mod linux {
             );
             assert!(polls[0].revents().contains(PollFlags::IN));
             assert!(!child.wait()?.success());
-            let restored = pin_process(&identity, &profile, true)?;
+            let restored = restore_process(&identity, &profile)?;
             assert!(
                 restored.fd.is_none(),
                 "the recorded process no longer exists"

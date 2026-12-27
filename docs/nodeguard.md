@@ -80,7 +80,11 @@ CONTROL 的阻塞宿主观察另有跨请求16个许可，不排队；许可和�
 
 Run/Create/Start 转发前先 FULL-sync 写入 IN_FLIGHT。调用者断开后内部跟踪任务仍完成结果登记；服务崩溃或结果不明时永久保留 UNKNOWN 并关闭该节点的托管启动。观察到的启动数量必须与已转发 Run 数量一致。缺失注册只会建立 UNKNOWN 墓碑，不会产生“从未启动”证明。
 
-成功 Run 在返回 kubelet 前读取 `/run/vc/vm/<sandbox-id>/pid`，核对 QEMU 的真实 executable SHA256、`/proc/<pid>/stat` start time、精确 Pod cgroup，再获取 pidfd 和 cgroup 目录 FD。当前 profile 要求观察范围中恰好各一个 QEMU、virtiofsd、Kata shim；任何额外进程、遗漏、不同分组或身份变化都失败关闭。cgroup 协议路径相对于 `/sys/fs/cgroup`，不接受绝对路径或 `..`。真实 Kata 若不满足该布局，须调整并重新认证 profile/观察实现，不能在生产忽略额外进程继续放行。
+成功 Run 在返回 kubelet 前打开 `/run/vc/vm/<sandbox-id>/pid`，要求它直接指向 QEMU 的 PID。当前 profile 要求观察范围中恰好各一个 QEMU、virtiofsd 和 Kata shim。即使三个角色齐全，PID 指向其中的辅助进程也会拒绝确认启动。cgroup 协议路径相对于 `/sys/fs/cgroup`，不接受绝对路径或 `..`。真实 Kata 若不满足该布局，须调整并重新认证 profile/观察实现，不能在生产忽略额外进程继续放行。
+
+Nodeguard 在度量每个进程前打开 pidfd，从该进程的 `/proc/<pid>/exe` 文件描述符流式读取一次 SHA-256，与登记摘要逐一核对。每次启动均重新度量。读取前后复查进程启动时间、可执行文件路径、设备、inode、长度和变更时间。提交观察前另行复核 PID 文件、cgroup 目录、进程集合和 pidfd 存活状态。任一冲突都不得确认启动。上述检查只覆盖观测窗口。
+
+同一 boot 恢复期间，如果 PID 仍属于同一次进程生命周期，但角色或摘要与持久记录冲突，恢复会停止。必须保留该启动的资源，按节点隔离流程处理。仅在打开 pidfd 时内核明确返回进程不存在，或核实该 PID 属于另一次生命周期时，才可将原进程的句柄记为空。仍须满足完整的进程退出、cgroup 和卸载检查。
 
 CLOSE 可以请求 StopPodSandbox，但 RPC 成功或返回 NotFound 均不作为证明。观察器只对已固定的 cgroup 和 pidfd 发出终止信号，并同时确认已登记进程退出、该精确 cgroup 被删除或 `populated 0`，最后重新检查宿主 `/proc/1/mountinfo` 中没有该 Pod 的 CSI target mount。CSI 全局 staging mount 可保留，由控制面另行核验绑定和清理。
 
