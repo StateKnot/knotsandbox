@@ -2,16 +2,126 @@
 //! system actor can stop compute after user grant revocation, but never delete data.
 
 use chrono::{DateTime, Duration, Utc};
+use serde::Serialize;
 use serde_json::json;
 use sqlx::Row;
 use uuid::Uuid;
 
 use crate::{
     db::{Actor, Database, insert_operation, load_instance, load_operation, record_acceptance},
+    domain::{IdlePolicy, StopReason},
     error::ApiError,
 };
 
+#[derive(Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum IdleStatus {
+    Disabled,
+    Inactive,
+    NotReady,
+    ActivityHeld,
+    NoIdleClock,
+    Counting,
+    Elapsed,
+}
+
+#[derive(Serialize)]
+pub struct IdlePolicySnapshot {
+    instance_id: Uuid,
+    evaluated_at: DateTime<Utc>,
+    compute_lease_expires_at: DateTime<Utc>,
+    idle_timeout_seconds: Option<String>,
+    last_activity_at: Option<DateTime<Utc>>,
+    idle_since: Option<DateTime<Utc>>,
+    idle_deadline: Option<DateTime<Utc>>,
+    idle_status: IdleStatus,
+    due_stop_reason: Option<StopReason>,
+}
+
+// One statement binds the activity clock, lease and lifecycle to the same row.
+// A download can suppress the clock even without holding the exclusive slot.
+async fn timer_snapshot(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: Uuid,
+    project: Uuid,
+    id: Uuid,
+) -> Result<IdlePolicySnapshot, ApiError> {
+    let row = sqlx::query(
+        "SELECT clock_timestamp() AS evaluated_at, compute_lease_expires_at,
+                idle_timeout_seconds, last_activity_at, idle_since, slot_held,
+                desired_state='RUNNING' AND stop_accepted_at IS NULL AS active,
+                observed_state='RUNNING' AND active_operation_id IS NULL AS ready
+           FROM instances WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
+    )
+    .bind(tenant)
+    .bind(project)
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or_else(ApiError::not_found)?;
+    let evaluated_at: DateTime<Utc> = row.try_get("evaluated_at")?;
+    let compute_lease_expires_at = row.try_get("compute_lease_expires_at")?;
+    let active: bool = row.try_get("active")?;
+    let policy = IdlePolicy {
+        timeout_seconds: row.try_get("idle_timeout_seconds")?,
+    };
+    let idle_since = row.try_get("idle_since")?;
+    let (idle_status, idle_deadline) = if policy.timeout_seconds.is_none() {
+        (IdleStatus::Disabled, None)
+    } else if !active {
+        (IdleStatus::Inactive, None)
+    } else if !row.try_get::<bool, _>("ready")? {
+        (IdleStatus::NotReady, None)
+    } else if row.try_get("slot_held")? {
+        (IdleStatus::ActivityHeld, None)
+    } else {
+        match policy.deadline(idle_since) {
+            None => (IdleStatus::NoIdleClock, None),
+            Some(at) if evaluated_at >= at => (IdleStatus::Elapsed, Some(at)),
+            Some(at) => (IdleStatus::Counting, Some(at)),
+        }
+    };
+    let due_stop_reason = if active && evaluated_at >= compute_lease_expires_at {
+        Some(StopReason::LeaseExpired)
+    } else if matches!(idle_status, IdleStatus::Elapsed) {
+        Some(StopReason::Idle)
+    } else {
+        None
+    };
+    Ok(IdlePolicySnapshot {
+        instance_id: id,
+        evaluated_at,
+        compute_lease_expires_at,
+        idle_timeout_seconds: policy.timeout_seconds.map(|value| value.to_string()),
+        last_activity_at: row.try_get("last_activity_at")?,
+        idle_since,
+        idle_deadline,
+        idle_status,
+        due_stop_reason,
+    })
+}
+
 impl Database {
+    pub async fn idle_policy(
+        &self,
+        actor: &Actor,
+        id: Uuid,
+    ) -> Result<IdlePolicySnapshot, ApiError> {
+        let mut tx = self.begin(actor.tenant_id).await?;
+        let project =
+            sqlx::query_scalar("SELECT project_id FROM instances WHERE tenant_id=$1 AND id=$2")
+                .bind(actor.tenant_id)
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(ApiError::not_found)?;
+        Self::authorize_resource(&mut tx, actor, project, "instances:read").await?;
+        let snapshot = timer_snapshot(&mut tx, actor.tenant_id, project, id).await?;
+        Self::authorize_resource(&mut tx, actor, project, "instances:read").await?;
+        tx.commit().await?;
+        Ok(snapshot)
+    }
+
     pub async fn due_instances(&self) -> Result<Vec<(Uuid, Uuid)>, ApiError> {
         // The database atomically marks the bounded candidates as attempted.
         // Fair scheduling metadata never changes their real expiry deadline.
@@ -72,24 +182,15 @@ impl Database {
         } else {
             load_instance(&mut tx, tenant, id, true).await?
         };
-        // Obtain wall time after waiting for the same lock used by renewal.
-        let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
-            .fetch_one(&mut *tx)
-            .await?;
-        if instance.desired_state != "RUNNING" || instance.stop_accepted_at.is_some() {
-            tx.commit().await?;
-            return Ok(None);
-        }
-        let idle_due:bool=sqlx::query_scalar("SELECT NOT slot_held AND idle_timeout_seconds IS NOT NULL AND idle_since IS NOT NULL AND idle_since+make_interval(secs=>idle_timeout_seconds::double precision)<=clock_timestamp() FROM instances WHERE tenant_id=$1 AND id=$2")
-            .bind(tenant).bind(id).fetch_one(&mut *tx).await?;
-        let reason = if now >= instance.compute_lease_expires_at {
-            "LEASE_EXPIRED"
-        } else if idle_due {
-            "IDLE"
-        } else {
+        // Re-evaluate after the renewal/activity lock. A stale idle timestamp
+        // cannot supersede an in-flight launch. Lease expiry still can.
+        let snapshot = timer_snapshot(&mut tx, tenant, instance.project_id, id).await?;
+        let Some(reason) = snapshot.due_stop_reason else {
             tx.commit().await?;
             return Ok(None);
         };
+        let now = snapshot.evaluated_at;
+        let reason = reason.as_str();
         let principal: Uuid = sqlx::query_scalar(
             "SELECT safety_principal_id FROM platform_configuration WHERE singleton",
         )

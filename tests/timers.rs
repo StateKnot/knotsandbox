@@ -480,6 +480,65 @@ async fn renewal_waiting_on_the_instance_lock_cannot_revive_an_expired_lease() -
 
 #[tokio::test]
 #[ignore = "Requires real PostgreSQL 17+ and both TEST_*DATABASE_URL credentials"]
+async fn stale_idle_during_creation_must_not_cancel_startup_but_ttl_still_applies()
+-> anyhow::Result<()> {
+    let _serial = support::serial().await;
+    let f = Fixture::new(10).await?;
+    let created = f.create("idle-starting").await.map_err(api_failure)?;
+    let instance = &created.body.resource;
+    let mut tx = f.owner_transaction().await?;
+    sqlx::query("UPDATE instances SET idle_timeout_seconds=60,idle_since=clock_timestamp()-interval '1 hour' WHERE tenant_id=$1 AND id=$2")
+        .bind(f.actor.tenant_id).bind(instance.id).execute(&mut *tx).await?;
+    tx.commit().await?;
+    assert!(
+        f.database
+            .accept_due_stop(f.actor.tenant_id, instance.id)
+            .await
+            .map_err(api_failure)?
+            .is_none()
+    );
+    let pending = f
+        .database
+        .get_instance(&f.actor, instance.id)
+        .await
+        .map_err(api_failure)?;
+    assert_eq!(pending.active_operation_id, instance.active_operation_id);
+    assert_eq!(pending.spec_version, instance.spec_version);
+    // The previous generation can still be observed as running during restart.
+    // An in-flight lifecycle operation must protect that transition on its own.
+    let mut tx = f.owner_transaction().await?;
+    sqlx::query("UPDATE instances SET observed_state='RUNNING' WHERE tenant_id=$1 AND id=$2")
+        .bind(f.actor.tenant_id)
+        .bind(instance.id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    assert!(
+        f.database
+            .accept_due_stop(f.actor.tenant_id, instance.id)
+            .await
+            .map_err(api_failure)?
+            .is_none()
+    );
+    expire(&f, instance.id).await?;
+    assert!(
+        f.database
+            .accept_due_stop(f.actor.tenant_id, instance.id)
+            .await
+            .map_err(api_failure)?
+            .is_some()
+    );
+    let stopped = f
+        .database
+        .get_instance(&f.actor, instance.id)
+        .await
+        .map_err(api_failure)?;
+    assert_eq!(stopped.stop_reason.as_deref(), Some("LEASE_EXPIRED"));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires real PostgreSQL 17+ and both TEST_*DATABASE_URL credentials"]
 async fn idle_stops_only_after_slot_release_and_unknown_execution_keeps_its_slot()
 -> anyhow::Result<()> {
     let _serial = support::serial().await;

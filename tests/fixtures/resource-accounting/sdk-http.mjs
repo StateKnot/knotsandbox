@@ -7,6 +7,18 @@ try {
   assert.ok(["AVAILABLE","REVOKED"].includes(phase));
   const client=createSandboxClient({baseUrl,tenantId,allowLoopbackHttp:true,
     tokenProvider:{async getToken(){return token;}},maxAttempts:1,requestTimeoutMs:2000,totalTimeoutMs:4000});
+  const idle=await client.GET("/v1/instances/{id}/idle-policy",{
+    params:{header:{"X-Tenant-ID":tenantId},path:{id:instanceId}}});
+  if(phase==="REVOKED") {
+    assert.equal(idle.response.status,404);
+    assert.equal(idle.error.code,"RESOURCE_NOT_FOUND");
+  } else {
+    assert.equal(idle.response.status,200);
+    assert.equal(idle.data.instance_id,instanceId);
+    assert.equal(idle.data.idle_status,"DISABLED");
+    assert.equal(idle.data.idle_timeout_seconds,null);
+    assert.equal(idle.data.due_stop_reason,null);
+  }
   const result=await client.GET("/v1/instances/{id}/resource-accounting",{
     params:{header:{"X-Tenant-ID":tenantId},path:{id:instanceId},query:{limit:100}}});
   if(phase==="REVOKED") { assert.equal(result.response.status,404);assert.equal(result.error.code,"RESOURCE_NOT_FOUND"); }

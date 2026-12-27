@@ -94,6 +94,26 @@ Pass an OAuth token provider that uses your chosen IdP's supported client authen
 
 Unit tests include a real local HTTP redirect, replay after a simulated lost commit response, 401 refresh limits, retry budgets, unchanged preconditions, body/deadline bounds, tenant mismatches, operation/execution polling and unknown outcomes. The Rust `keycloak` integration suite also starts a real HTTP listener and invokes this built client in a separate Node process using real Keycloak and PostgreSQL. It checks refresh after a 401, a lost response after the server commits, duplicate-free replay, renewal, stale ETag rejection, stopping, and polling timeouts without cancellation. Run `npm run build` before that suite. This does not certify a real sandbox VM or a production deployment. Project events use the dedicated `subscribeEvents` async iterator; see [event streaming and recovery](../../docs/event-stream-sdk.md). Execution output has a [separate resumable stream](../../docs/execution-output-stream.md); management buffering must not be reused for a stream. File transfer and terminal sessions remain separate work.
 
+### Inspect idle stopping
+
+Use the instance's project grant `instances:read`. This endpoint only reports
+the current policy. Polling leaves the activity clock and compute lease unchanged.
+
+```ts
+const result = await client.GET('/v1/instances/{id}/idle-policy', {
+  params: { header: { 'X-Tenant-ID': tenantId }, path: { id: instanceId } },
+});
+if (!result.data) throw new Error(`Idle policy lookup failed (${result.response.status})`);
+const { idle_status, idle_timeout_seconds, idle_deadline, due_stop_reason } = result.data;
+```
+
+The default is `DISABLED` with a null timeout. Configured seconds use decimal
+strings. Only `COUNTING` and `ELAPSED` have an effective idle deadline.
+An occupied slot, missing activity evidence or pending startup protects against
+idle stopping. Compute lease expiry can still trigger `LEASE_EXPIRED` and takes
+priority over `IDLE`. The worker rechecks under lock. Use the instance and its
+operation for stop progress and the resource ledger for actual quota release.
+
 ### Resource accounting
 
 Use `getResourceAccounting` for the read-only launch request, trusted Pod configuration and quota receipt

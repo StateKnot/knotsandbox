@@ -118,6 +118,7 @@ pub fn router_with_automations(
             get(get_instance).delete(delete_instance),
         )
         .route("/v1/instances/{id}/details", get(get_instance_details))
+        .route("/v1/instances/{id}/idle-policy", get(get_idle_policy))
         .route(
             "/v1/instances/{id}/resource-accounting",
             get(get_resource_accounting),
@@ -803,6 +804,16 @@ async fn get_instance_security(
         Json(result),
     )
         .into_response())
+}
+
+async fn get_idle_policy(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    path: Result<Path<Uuid>, PathRejection>,
+) -> Result<Response, ApiError> {
+    let Path(id) = path.map_err(|_| ApiError::invalid("Resource id must be a UUID"))?;
+    let actor = actor(&state, &headers).await?;
+    Ok(Json(state.database.idle_policy(&actor, id).await?).into_response())
 }
 
 async fn get_resource_accounting(

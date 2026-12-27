@@ -23,6 +23,7 @@ export type SandboxClient = ReturnType<typeof createSandboxClient>;
 export type Operation = components["schemas"]["Operation"];
 export type Execution = components["schemas"]["Execution"];
 export type InstanceSecurity = components["schemas"]["InstanceSecurity"];
+export type IdlePolicySnapshot = components["schemas"]["IdlePolicySnapshot"];
 export type Automation = components["schemas"]["Automation"];
 export type AutomationRun = components["schemas"]["AutomationRun"];
 export type AutomationCapability = components["schemas"]["AutomationCapability"];

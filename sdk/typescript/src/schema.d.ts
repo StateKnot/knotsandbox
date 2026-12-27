@@ -200,6 +200,35 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/instances/{id}/idle-policy": {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Tenant selection UUID; the verified principal must have current product grants. */
+                "X-Tenant-ID": components["parameters"]["TenantId"];
+            };
+            path: {
+                id: components["parameters"]["ResourceId"];
+            };
+            cookie?: never;
+        };
+        /**
+         * Inspect the idle clock and compute lease without extending either
+         * @description Requires instances:read on the current project. This read-only snapshot
+         *     uses the same decision as the timer worker. The worker checks again
+         *     under lock before accepting a stop. Polling, heartbeat traffic, missing
+         *     metrics and low CPU or GPU usage do not start or renew an idle clock.
+         *     A missing instance and a project without read access both return 404.
+         */
+        get: operations["getInstanceIdlePolicy"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/instances/{id}/resource-accounting": {
         parameters: {
             query?: never;
@@ -1660,6 +1689,47 @@ export interface components {
             items: components["schemas"]["Instance"][];
             /** Format: uuid */
             next_after: string | null;
+        };
+        IdlePolicySnapshot: {
+            /** Format: uuid */
+            instance_id: string;
+            /** Format: date-time */
+            evaluated_at: string;
+            /** Format: date-time */
+            compute_lease_expires_at: string;
+            /** @description Positive whole seconds as a decimal string. Null disables idle stopping by default. */
+            idle_timeout_seconds: string | null;
+            /**
+             * Format: date-time
+             * @description Most recent recorded platform activity, when known.
+             */
+            last_activity_at: string | null;
+            /**
+             * Format: date-time
+             * @description Recorded idle clock origin. Only COUNTING and ELAPSED use it to decide a stop.
+             */
+            idle_since: string | null;
+            /**
+             * Format: date-time
+             * @description Idle clock origin plus timeout when eligible to count. Compute lease expiry is independent.
+             */
+            idle_deadline: string | null;
+            /**
+             * @description DISABLED takes precedence when unset. INACTIVE means stop accepted or
+             *     no running intent. NOT_READY covers an unconfirmed running state or
+             *     pending operation. ACTIVITY_HELD includes unknown execution outcomes.
+             *     NO_IDLE_CLOCK covers a missing or unusable origin, including unsettled
+             *     downloads. COUNTING and ELAPSED refer only to the idle deadline.
+             * @enum {string}
+             */
+            idle_status: "DISABLED" | "INACTIVE" | "NOT_READY" | "ACTIVITY_HELD" | "NO_IDLE_CLOCK" | "COUNTING" | "ELAPSED";
+            /**
+             * @description Current trigger before stop acceptance. Expiry takes priority even
+             *     with idle disabled or activity held. Null means no stop is due from
+             *     this timer. Query the instance and operation for actual progress.
+             * @enum {string|null}
+             */
+            due_stop_reason: "LEASE_EXPIRED" | "IDLE" | null;
         };
         Instance: {
             /** Format: uuid */
@@ -3711,6 +3781,40 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Operation"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Problem"];
+        };
+    };
+    getInstanceIdlePolicy: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Tenant selection UUID; the verified principal must have current product grants. */
+                "X-Tenant-ID": components["parameters"]["TenantId"];
+            };
+            path: {
+                id: components["parameters"]["ResourceId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Current idle policy and decision at the database evaluation time */
+            200: {
+                headers: {
+                    "X-Request-ID": components["headers"]["RequestId"];
+                    "Cache-Control": components["headers"]["NoStore"];
+                    "X-Content-Type-Options": components["headers"]["NoSniff"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IdlePolicySnapshot"];
                 };
             };
             400: components["responses"]["BadRequest"];

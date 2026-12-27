@@ -446,6 +446,36 @@ paths:
           "$ref": "#/components/responses/Unavailable"
         default:
           "$ref": "#/components/responses/Problem"
+  "/v1/instances/{id}/idle-policy":
+    parameters:
+    - "$ref": "#/components/parameters/TenantId"
+    - "$ref": "#/components/parameters/ResourceId"
+    get:
+      tags: [Instances]
+      operationId: getInstanceIdlePolicy
+      summary: Inspect the idle clock and compute lease without extending either
+      description: |
+        Requires instances:read on the current project. This read-only snapshot
+        uses the same decision as the timer worker. The worker checks again
+        under lock before accepting a stop. Polling, heartbeat traffic, missing
+        metrics and low CPU or GPU usage do not start or renew an idle clock.
+        A missing instance and a project without read access both return 404.
+      responses:
+        '200':
+          description: Current idle policy and decision at the database evaluation time
+          headers:
+            X-Request-ID: { "$ref": "#/components/headers/RequestId" }
+            Cache-Control: { "$ref": "#/components/headers/NoStore" }
+            X-Content-Type-Options: { "$ref": "#/components/headers/NoSniff" }
+          content:
+            application/json:
+              schema: { "$ref": "#/components/schemas/IdlePolicySnapshot" }
+        '400': { "$ref": "#/components/responses/BadRequest" }
+        '401': { "$ref": "#/components/responses/Unauthenticated" }
+        '403': { "$ref": "#/components/responses/Forbidden" }
+        '404': { "$ref": "#/components/responses/NotFound" }
+        '503': { "$ref": "#/components/responses/Unavailable" }
+        default: { "$ref": "#/components/responses/Problem" }
   "/v1/instances/{id}/resource-accounting":
     parameters:
     - "$ref": "#/components/parameters/TenantId"
@@ -4249,6 +4279,47 @@ components:
           - string
           - 'null'
           format: uuid
+    IdlePolicySnapshot:
+      type: object
+      additionalProperties: false
+      required: [instance_id, evaluated_at, compute_lease_expires_at, idle_timeout_seconds,
+                 last_activity_at, idle_since, idle_deadline, idle_status, due_stop_reason]
+      properties:
+        instance_id: { type: string, format: uuid }
+        evaluated_at: { type: string, format: date-time }
+        compute_lease_expires_at: { type: string, format: date-time }
+        idle_timeout_seconds:
+          description: Positive whole seconds as a decimal string. Null disables idle stopping by default.
+          type: [string, 'null']
+          pattern: '^[1-9][0-9]{0,18}$'
+        last_activity_at:
+          description: Most recent recorded platform activity, when known.
+          type: [string, 'null']
+          format: date-time
+        idle_since:
+          description: Recorded idle clock origin. Only COUNTING and ELAPSED use it to decide a stop.
+          type: [string, 'null']
+          format: date-time
+        idle_deadline:
+          description: Idle clock origin plus timeout when eligible to count. Compute lease expiry is independent.
+          type: [string, 'null']
+          format: date-time
+        idle_status:
+          type: string
+          enum: [DISABLED, INACTIVE, NOT_READY, ACTIVITY_HELD, NO_IDLE_CLOCK, COUNTING, ELAPSED]
+          description: |
+            DISABLED takes precedence when unset. INACTIVE means stop accepted or
+            no running intent. NOT_READY covers an unconfirmed running state or
+            pending operation. ACTIVITY_HELD includes unknown execution outcomes.
+            NO_IDLE_CLOCK covers a missing or unusable origin, including unsettled
+            downloads. COUNTING and ELAPSED refer only to the idle deadline.
+        due_stop_reason:
+          type: [string, 'null']
+          enum: [LEASE_EXPIRED, IDLE, null]
+          description: |
+            Current trigger before stop acceptance. Expiry takes priority even
+            with idle disabled or activity held. Null means no stop is due from
+            this timer. Query the instance and operation for actual progress.
     Instance:
       type: object
       required:

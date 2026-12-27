@@ -341,6 +341,10 @@ impl IdlePolicy {
         Ok(Self { timeout_seconds })
     }
 
+    pub(crate) fn deadline(self, idle_since: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
+        future_time(idle_since?, self.timeout_seconds?).ok()
+    }
+
     /// Only the end of a confirmed platform activity starts this idle clock.
     /// Reads, SSE consumers, metrics, heartbeats and CPU load do not update it.
     pub fn eligible(
@@ -354,10 +358,8 @@ impl IdlePolicy {
         if activity_held || stop_accepted || lease.is_expired(now) {
             return false;
         }
-        let (Some(seconds), Some(since)) = (self.timeout_seconds, idle_since) else {
-            return false;
-        };
-        future_time(since, seconds).is_ok_and(|deadline| now >= deadline)
+        self.deadline(idle_since)
+            .is_some_and(|deadline| now >= deadline)
     }
 }
 

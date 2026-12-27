@@ -60,7 +60,7 @@ ADDITIONAL = [
 BASE_FEATURES = {
     "fresh_database_setup": "从空库初始化组件权限、强制 RLS 与事务租户隔离",
     "resource_accounting": "逐次启动的请求合同、配额归属与释放回执",
-    "resource_accounting_http": "资源账本分页、精度与撤权的 HTTP 和 Node SDK 合同",
+    "resource_accounting_http": "资源账本分页、精度、闲置策略只读查询与撤权的 HTTP 和 Node SDK 合同",
     "pod_observation": "可信 Pod 资源登记、提交回执丢失与幂等恢复",
     "pod_observation_http": "资源观测分页的一致性与授权复核",
     "db_cancellation": "数据库请求取消后归还连接与事务清理",
@@ -69,7 +69,7 @@ BASE_FEATURES = {
     "service_clients": "服务身份启停、绑定与委托撤销",
     "tenant_audit": "租户账户审计分页、脱敏、实时权限与身份复核",
     "automation_upgrade": "41→42→43 历史非空账务/回执/法律保护与已阅通知保留、UNKNOWN→FAILED 双状态独立来源/已阅/原键恢复、当前签名身份撤权及旧写入兼容",
-    "timers": "TTL 到期停止、并发去重与公平扫描",
+    "timers": "启动期闲置保护、TTL 到期停止、并发去重与公平扫描",
     "timer_worker": "实际定时器 Worker 监督与有界公平扫描",
     "worker_process": "独立 Worker 进程、启动检查、定时器与退出排空",
     "worker_dispatch": "持久队列提示、并发填充、断线重订阅与缺提示/到期租约恢复",

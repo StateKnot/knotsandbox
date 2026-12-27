@@ -48,6 +48,31 @@ def schema_validator(name):
 
 
 class ApiContract(unittest.TestCase):
+    def test_idle_snapshot_requires_explicit_nulls_and_never_exposes_activity_ids(self):
+        route = DOCUMENT["paths"]["/v1/instances/{id}/idle-policy"]
+        response = route["get"]["responses"]["200"]["content"]["application/json"]
+        self.assertEqual(response["schema"]["$ref"], "#/components/schemas/IdlePolicySnapshot")
+        validator = schema_validator("IdlePolicySnapshot")
+        snapshot = {
+            "instance_id": "00000000-0000-4000-8000-000000000001",
+            "evaluated_at": "2026-11-01T00:00:00Z",
+            "compute_lease_expires_at": "2026-11-01T01:00:00Z",
+            "idle_timeout_seconds": None, "last_activity_at": None,
+            "idle_since": None, "idle_deadline": None,
+            "idle_status": "DISABLED", "due_stop_reason": None,
+        }
+        validator.validate(snapshot)
+        for field in snapshot:
+            self.assertFalse(validator.is_valid({k: v for k, v in snapshot.items() if k != field}))
+        elapsed = dict(snapshot, idle_status="ELAPSED", idle_timeout_seconds="60",
+                       idle_since="2026-10-31T23:59:00Z", idle_deadline=snapshot["evaluated_at"],
+                       due_stop_reason="IDLE")
+        validator.validate(elapsed)
+        for invalid in ({"activity_id": snapshot["instance_id"]}, {"idle_timeout_seconds": 60},
+                        {"idle_timeout_seconds": "0"}, {"due_stop_reason": "USER_REQUESTED"},
+                        {"idle_status": "LOW_CPU"}, {"idle_deadline": "soon"}):
+            self.assertFalse(validator.is_valid({**elapsed, **invalid}))
+
     def test_file_transfer_operation_is_a_durable_operation_category(self):
         validator = schema_validator("Operation")
         identifier = "00000000-0000-4000-8000-000000000001"

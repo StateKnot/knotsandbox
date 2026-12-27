@@ -111,6 +111,145 @@ async fn value(response: axum::response::Response) -> anyhow::Result<Value> {
 
 #[tokio::test]
 #[ignore = "requires disposable normally migrated TLS PostgreSQL and generated Node SDK"]
+async fn idle_policy_reports_disabled_and_protected_clocks_without_renewing_activity()
+-> anyhow::Result<()> {
+    let _scope = support::serial().await;
+    let f = Fixture::new(10).await?;
+    let id = f
+        .create("idle-visibility")
+        .await
+        .map_err(api_failure)?
+        .body
+        .resource
+        .id;
+    let (app, token, _jwks) = app(&f).await?;
+    let path = format!("/v1/instances/{id}/idle-policy");
+    let tenant = f.actor.tenant_id;
+    let read = || async {
+        let response = app.clone().oneshot(request(&path, &token, tenant)?).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let body = value(response).await?;
+        assert_eq!(body.as_object().context("idle snapshot")?.len(), 9);
+        assert!(body.get("activity_id").is_none());
+        Ok::<_, anyhow::Error>(body)
+    };
+    let disabled = read().await?;
+    assert_eq!(disabled["instance_id"], json!(id));
+    assert_eq!(disabled["idle_status"], "DISABLED");
+    assert_eq!(disabled.get("idle_timeout_seconds"), Some(&Value::Null));
+    assert_eq!(disabled.get("idle_deadline"), Some(&Value::Null));
+    assert_eq!(disabled.get("due_stop_reason"), Some(&Value::Null));
+
+    let foreign = Fixture::new(10)
+        .await?
+        .create("idle-foreign")
+        .await
+        .map_err(api_failure)?
+        .body
+        .resource
+        .id;
+    let denied = app
+        .clone()
+        .oneshot(request(
+            &format!("/v1/instances/{foreign}/idle-policy"),
+            &token,
+            tenant,
+        )?)
+        .await?;
+    assert_eq!(denied.status(), StatusCode::NOT_FOUND);
+
+    // Model pre-existing policy values. Reads must never change the instance,
+    // including the version and activity fields used by other services.
+    let mut tx = f.owner_transaction().await?;
+    sqlx::query("UPDATE instances SET idle_timeout_seconds=600 WHERE tenant_id=$1 AND id=$2")
+        .bind(tenant)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let starting = read().await?;
+    assert_eq!(starting["idle_status"], "NOT_READY");
+    assert_eq!(starting["idle_timeout_seconds"], "600");
+    f.seed_observed_state(id, "RUNNING").await?;
+    let no_clock = read().await?;
+    assert_eq!(no_clock["idle_status"], "NO_IDLE_CLOCK");
+    assert_eq!(no_clock["idle_deadline"], Value::Null);
+    let mut tx = f.owner_transaction().await?;
+    sqlx::query("UPDATE instances SET slot_held=true,activity_kind='EXECUTION',activity_id=$3,activity_generation=runtime_generation,last_activity_at=clock_timestamp()-interval '1 hour' WHERE tenant_id=$1 AND id=$2")
+        .bind(tenant).bind(id).bind(Uuid::new_v4()).execute(&mut *tx).await?;
+    tx.commit().await?;
+    let active = read().await?;
+    assert_eq!(active["idle_status"], "ACTIVITY_HELD");
+    assert!(active["last_activity_at"].is_string());
+    assert_eq!(active["due_stop_reason"], Value::Null);
+
+    let mut tx = f.owner_transaction().await?;
+    let initial: Value = sqlx::query_scalar("UPDATE instances i SET slot_held=false,activity_kind=NULL,activity_id=NULL,activity_generation=NULL,idle_since=clock_timestamp() WHERE tenant_id=$1 AND id=$2 RETURNING to_jsonb(i)")
+        .bind(tenant).bind(id).fetch_one(&mut *tx).await?;
+    tx.commit().await?;
+    let counting = read().await?;
+    assert_eq!(counting["idle_status"], "COUNTING");
+    assert_eq!(counting["due_stop_reason"], Value::Null);
+    let since: chrono::DateTime<Utc> = serde_json::from_value(counting["idle_since"].clone())?;
+    assert_eq!(
+        counting["idle_deadline"],
+        json!(since + chrono::Duration::seconds(600))
+    );
+    assert_eq!(read().await?["idle_deadline"], counting["idle_deadline"]);
+    let mut tx = f.owner_transaction().await?;
+    let unchanged: Value =
+        sqlx::query_scalar("SELECT to_jsonb(i) FROM instances i WHERE tenant_id=$1 AND id=$2")
+            .bind(tenant)
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+    assert_eq!(unchanged, initial);
+    sqlx::query("UPDATE instances SET observed_state='UNKNOWN',idle_since=clock_timestamp()-interval '1 hour' WHERE tenant_id=$1 AND id=$2")
+        .bind(tenant).bind(id).execute(&mut *tx).await?;
+    tx.commit().await?;
+    let unconfirmed = read().await?;
+    assert_eq!(unconfirmed["idle_status"], "NOT_READY");
+    assert_eq!(unconfirmed["idle_deadline"], Value::Null);
+    assert_eq!(unconfirmed["due_stop_reason"], Value::Null);
+    assert!(
+        f.database
+            .accept_due_stop(tenant, id)
+            .await
+            .map_err(api_failure)?
+            .is_none()
+    );
+    f.seed_observed_state(id, "RUNNING").await?;
+    let elapsed = read().await?;
+    assert_eq!(elapsed["idle_status"], "ELAPSED");
+    assert_eq!(elapsed["due_stop_reason"], "IDLE");
+    // Both deadlines are past. Compute expiry has priority over idle.
+    let mut tx = f.owner_transaction().await?;
+    sqlx::query("UPDATE instances SET compute_lease_started_at=clock_timestamp()-interval '2 hours',compute_lease_expires_at=clock_timestamp()-interval '1 minute' WHERE tenant_id=$1 AND id=$2")
+        .bind(tenant).bind(id).execute(&mut *tx).await?;
+    tx.commit().await?;
+    assert_eq!(read().await?["due_stop_reason"], "LEASE_EXPIRED");
+    assert!(
+        f.database
+            .accept_due_stop(tenant, id)
+            .await
+            .map_err(api_failure)?
+            .is_some()
+    );
+    let stopped = f
+        .database
+        .get_instance(&f.actor, id)
+        .await
+        .map_err(api_failure)?;
+    assert_eq!(stopped.stop_reason.as_deref(), Some("LEASE_EXPIRED"));
+    let inactive = read().await?;
+    assert_eq!(inactive["idle_status"], "INACTIVE");
+    assert_eq!(inactive["due_stop_reason"], Value::Null);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires disposable normally migrated TLS PostgreSQL and generated Node SDK"]
 async fn signed_resource_http_and_node_sdk_preserve_decimal_quantities_and_revocation()
 -> anyhow::Result<()> {
     let _scope = support::serial().await;
