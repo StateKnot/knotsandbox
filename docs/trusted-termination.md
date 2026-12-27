@@ -45,6 +45,10 @@ STOP 后已派发或原本未知的 execution 仍为 `OUTCOME_UNKNOWN`，单独�
 
 RESTART 在旧启动完成终止后再次检查原调用者的 `instances:restart` 与 `instances:hard_stop`、当前 TTL、epoch、safe mode、模板及策略。通过后才产生新 generation/launch，原操作设置 `restart_generation` 并重新进入 worker 创建流程；不延长 compute lease。授权失效时完成安全停止，但不启动新实例。
 
+重启结算使用 PostgreSQL 保存点。写入终止事件可能等待项目事件流的行锁，所以写完后再读取启动条件。如果此时发现权限、模板、策略、安全模式或计算租约已不允许重启，控制器撤回保存点内的新启动、配额和事件，在同一事务内用原证明重新核验并只结算停机。工作区、实例与操作锁保持到外层事务结束。旧实例保留原代际并进入 `STOPPED`，重启操作报告 `RESTART_REAUTHORIZATION_FAILED`。数据库读取失败时整笔回滚。独立查询只能核对各自读取时已提交的变化。
+
+所有使用本次宿主终止证明的 STOP、RESTART 和 DELETE 都在最后一次写入后用数据库时间复核 Worker 租约、集群代际、原 challenge 截止时间和 Pod 消失、卷解绑观测的新鲜度。Worker 心跳无法延长 challenge。遇到 `TERMINATION_CHALLENGE_STALE` 时保留配额，须重新取得宿主证明和配套的清理凭据。过期尝试不会留下已释放回执或终止成功事件。
+
 `DELETE /v1/instances/{id}` 只销毁计算实例，**保留独立工作区和数据卷**。当前 launch 的可信 VM 终止、旧 Pod 消失和卷解绑检查完成后，事务释放 CPU、内存、执行槽与实例数量配额，实例标记 `DELETED`、DELETE 操作完成；工作区恢复 `AVAILABLE`，容量配额保持。已 `STOPPED` 的实例复用同一 launch 的不可变终止与清理证明，不重复释放计算配额。升级前停留在 `WAITING_VOLUME_DELETION` 的实例 DELETE 也由同一恢复事务完成；该旧阶段不能当作卷删除授权。
 
 删除记录不能恢复为存活实例。恢复事务要求当前 worker 租约、当前 cluster epoch、精确 instance/workspace/generation/launch/Pod 身份、无活动执行槽和无遗留计算预留；事件流头锁等待之后再次核验租约，失败整笔回滚。后续工作区销毁使用独立 `workspaces:delete` 权限和明确确认，只有云盘实际销毁证明才能释放工作区容量。独立卷控制器交付前，这一工作区销毁能力仍未开放。

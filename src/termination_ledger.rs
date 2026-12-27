@@ -17,7 +17,7 @@ use crate::{
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::{Postgres, Transaction};
+use sqlx::{Acquire, Postgres, Transaction};
 use uuid::Uuid;
 
 #[path = "instance_deletion.rs"]
@@ -724,35 +724,82 @@ impl Database {
                 .bind(claim.operation_id)
                 .fetch_one(&mut *tx)
                 .await?;
+        // A restart writes an immutable cleanup receipt, a new launch contract
+        // and events. Stage them under a savepoint so late loss of authority
+        // cannot publish the new writer or prevent a verified safety stop.
+        // The outer transaction retains the workspace, instance and claim locks.
+        let mut staged = None;
+        if s.kind == "RESTART" {
+            let mut attempt = tx.begin().await?;
+            let (proposed, deadline) =
+                Self::stage_termination(&mut attempt, &s, claim, proof_id, cleanup, true).await?;
+            if proposed != TerminationCompletion::RestartQueued
+                || restart_authorized(&mut attempt, &s).await?
+            {
+                attempt.commit().await?;
+                staged = Some((proposed, deadline));
+            } else {
+                attempt.rollback().await?;
+            }
+        }
+        let (completion, challenge_deadline) = match staged {
+            Some(completion) => completion,
+            // Revalidate the same proof and cleanup after rollback. Never
+            // repeat a remote call or reconsider granting a rejected restart.
+            None => Self::stage_termination(&mut tx, &s, claim, proof_id, cleanup, false).await?,
+        };
+        // A worker heartbeat cannot extend the original challenge. Sample the
+        // database clock after all potentially blocking writes, including events.
+        let (epoch, now): (Uuid, DateTime<Utc>) = sqlx::query_as(
+            "SELECT cluster_epoch,clock_timestamp() FROM platform_configuration WHERE singleton",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if now >= claim_deadline || epoch != s.cluster_epoch {
+            return Err(blocked("WORKER_LEASE_LOST"));
+        }
+        if now >= challenge_deadline {
+            return Err(blocked("TERMINATION_CHALLENGE_STALE"));
+        }
+        require_fresh_cleanup(cleanup, now)?;
+        tx.commit().await?;
+        Ok(completion)
+    }
+
+    async fn stage_termination(
+        tx: &mut Transaction<'_, Postgres>,
+        s: &Current,
+        claim: &Claim,
+        proof_id: Uuid,
+        cleanup: &VerifiedPodCleanup,
+        allow_restart: bool,
+    ) -> Result<(TerminationCompletion, DateTime<Utc>), ApiError> {
         let proof:Option<(Uuid,DateTime<Utc>)>=sqlx::query_as("SELECT challenge_id,recorded_at FROM local_termination_proofs WHERE tenant_id=$1 AND id=$2")
-            .bind(claim.tenant_id).bind(proof_id).fetch_optional(&mut *tx).await?;
+            .bind(claim.tenant_id).bind(proof_id).fetch_optional(&mut **tx).await?;
         let (challenge_id, recorded_at) =
             proof.ok_or_else(|| blocked("TERMINATION_PROOF_NOT_FOUND"))?;
-        let (_, permit) = validate_challenge(&mut tx, &s, claim, challenge_id).await?;
+        let (challenge, permit) = validate_challenge(tx, s, claim, challenge_id).await?;
         let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await?;
         if cleanup.proof_challenge_id() != challenge_id
             || cleanup.node() != &permit.request.node
             || cleanup.launch() != &permit.request.launch
             || cleanup.pod_absent_at() < recorded_at - Duration::seconds(2)
             || cleanup.volume_checked_at() < recorded_at - Duration::seconds(2)
-            || cleanup.pod_absent_at() > now + Duration::seconds(2)
-            || cleanup.volume_checked_at() > now + Duration::seconds(2)
-            || cleanup.pod_absent_at() < now - Duration::seconds(30)
-            || cleanup.volume_checked_at() < now - Duration::seconds(30)
         {
             return Err(blocked("TERMINATION_CLEANUP_MISMATCH"));
         }
+        require_fresh_cleanup(cleanup, now)?;
         let exact:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM local_termination_proofs WHERE tenant_id=$1 AND id=$2 AND instance_id=$3 AND workspace_id=$4 AND generation=$5 AND launch_id=$6 AND pod_uid=$7 AND cluster_epoch=$8 AND runtime_node_id=$9 AND permit_id=$10)")
-            .bind(s.tenant_id).bind(proof_id).bind(s.instance_id).bind(s.workspace_id).bind(s.generation).bind(s.launch_id).bind(s.pod_uid).bind(s.cluster_epoch).bind(permit.node.id).bind(permit.request.permit_id).fetch_one(&mut *tx).await?;
+            .bind(s.tenant_id).bind(proof_id).bind(s.instance_id).bind(s.workspace_id).bind(s.generation).bind(s.launch_id).bind(s.pod_uid).bind(s.cluster_epoch).bind(permit.node.id).bind(permit.request.permit_id).fetch_one(&mut **tx).await?;
         if !exact {
             return Err(blocked("TERMINATION_PROOF_IDENTITY_MISMATCH"));
         }
         let executions:Vec<(Uuid,Uuid,Option<Uuid>,String)>=sqlx::query_as("SELECT id,operation_id,dispatch_attempt_id,status FROM executions WHERE tenant_id=$1 AND instance_id=$2 AND slot_held ORDER BY id FOR UPDATE")
-            .bind(s.tenant_id).bind(s.instance_id).fetch_all(&mut *tx).await?;
+            .bind(s.tenant_id).bind(s.instance_id).fetch_all(&mut **tx).await?;
         let files:Vec<(Uuid,Uuid,Option<Uuid>,String,String,bool)>=sqlx::query_as("SELECT id,operation_id,dispatch_attempt_id,status,direction,slot_held FROM file_transfers WHERE tenant_id=$1 AND instance_id=$2 AND process_status NOT IN('EXITED','VM_TERMINATED') ORDER BY id FOR UPDATE")
-            .bind(s.tenant_id).bind(s.instance_id).fetch_all(&mut *tx).await?;
+            .bind(s.tenant_id).bind(s.instance_id).fetch_all(&mut **tx).await?;
         let writers: Vec<_> = files.iter().filter(|f| f.5).collect();
         let held = executions.len() + writers.len();
         let slot_matches = if let Some(execution) = executions.first() {
@@ -769,21 +816,21 @@ impl Database {
             return Err(blocked("ACTIVITY_LEDGER_MISMATCH"));
         }
         let exact_files:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM file_transfers WHERE tenant_id=$1 AND instance_id=$2 AND process_status NOT IN('EXITED','VM_TERMINATED') AND(runtime_generation<>$3 OR launch_id<>$4 OR pod_uid<>$5 OR cluster_epoch<>$6))")
-            .bind(s.tenant_id).bind(s.instance_id).bind(s.generation).bind(s.launch_id).bind(s.pod_uid).bind(s.cluster_epoch).fetch_one(&mut *tx).await?;
+            .bind(s.tenant_id).bind(s.instance_id).bind(s.generation).bind(s.launch_id).bind(s.pod_uid).bind(s.cluster_epoch).fetch_one(&mut **tx).await?;
         if !exact_files {
             return Err(blocked("FILE_TRANSFER_IDENTITY_CHANGED"));
         }
         let exact_executions:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM executions WHERE tenant_id=$1 AND instance_id=$2 AND slot_held AND (runtime_generation<>$3 OR launch_id<>$4 OR pod_uid<>$5 OR cluster_epoch IS DISTINCT FROM $6))")
-            .bind(s.tenant_id).bind(s.instance_id).bind(s.generation).bind(s.launch_id).bind(s.pod_uid).bind(s.cluster_epoch).fetch_one(&mut *tx).await?;
+            .bind(s.tenant_id).bind(s.instance_id).bind(s.generation).bind(s.launch_id).bind(s.pod_uid).bind(s.cluster_epoch).fetch_one(&mut **tx).await?;
         if !exact_executions {
             return Err(blocked("EXECUTION_IDENTITY_CHANGED"));
         }
         // Lock the full quota account set in the same order as acceptance and
         // restart reservation, before locking individual reservation receipts.
         let accounts:Vec<(Uuid,String,i64,i64,i64)>=sqlx::query_as("SELECT id,dimension,limit_value,pending,allocated FROM quota_accounts WHERE tenant_id=$1 AND (project_id=$2 OR project_id IS NULL) ORDER BY id FOR UPDATE")
-            .bind(s.tenant_id).bind(s.project_id).fetch_all(&mut *tx).await?;
+            .bind(s.tenant_id).bind(s.project_id).fetch_all(&mut **tx).await?;
         let reservations:Vec<(Uuid,Uuid,i64,String,String,Uuid)>=sqlx::query_as("SELECT r.id,r.quota_account_id,r.amount,r.status,q.dimension,r.operation_id FROM quota_reservations r JOIN quota_accounts q ON q.tenant_id=r.tenant_id AND q.id=r.quota_account_id WHERE r.tenant_id=$1 AND r.resource_id=$2 AND r.status IN('PENDING','ALLOCATED') AND (q.dimension IN('CPU_MILLIS','MEMORY_MIB','EXECUTIONS','FILE_TRANSFERS') OR ($3 AND q.dimension='INSTANCES')) ORDER BY r.quota_account_id,r.id FOR UPDATE OF r")
-            .bind(s.tenant_id).bind(s.instance_id).bind(s.kind == "DELETE").fetch_all(&mut *tx).await?;
+            .bind(s.tenant_id).bind(s.instance_id).bind(s.kind == "DELETE").fetch_all(&mut **tx).await?;
         for (dimension, amount) in [("CPU_MILLIS", s.cpu_millis), ("MEMORY_MIB", s.memory_mib)] {
             let rows: Vec<_> = reservations.iter().filter(|r| r.4 == dimension).collect();
             if rows.len() != 2 || rows.iter().any(|r| r.2 != amount) {
@@ -822,12 +869,11 @@ impl Database {
             return Err(blocked("FILE_TRANSFER_QUOTA_LEDGER_MISMATCH"));
         }
         let completion = if s.kind == "RESTART" {
-            let current_authority = authorize_compute(&mut tx, &s).await.is_ok();
             let budgets = accounts
                 .iter()
                 .filter(|a| matches!(a.1.as_str(), "CPU_MILLIS" | "MEMORY_MIB"))
                 .all(|a| i128::from(a.3) + i128::from(a.4) <= i128::from(a.2));
-            if current_authority && budgets {
+            if allow_restart && budgets && restart_authorized(tx, s).await? {
                 TerminationCompletion::RestartQueued
             } else {
                 TerminationCompletion::RestartBlocked
@@ -838,7 +884,7 @@ impl Database {
             TerminationCompletion::Stopped
         };
         sqlx::query("INSERT INTO termination_cleanup_receipts(proof_id,tenant_id,old_pod_uid,pod_resource_version,pod_absent_at,volume_checked_at,completion) VALUES($1,$2,$3,$4,$5,$6,$7)")
-            .bind(proof_id).bind(s.tenant_id).bind(permit.request.launch.pod_uid).bind(cleanup.pod_resource_version()).bind(cleanup.pod_absent_at()).bind(cleanup.volume_checked_at()).bind(completion.as_str()).execute(&mut *tx).await?;
+            .bind(proof_id).bind(s.tenant_id).bind(permit.request.launch.pod_uid).bind(cleanup.pod_resource_version()).bind(cleanup.pod_absent_at()).bind(cleanup.volume_checked_at()).bind(completion.as_str()).execute(&mut **tx).await?;
         // The same authenticated whole-VM proof closes every concurrent
         // download as well as the exclusive uploader. Retained object bytes
         // are deliberately excluded from this reservation release.
@@ -848,7 +894,7 @@ impl Database {
             )
             .bind(s.tenant_id)
             .bind(id)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await?;
             let resolved = if status == "OUTCOME_UNKNOWN" || attempt.is_some() {
                 "OUTCOME_UNKNOWN"
@@ -858,22 +904,22 @@ impl Database {
                 "CANCELLED"
             };
             sqlx::query("UPDATE file_transfers SET process_status='VM_TERMINATED',slot_held=false,termination_proof_id=$3,status=$4,completed_at=COALESCE(completed_at,clock_timestamp()),content_status=CASE WHEN direction='DOWNLOAD' AND content_status='STAGING' THEN 'UNAVAILABLE' ELSE content_status END WHERE tenant_id=$1 AND id=$2")
-                .bind(s.tenant_id).bind(id).bind(proof_id).bind(resolved).execute(&mut *tx).await?;
+                .bind(s.tenant_id).bind(id).bind(proof_id).bind(resolved).execute(&mut **tx).await?;
             sqlx::query("UPDATE operations SET status='CANCELLED',stage='VM_TERMINATED',cancel_requested=true,lease_owner=NULL,lease_until=NULL,lease_token=lease_token+1,completed_at=clock_timestamp(),updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2 AND status IN('QUEUED','RUNNING','WAITING')")
-                .bind(s.tenant_id).bind(operation).execute(&mut *tx).await?;
+                .bind(s.tenant_id).bind(operation).execute(&mut **tx).await?;
             let details = json!({"termination_proof_id":proof_id,"stop_operation_id":s.operation_id,"process_status":"VM_TERMINATED","status":resolved,"retained_bytes_released":false});
             sqlx::query("INSERT INTO audit_events(tenant_id,project_id,actor_principal_id,request_id,operation_id,resource_id,action,outcome,details) VALUES($1,$2,$3,$4,$5,$6,'files:vm_terminated','SUCCEEDED',$7)")
-                .bind(s.tenant_id).bind(s.project_id).bind(s.actor_principal_id).bind(s.request_id).bind(operation).bind(id).bind(&details).execute(&mut *tx).await?;
+                .bind(s.tenant_id).bind(s.project_id).bind(s.actor_principal_id).bind(s.request_id).bind(operation).bind(id).bind(&details).execute(&mut **tx).await?;
             sqlx::query("INSERT INTO domain_events(tenant_id,project_id,aggregate_id,aggregate_version,event_type,operation_id,request_id,payload) VALUES($1,$2,$3,$4,'files:vm_terminated',$5,$6,$7)")
-                .bind(s.tenant_id).bind(s.project_id).bind(id).bind(file_version+1).bind(operation).bind(s.request_id).bind(details).execute(&mut *tx).await?;
+                .bind(s.tenant_id).bind(s.project_id).bind(id).bind(file_version+1).bind(operation).bind(s.request_id).bind(details).execute(&mut **tx).await?;
         }
         for (reservation, account, amount, status, _, _) in reservations {
             let changed=sqlx::query("UPDATE quota_accounts SET pending=pending-CASE WHEN $4='PENDING' THEN $3 ELSE 0 END,allocated=allocated-CASE WHEN $4='ALLOCATED' THEN $3 ELSE 0 END,version=version+1,updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2")
-                .bind(s.tenant_id).bind(account).bind(amount).bind(status).execute(&mut *tx).await?;
+                .bind(s.tenant_id).bind(account).bind(amount).bind(status).execute(&mut **tx).await?;
             if changed.rows_affected() != 1 {
                 return Err(blocked("QUOTA_ACCOUNT_MISSING"));
             }
-            sqlx::query("UPDATE quota_reservations SET status='RELEASED',released_at=clock_timestamp(),updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2").bind(s.tenant_id).bind(reservation).execute(&mut *tx).await?;
+            sqlx::query("UPDATE quota_reservations SET status='RELEASED',released_at=clock_timestamp(),updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2").bind(s.tenant_id).bind(reservation).execute(&mut **tx).await?;
         }
         for (id, operation, attempt, status) in executions {
             let resolved = if status == "OUTCOME_UNKNOWN" || attempt.is_some() {
@@ -884,16 +930,16 @@ impl Database {
                 "CANCELLED"
             };
             sqlx::query("UPDATE executions SET termination_status='CONFIRMED',termination_proof_id=$3,activity_completion_kind='VM_TERMINATED',slot_held=false,status=$4,completed_at=COALESCE(completed_at,clock_timestamp()),output_status=CASE WHEN output_status='PENDING' THEN 'LOST' ELSE output_status END WHERE tenant_id=$1 AND id=$2")
-                .bind(s.tenant_id).bind(id).bind(proof_id).bind(resolved).execute(&mut *tx).await?;
+                .bind(s.tenant_id).bind(id).bind(proof_id).bind(resolved).execute(&mut **tx).await?;
             sqlx::query("UPDATE operations SET status='CANCELLED',stage='VM_TERMINATED',cancel_requested=true,lease_owner=NULL,lease_until=NULL,lease_token=lease_token+1,wait_reason=NULL,completed_at=clock_timestamp(),updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2 AND status IN('QUEUED','RUNNING','WAITING')")
-                .bind(s.tenant_id).bind(operation).execute(&mut *tx).await?;
+                .bind(s.tenant_id).bind(operation).execute(&mut **tx).await?;
         }
         sqlx::query("UPDATE instances SET desired_state=CASE WHEN desired_state='DELETED' THEN 'DELETED' ELSE 'STOPPED' END,observed_state=CASE WHEN $4 THEN 'DELETED' ELSE 'STOPPED' END,deleted_at=CASE WHEN $4 THEN clock_timestamp() ELSE deleted_at END,observed_at=clock_timestamp(),last_termination_proof_id=$3,slot_held=false,activity_id=NULL,activity_kind=NULL,activity_generation=NULL,ready_generation=NULL,ready_launch_id=NULL,ready_pod_uid=NULL,ready_cluster_epoch=NULL,ready_observed_at=NULL,idle_since=NULL,active_operation_id=NULL,spec_version=spec_version+1,updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2")
-            .bind(s.tenant_id).bind(s.instance_id).bind(proof_id).bind(completion == TerminationCompletion::InstanceDeleted).execute(&mut *tx).await?;
+            .bind(s.tenant_id).bind(s.instance_id).bind(proof_id).bind(completion == TerminationCompletion::InstanceDeleted).execute(&mut **tx).await?;
         sqlx::query("UPDATE workspaces SET status='AVAILABLE',active_operation_id=NULL,updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2")
-            .bind(s.tenant_id).bind(s.workspace_id).execute(&mut *tx).await?;
+            .bind(s.tenant_id).bind(s.workspace_id).execute(&mut **tx).await?;
         let deleted=sqlx::query("UPDATE external_resources SET status='DELETED',observed_at=clock_timestamp(),deleted_at=clock_timestamp() WHERE tenant_id=$1 AND instance_id=$2 AND workspace_id=$3 AND provider='kubernetes' AND kind='POD' AND provider_id=$4 AND generation=$5 AND owner_id=$2")
-            .bind(s.tenant_id).bind(s.instance_id).bind(s.workspace_id).bind(permit.request.launch.pod_uid.to_string()).bind(s.generation).execute(&mut *tx).await?;
+            .bind(s.tenant_id).bind(s.instance_id).bind(s.workspace_id).bind(permit.request.launch.pod_uid.to_string()).bind(s.generation).execute(&mut **tx).await?;
         if deleted.rows_affected() != 1 {
             return Err(blocked("POD_LEDGER_MISMATCH"));
         }
@@ -904,7 +950,7 @@ impl Database {
                     .checked_add(1)
                     .ok_or_else(|| blocked("GENERATION_EXHAUSTED"))?;
                 reserve_quota(
-                    &mut tx,
+                    tx,
                     &s.actor(),
                     s.project_id,
                     s.operation_id,
@@ -914,37 +960,60 @@ impl Database {
                 )
                 .await?;
                 sqlx::query("UPDATE instances SET desired_state='RUNNING',observed_state='PENDING',runtime_generation=$3,launch_id=$4,pod_uid=NULL,active_operation_id=$5,stop_reason=NULL,stop_accepted_at=NULL,updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2")
-                    .bind(s.tenant_id).bind(s.instance_id).bind(generation).bind(Uuid::new_v4()).bind(s.operation_id).execute(&mut *tx).await?;
-                sqlx::query("UPDATE workspaces SET active_operation_id=$3,updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2").bind(s.tenant_id).bind(s.workspace_id).bind(s.operation_id).execute(&mut *tx).await?;
+                    .bind(s.tenant_id).bind(s.instance_id).bind(generation).bind(Uuid::new_v4()).bind(s.operation_id).execute(&mut **tx).await?;
+                sqlx::query("UPDATE workspaces SET active_operation_id=$3,updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2").bind(s.tenant_id).bind(s.workspace_id).bind(s.operation_id).execute(&mut **tx).await?;
                 sqlx::query("UPDATE operations SET restart_generation=$3,status='QUEUED',stage='RESTART_STARTING',wait_reason=NULL,error=NULL,lease_owner=NULL,lease_until=NULL,lease_token=lease_token+1,next_attempt_at=clock_timestamp(),updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2")
-                    .bind(s.tenant_id).bind(s.operation_id).bind(generation).execute(&mut *tx).await?;
+                    .bind(s.tenant_id).bind(s.operation_id).bind(generation).execute(&mut **tx).await?;
             }
             _ => {
                 let failed = completion == TerminationCompletion::RestartBlocked;
                 sqlx::query("UPDATE operations SET status=$3,stage=$4,error=$5,wait_reason=NULL,lease_owner=NULL,lease_until=NULL,completed_at=clock_timestamp(),updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2")
                     .bind(s.tenant_id).bind(s.operation_id).bind(if failed{"FAILED"}else{"SUCCEEDED"}).bind(if failed{"RESTART_REAUTHORIZATION_FAILED"}else{"COMPLETED"})
-                    .bind(if failed{Some(json!({"code":"OPERATION_FAILED","retryable":false}))}else{None}).execute(&mut *tx).await?;
+                    .bind(if failed{Some(json!({"code":"OPERATION_FAILED","retryable":false}))}else{None}).execute(&mut **tx).await?;
             }
         }
         let details = json!({"generation":s.generation,"launch_id":s.launch_id,"proof_id":proof_id,"completion":completion.as_str(),"workspace_preserved":true,"compute_lease_id":s.compute_lease_id});
         sqlx::query("INSERT INTO audit_events(tenant_id,project_id,actor_principal_id,request_id,operation_id,resource_id,action,outcome,details) VALUES($1,$2,$3,$4,$5,$6,'runtime:termination','SUCCEEDED',$7)")
-            .bind(s.tenant_id).bind(s.project_id).bind(s.actor_principal_id).bind(s.request_id).bind(s.operation_id).bind(s.instance_id).bind(&details).execute(&mut *tx).await?;
+            .bind(s.tenant_id).bind(s.project_id).bind(s.actor_principal_id).bind(s.request_id).bind(s.operation_id).bind(s.instance_id).bind(&details).execute(&mut **tx).await?;
         sqlx::query("INSERT INTO domain_events(tenant_id,project_id,aggregate_id,aggregate_version,event_type,operation_id,request_id,payload) VALUES($1,$2,$3,$4,'instance.terminated',$5,$6,$7)")
-            .bind(s.tenant_id).bind(s.project_id).bind(s.instance_id).bind(s.generation).bind(s.operation_id).bind(s.request_id).bind(details).execute(&mut *tx).await?;
+            .bind(s.tenant_id).bind(s.project_id).bind(s.instance_id).bind(s.generation).bind(s.operation_id).bind(s.request_id).bind(details).execute(&mut **tx).await?;
         if completion == TerminationCompletion::InstanceDeleted {
-            instance_deletion::deletion_events(&mut tx, &s, proof_id).await?;
+            instance_deletion::deletion_events(tx, s, proof_id).await?;
         }
-        // The stream head may have blocked the event insertion. Never commit
-        // quota release after our lease or the cluster epoch has changed.
-        let still_current: bool = sqlx::query_scalar("SELECT clock_timestamp()<$1 AND cluster_epoch=$2 FROM platform_configuration WHERE singleton")
-            .bind(claim_deadline).bind(s.cluster_epoch).fetch_one(&mut *tx).await?;
-        if !still_current {
-            return Err(blocked("WORKER_LEASE_LOST"));
-        }
-        tx.commit().await?;
-        Ok(completion)
+        Ok((completion, challenge.expires_at))
     }
 }
+
+fn require_fresh_cleanup(cleanup: &VerifiedPodCleanup, now: DateTime<Utc>) -> Result<(), ApiError> {
+    let window = now - Duration::seconds(30)..=now + Duration::seconds(2);
+    if !window.contains(&cleanup.pod_absent_at()) || !window.contains(&cleanup.volume_checked_at())
+    {
+        return Err(blocked("TERMINATION_CLEANUP_MISMATCH"));
+    }
+    Ok(())
+}
+
+async fn restart_authorized(
+    tx: &mut Transaction<'_, Postgres>,
+    original: &Current,
+) -> Result<bool, ApiError> {
+    // The quota and event waits may outlive a grant, approval or the
+    // original compute lease. Read mutable authority again for this operation.
+    let live = current(tx, original.tenant_id, original.operation_id).await?;
+    match authorize_compute(tx, &live).await {
+        Ok(()) => Ok(true),
+        Err(error)
+            if matches!(
+                error.code,
+                "PERMISSION_DENIED" | "COMPUTE_NO_LONGER_AUTHORIZED"
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 async fn authorization_for_lease(
     tx: &mut Transaction<'_, Postgres>,
     s: &Current,

@@ -1683,3 +1683,6 @@ async fn instance_delete_event_head_wait_cannot_commit_after_worker_lease_expiry
 
 #[path = "file_transfer_termination_tests.rs"]
 mod file_transfer_tests;
+
+#[path = "restart_termination_tests.rs"]
+mod restart_tests;
