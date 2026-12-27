@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Accounts } from "./Accounts.tsx";
 import { AutomationInbox } from "./AutomationInbox.tsx";
 import { ResourceAccounting } from "./ResourceAccounting.tsx";
+import { ProjectIdleForm, InstanceIdleForm } from "./IdlePolicy.tsx";
+import { projectPolicy, instancePolicy } from "./idle-policy.ts";
 import {
   notificationAckId,
   notificationEtag,
@@ -44,6 +46,13 @@ import type { AutomationContract } from "./automation.ts";
 import { runtimeMetrics, runtimeMetricUnits } from "./runtime-metrics.ts";
 type Instance = Schema["Instance"];
 function errorText(error: unknown) {
+  if (error instanceof ApiFailure && error.code === "IDLE_SNAPSHOT_MISMATCH")
+    return "IDLE_SNAPSHOT_MISMATCH · 策略快照与实例详情不一致，请刷新详情后重新核对。";
+  if (error instanceof ApiFailure && error.code === "VERSION_MISMATCH")
+    return (
+      "VERSION_MISMATCH · 版本已变更，请核对最新状态后再提交。" +
+      (error.requestId ? ` · 请求 ${error.requestId}` : "")
+    );
   return error instanceof ApiFailure
     ? `${error.code}${error.requestId ? ` · 请求 ${error.requestId}` : ""}`
     : "请求未完成，请检查连接后重试";
@@ -243,7 +252,7 @@ export interface Context {
     path: string,
     body: unknown,
     etag: string | null,
-    method?: "POST" | "PATCH" | "DELETE",
+    method?: Intent["method"],
     validateReceipt?: ReceiptValidator<T>,
   ) => Promise<T>;
 }
@@ -381,7 +390,7 @@ export function App() {
     path: string,
     body: unknown,
     etag: string | null,
-    method: "POST" | "PATCH" | "DELETE" = "POST",
+    method: Intent["method"] = "POST",
     validateReceipt?: ReceiptValidator<T>,
   ): Promise<T> {
     if (!session || busy) throw new ApiFailure("REQUEST_ALREADY_PENDING");
@@ -523,7 +532,7 @@ export function App() {
           onSubmit={(e) => {
             e.preventDefault();
             if (UUID.test(projectDraft)) {
-              setProject(projectDraft);
+              setProject(projectDraft.toLowerCase());
               setSelected(null);
               setNotice("");
               setMutationError(null);
@@ -597,6 +606,12 @@ export function App() {
                     </p>
                   </div>
                 </div>
+                <ProjectIdle
+                  key={`${session.tenant_id}:${session.principal_id}:${session.csrf_token}:${project}`}
+                  context={context}
+                  project={project}
+                  revision={revision}
+                />
                 <Remote state={list}>
                   {list.data && (
                     <>
@@ -617,6 +632,7 @@ export function App() {
                 </Remote>
                 {caps.data && (
                   <CreateInstance
+                    key={`${session.tenant_id}:${session.principal_id}:${session.csrf_token}:${project}`}
                     context={context}
                     project={project}
                     caps={caps.data}
@@ -781,6 +797,93 @@ function InstanceNext({
     </>
   );
 }
+function ProjectIdle({
+  context,
+  project,
+  revision,
+}: {
+  context: Context;
+  project: string;
+  revision: number;
+}) {
+  const [open, setOpen] = useState(false);
+  const state = useRemote(`${open}:${revision}`, async (signal) => {
+    if (!open) return null;
+    const result = await context.api.client.GET(
+      "/v1/projects/{id}/idle-policy",
+      {
+        params: { header: headers(context.session), path: { id: project } },
+        signal,
+      },
+    );
+    return projectPolicy(
+      unwrap(result),
+      project,
+      result.response.headers.get("etag"),
+    );
+  });
+  return (
+    <section className="card compact">
+      <button aria-expanded={open} onClick={() => setOpen(!open)}>
+        项目闲置策略
+      </button>
+      {open && (
+        <Remote state={state}>
+          {state.data && (
+            <ProjectIdleForm
+              key={revision}
+              policy={state.data}
+              context={context}
+            />
+          )}
+        </Remote>
+      )}
+    </section>
+  );
+}
+function InstanceIdle({
+  context,
+  id,
+  instance,
+  project,
+}: {
+  context: Context;
+  id: string;
+  instance: Instance;
+  project: string;
+}) {
+  const state = useRemote(id, async (signal) => {
+    if (
+      instance.id !== id ||
+      instance.project_id !== project ||
+      instance.tenant_id !== context.session.tenant_id
+    )
+      throw new ApiFailure("IDLE_SCOPE_MISMATCH");
+    const result = await context.api.client.GET(
+      "/v1/instances/{id}/idle-policy",
+      {
+        params: { header: headers(context.session), path: { id } },
+        signal,
+      },
+    );
+    return instancePolicy(
+      unwrap(result),
+      instance,
+      result.response.headers.get("x-instance-etag"),
+    );
+  });
+  return (
+    <Remote state={state}>
+      {state.data && (
+        <InstanceIdleForm
+          context={context}
+          instance={instance}
+          policy={state.data}
+        />
+      )}
+    </Remote>
+  );
+}
 function CreateInstance({
   context,
   project,
@@ -809,6 +912,9 @@ function CreateInstance({
           flavor: String(data.get("flavor")),
           workspace: { size_gib: Number(data.get("size")) },
           ttl_seconds: Number(data.get("ttl")),
+          ...(data.has("service")
+            ? { workload_profile: "PERSISTENT_SERVICE" }
+            : {}),
         },
         null,
       );
@@ -873,6 +979,11 @@ function CreateInstance({
               defaultValue={3600}
             />
           </Field>
+          <label className="idle-check wide">
+            <input type="checkbox" name="service" />
+            持续服务 ·
+            创建后禁止闲置停机，计算租期仍会到期。模板也可强制此限制。
+          </label>
           <div className="wide">
             <p className="muted">
               模板和策略 ID
@@ -1052,6 +1163,7 @@ function InstancePane({
                 ["security", "安全防护"],
                 ["metrics", "监控"],
                 ["resources", "资源账本"],
+                ["idle", "闲置策略"],
                 ["execute", "执行与输出"],
                 ["files", "文件"],
                 ["diagnosis", "健康诊断"],
@@ -1203,6 +1315,15 @@ function InstancePane({
                     instance={detail.data.instance}
                     project={project}
                     revision={revision}
+                  />
+                )}
+                {tab === "idle" && !detail.loading && (
+                  <InstanceIdle
+                    key={revision}
+                    context={context}
+                    id={id}
+                    instance={detail.data.instance}
+                    project={project}
                   />
                 )}
                 {tab === "execute" && (
@@ -4625,6 +4746,19 @@ function Requests({
                       <p>
                         只重放同一个幂等请求，不替换键。若保留期限已过，应联系管理员核对已有资源与操作。
                       </p>
+                      {row.method === "PUT" && (
+                        <>
+                          <p className="mono">
+                            {row.path} · 原版本 {row.etag}
+                          </p>
+                          <Json value={row.body} />
+                          {row.path.split("/")[2] === "instances" && (
+                            <p>
+                              重新发送启用请求可能授权整机停机，来宾内的后台任务也会终止。请核对目标、动作和期限。
+                            </p>
+                          )}
+                        </>
+                      )}
                     </Confirm>
                   ) : null}
                 </td>

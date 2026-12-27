@@ -1,11 +1,12 @@
 import { ApiFailure, ETAG, UUID } from "./api.ts";
+import { validIdlePut, verifyIdleReceipt } from "./idle-policy.ts";
 import type { BrowserApi, Session } from "./api.ts";
 export interface Intent {
   key: string;
   tenantId: string;
   principalId: string;
   path: string;
-  method: "POST" | "PATCH" | "DELETE";
+  method: "POST" | "PATCH" | "DELETE" | "PUT";
   body: unknown;
   /** Present only on sensitive automation creation; the durable body is always null. */
   bodySha256?: string;
@@ -87,7 +88,14 @@ function valid(v: unknown): v is Intent {
     UUID.test(i.principalId) &&
     typeof i.path === "string" &&
     /^\/v1\/[a-z0-9/-]+$/.test(i.path) &&
-    ["POST", "PATCH", "DELETE"].includes(i.method ?? "") &&
+    (i.method === "PUT"
+      ? validIdlePut(
+          i.path,
+          i.etag,
+          i.body,
+          i.state === "ACCEPTED" || i.state === "REJECTED",
+        )
+      : ["POST", "PATCH", "DELETE"].includes(i.method ?? "")) &&
     ["READY", "PENDING", "UNKNOWN", "ACCEPTED", "REJECTED"].includes(
       i.state ?? "",
     ) &&
@@ -236,7 +244,7 @@ export class IntentJournal {
     path: string,
     body: unknown,
     etag: string | null,
-    method: "POST" | "PATCH" | "DELETE" = "POST",
+    method: Intent["method"] = "POST",
   ): Promise<Intent> {
     // Capture ownership before waiting for another tab. Store precisely the JSON
     // that will be sent, rather than retaining a caller's mutable object.
@@ -245,7 +253,9 @@ export class IntentJournal {
       !UUID.test(session.tenant_id) ||
       !UUID.test(session.principal_id) ||
       !/^\/v1\/[a-z0-9/-]+$/.test(path) ||
-      !["POST", "PATCH", "DELETE"].includes(method) ||
+      (method === "PUT"
+        ? !validIdlePut(path, etag, snapshot)
+        : !["POST", "PATCH", "DELETE"].includes(method)) ||
       (method === "DELETE" && GRANT_ITEM.test(path) && snapshot !== null) ||
       (etag !== null && !ETAG.test(etag))
     )
@@ -365,6 +375,8 @@ export class IntentJournal {
         );
         data = result.data;
         received = true;
+        if (row.method === "PUT")
+          verifyIdleReceipt(row.path, row.etag!, row.body, result);
         validateReceipt?.(data, result);
       } catch (error) {
         row.state =

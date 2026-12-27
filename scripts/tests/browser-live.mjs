@@ -183,6 +183,48 @@ try {
   stage = 'instance_details_observed_state';
   await page.locator('.instance-pane .summary-grid').getByText('实际状态', { exact: true }).waitFor();
   await screenshotEvidence.capture('instance_details', page);
+  stage = 'project_idle_default';
+  // The fixture has already created this instance. A subsequent project
+  // change must not grant stop authority or rewrite the creation snapshot.
+  const idleWrite = async (path, label, body, etag, nextVersion, header) => {
+    const [response] = await Promise.all([
+      page.waitForResponse((r) => r.url() === config.origin + path && r.request().method() === 'PUT'),
+      page.getByRole('button', { name: label, exact: true }).click(),
+    ]);
+    assert.equal(response.status(), 200);
+    const request = response.request();
+    assert.deepEqual(request.postDataJSON(), body);
+    assert.equal(request.headers()['if-match'], etag);
+    assert.equal(request.headers()['x-tenant-id'], config.tenant);
+    assert(request.headers()['x-csrf-token']);
+    assert.match(request.headers()['idempotency-key'], /^[a-f0-9-]{36}$/);
+    assert.equal(response.headers()[header], nextVersion);
+  };
+  const toggle = page.getByRole('button', { name: '项目闲置策略', exact: true });
+  await toggle.click();
+  await page.getByText('当前默认值 · 已关闭', { exact: true }).waitFor();
+  await page.getByLabel('为新实例记录闲置时长').check();
+  await page.getByLabel('项目默认时长（秒）').fill('60');
+  await idleWrite(`/v1/projects/${config.project}/idle-policy`, '保存项目默认值',
+    { mode: 'STOP_AFTER_PLATFORM_IDLE', timeout_seconds: 60 }, '"1"', '"2"', 'etag');
+  await page.getByText('当前默认值 · 60 秒', { exact: true }).waitFor();
+  await toggle.click();
+  stage = 'instance_idle_snapshot';
+  await page.getByRole('tab', { name: '闲置策略', exact: true }).click();
+  const idle = page.getByRole('tabpanel');
+  await idle.getByText('任务 · 已关闭 · 项目版本 1', { exact: true }).waitFor();
+  await idle.getByText('尚未授权', { exact: true }).waitFor();
+  assert.equal(await idle.locator('option[value^="ENABLE"]').count(), 0);
+  // The real VM is still queued. Only non-activation operations are safe.
+  for (const [action, version, label] of [['EXEMPT', 1, '已豁免'], ['REVOKE', 2, '已撤销']]) {
+    stage = 'instance_idle_' + action;
+    await idle.getByLabel('变更方式').selectOption(action);
+    await idleWrite(`/v1/instances/${config.instance}/idle-policy`, '提交实例策略',
+      { action }, `"${version}"`, `"${version + 1}"`, 'x-instance-etag');
+    await idle.getByText(label, { exact: true }).waitFor();
+    await idle.getByText('本次运行无有效授权', { exact: true }).waitFor();
+  }
+  process.stderr.write('VERIFIED idle policy: project change, frozen queued instance, exemption and revocation via BFF\n');
   stage = 'account_management';
   const accountAccepted = await accountConsole(page, config, async (sent, expected) => {
     receipt(sent);

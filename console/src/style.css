@@ -379,6 +379,18 @@ tbody tr:hover {
 .wide {
   grid-column: 1/-1;
 }
+.idle-check {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  cursor: pointer;
+}
+.idle-check input {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  accent-color: var(--accent);
+}
 .check {
   display: flex;
   align-items: center;
@@ -661,5 +673,61 @@ footer {
     scroll-behavior: auto !important;
     animation: none !important;
     transition: none !important;
+  }
+}
+
+.idle-panel {
+  overflow-wrap: anywhere;
+}
+.idle-panel h3,
+.idle-action p {
+  margin: 0;
+}
+.idle-facts,
+.idle-times {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr));
+  gap: 12px;
+  margin: 18px 0;
+}
+.idle-facts > div {
+  display: grid;
+  align-content: start;
+  gap: 4px;
+  padding: 16px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: #f8fafb;
+}
+.idle-facts small,
+.idle-times dt {
+  color: var(--muted);
+  font-size: 12px;
+}
+.idle-facts strong {
+  color: var(--accent);
+}
+.idle-times dd {
+  font-variant-numeric: tabular-nums;
+}
+.idle-action {
+  display: grid;
+  gap: 12px;
+  justify-items: start;
+}
+.idle-action .form-grid {
+  margin: 0;
+  width: 100%;
+}
+.idle-panel > .form-grid {
+  border-top: 1px solid var(--line);
+  padding-top: 18px;
+}
+@media (max-width: 720px) {
+  .idle-times {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .idle-times dd {
+    font-size: 13px;
   }
 }

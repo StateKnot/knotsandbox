@@ -9,6 +9,7 @@ export default defineConfig({
     "backup-capability.spec.ts",
     "runtime-metrics.spec.ts",
     "resource-accounting.spec.ts",
+    "idle-policy.spec.ts",
   ],
   fullyParallel: false,
   workers: 1,

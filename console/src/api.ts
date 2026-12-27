@@ -463,7 +463,13 @@ export class BrowserApi {
     method = "GET",
     body?: unknown,
     headers?: HeadersInit,
-  ): Promise<{ data: T; etag: string | null; requestId: string | null }> {
+  ): Promise<{
+    data: T;
+    status: number;
+    instanceEtag: string | null;
+    etag: string | null;
+    requestId: string | null;
+  }> {
     const h = new Headers(headers);
     if (body !== undefined) h.set("content-type", "application/json");
     const encoded = body === undefined ? undefined : JSON.stringify(body);
@@ -482,6 +488,8 @@ export class BrowserApi {
     if (!response.ok) throw problem(response, value);
     return {
       data: value as T,
+      status: response.status,
+      instanceEtag: response.headers.get("x-instance-etag"),
       etag: response.headers.get("etag"),
       requestId: response.headers.get("x-request-id"),
     };
