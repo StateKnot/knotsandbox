@@ -82,8 +82,8 @@ def owned_postgres(evidence_dir: Path, identity_env_file: Path | None = None):
         expected = [{"version": int(path.name.split("_", 1)[0]), "success": True,
                      "sha384": hashlib.sha384(path.read_bytes()).hexdigest()}
                     for path in sorted((ROOT / "migrations").glob("*.sql"))]
-        if [entry["version"] for entry in expected] != [*range(1, 38), *range(39, 55)]:
-            raise RuntimeError("chain fixture requires exact formal migrations 1..37+39..54")
+        if [entry["version"] for entry in expected] != [*range(1, 38), *range(39, 56)]:
+            raise RuntimeError("chain fixture requires exact formal migrations 1..37+39..55")
         image = fixture.approved_image()
         receipt["postgresImage"] = image
         docker, environment = fixture.local_docker()
@@ -164,7 +164,7 @@ def owned_postgres(evidence_dir: Path, identity_env_file: Path | None = None):
                 ledger = json.loads(invoke(command, env=owner_env, text=(
                     "SELECT coalesce(jsonb_agg(jsonb_build_object('version',version,'success',success,"
                     "'sha384',encode(substring(checksum FOR 49),'hex')) ORDER BY version),'[]'::jsonb) "
-                    "FROM (SELECT version,success,checksum FROM _sqlx_migrations ORDER BY version LIMIT 54) bounded;")))
+                    "FROM (SELECT version,success,checksum FROM _sqlx_migrations ORDER BY version LIMIT 55) bounded;")))
                 receipt["schemaLedger"] = ledger
                 receipt["migrationLedgerMatchesSources"] = ledger == expected
                 if ledger != expected:

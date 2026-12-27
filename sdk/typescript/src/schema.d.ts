@@ -2903,8 +2903,11 @@ export interface components {
         CreateProjectGrant: {
             /** Format: uuid */
             principal_id: string;
-            /** @enum {string} */
-            action: "instances:create" | "instances:read" | "instances:start" | "instances:stop" | "instances:restart" | "instances:renew" | "instances:delete" | "instances:hard_stop" | "workspaces:read" | "workspaces:manage_retention" | "workspaces:delete" | "operations:read" | "events:read" | "audit:read" | "capabilities:read" | "executions:create" | "executions:read" | "executions:cancel" | "executions:output:read" | "files:read" | "files:write" | "automations:read" | "automations:write" | "diagnoses:create" | "diagnoses:read" | "backups:create" | "backups:read" | "grants:read" | "grants:write";
+            /**
+             * @description sessions:create delegates only the project permission to request an interactive terminal. Actual use also requires instances:hard_stop and an available terminal_sessions capability. Disconnect or revocation during an active session can stop the entire instance.
+             * @enum {string}
+             */
+            action: "instances:create" | "instances:read" | "instances:start" | "instances:stop" | "instances:restart" | "instances:renew" | "instances:delete" | "instances:hard_stop" | "workspaces:read" | "workspaces:manage_retention" | "workspaces:delete" | "operations:read" | "events:read" | "audit:read" | "capabilities:read" | "executions:create" | "executions:read" | "executions:cancel" | "executions:output:read" | "sessions:create" | "files:read" | "files:write" | "automations:read" | "automations:write" | "diagnoses:create" | "diagnoses:read" | "backups:create" | "backups:read" | "grants:read" | "grants:write";
             /**
              * Format: date-time
              * @description Required: null explicitly requests no expiry. Enabled grants cannot exceed either the current grants:write or delegated-action authority expiry; a bounded caller cannot request null.

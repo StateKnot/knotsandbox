@@ -202,6 +202,13 @@ and cannot create wildcard or tenant-wide grants; see [grant management](grants.
 Persisted execution output additionally requires `executions:output:read`; this is
 separate from metadata access and is not granted automatically.
 
+Starting with migration 0055, a project administrator who needs to delegate
+interactive terminal access needs `grants:write` and `sessions:create` on that
+project. Adding this action does not give anyone `instances:hard_stop`.
+Keep the latter separate because it can stop an entire instance. See the
+[terminal authorization requirements](grants.md#interactive-terminal-access)
+before provisioning either action.
+
 File transfer access requires explicit `files:read` for downloads or `files:write`
 for uploads. Metadata permissions do not imply either action. Bootstrap accepts
 both permissions, and the project grant API applies the same scope and expiry

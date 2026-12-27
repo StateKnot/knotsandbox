@@ -982,6 +982,12 @@ async fn run_console(mode: ConsoleMode) -> anyhow::Result<()> {
             sqlx::query("INSERT INTO grants(tenant_id,project_id,principal_id,action) VALUES($1,$2,$3,$4)")
                 .bind(fixture.actor.tenant_id).bind(project).bind(principal).bind(action).execute(&mut *tx).await?;
         }
+        if manual.is_none() {
+            // Only this isolated browser test delegates a short-lived terminal
+            // grant. Keep the manual demonstration's permissions unchanged.
+            sqlx::query("INSERT INTO grants(tenant_id,project_id,principal_id,action) VALUES($1,$2,$3,'sessions:create')")
+                .bind(fixture.actor.tenant_id).bind(fixture.request.project_id).bind(principal).execute(&mut *tx).await?;
+        }
         if manual.is_some() {
             sqlx::query("INSERT INTO grants(tenant_id,project_id,principal_id,action) VALUES($1,$2,$3,'audit:read')")
                 .bind(fixture.actor.tenant_id).bind(fixture.request.project_id).bind(principal).execute(&mut *tx).await?;
@@ -1078,10 +1084,18 @@ async fn run_console(mode: ConsoleMode) -> anyhow::Result<()> {
         let mut tx = fixture.owner_transaction().await?;
         let counts:(i64,i64,i64,i64,i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM management_receipts WHERE tenant_id=$1 AND action='service_clients:create'),(SELECT count(*) FROM audit_events WHERE tenant_id=$1 AND action='service_clients:create'),(SELECT count(*) FROM management_receipts WHERE tenant_id=$1 AND action='service_clients:update'),(SELECT count(*) FROM audit_events WHERE tenant_id=$1 AND action='service_clients:update'),(SELECT count(*) FROM management_receipts WHERE tenant_id=$1 AND action='grants:create'),(SELECT count(*) FROM audit_events WHERE tenant_id=$1 AND action='grants:create')")
             .bind(fixture.actor.tenant_id).fetch_one(&mut *tx).await?;
-        ensure!(counts==(2,2,2,2,1,1),"actual account mutations and ACK replay have one receipt/audit per intent");
+        ensure!(counts==(2,2,2,2,2,2),"actual account mutations and ACK replay have one receipt/audit per intent");
         let revoked:(i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM management_receipts WHERE tenant_id=$1 AND action='grants:revoke'),(SELECT count(*) FROM audit_events WHERE tenant_id=$1 AND action='grants:revoke')")
             .bind(fixture.actor.tenant_id).fetch_one(&mut *tx).await?;
-        ensure!(revoked==(1,1),"real bodyless grant revocation commits exactly once");
+        ensure!(revoked==(2,2),"each real bodyless grant revocation commits exactly once");
+        let receipts:bool=sqlx::query_scalar("SELECT count(*)=4 AND count(DISTINCT (a.action,g.action))=4
+            FROM audit_events a JOIN grants g ON g.tenant_id=a.tenant_id AND g.id=a.resource_id
+            WHERE a.tenant_id=$1 AND a.project_id=$2 AND a.actor_principal_id=$3
+              AND g.action IN ('instances:read','sessions:create') AND g.revoked_at IS NOT NULL AND NOT g.enabled
+              AND a.action IN ('grants:create','grants:revoke') AND a.outcome='SUCCEEDED'")
+            .bind(fixture.actor.tenant_id).bind(fixture.request.project_id).bind(principal).fetch_one(&mut *tx).await?;
+        ensure!(receipts,"read and terminal grants each have one audited creation and revocation");
+        eprintln!("VERIFIED browser delegated and revoked bounded sessions:create independently of instances:read");
         let updated:(i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM management_receipts WHERE tenant_id=$1 AND action='grants:update'),(SELECT count(*) FROM audit_events WHERE tenant_id=$1 AND action='grants:update')")
             .bind(fixture.actor.tenant_id).fetch_one(&mut *tx).await?;
         ensure!(updated==(2,2),"project grant disable and restore each commit once");

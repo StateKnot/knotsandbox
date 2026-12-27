@@ -2,6 +2,7 @@ use super::*;
 use sandbox_platform::{
     auth::{ScopeProfile, VerifiedIdentity},
     db::Actor,
+    grants::{CreateGrant, ProjectGrant},
     terminal_ledger::TerminalLease,
     terminal_transport::TerminalAttempt,
 };
@@ -9,6 +10,8 @@ use sandbox_platform::{
 struct Session {
     runtime: ConnectRuntime,
     actor: Actor,
+    manager: Actor,
+    grant: ProjectGrant,
     lease: TerminalLease,
     attempt: TerminalAttempt,
     request: AdmissionRequest,
@@ -31,10 +34,7 @@ impl Session {
             scopes: vec!["sessions:create".into(), "instances:hard_stop".into()],
             expires_at: chrono::Utc::now().timestamp() + 120,
         });
-        let mut tx = f.owner_transaction().await?;
-        sqlx::query("INSERT INTO grants(tenant_id,project_id,principal_id,action) VALUES($1,$2,$3,'sessions:create')")
-        .bind(actor.tenant_id).bind(runtime.instance.project_id).bind(actor.principal_id).execute(&mut *tx).await?;
-        tx.commit().await?;
+        let (manager, grant) = delegate_terminal(&runtime).await?;
         let instance = &runtime.instance;
         let ticket = f
             .database
@@ -61,11 +61,67 @@ impl Session {
         Ok(Self {
             runtime,
             actor,
+            manager,
+            grant,
             lease,
             attempt,
             request,
         })
     }
+}
+
+// Only the manager's initial authority comes from the owner. The terminal
+// service must pass the same delegation checks as an API caller.
+async fn delegate_terminal(runtime: &ConnectRuntime) -> anyhow::Result<(Actor, ProjectGrant)> {
+    let f = &runtime.f;
+    let tenant = f.actor.tenant_id;
+    let project = runtime.instance.project_id;
+    let id = Uuid::new_v4();
+    let mut tx = f.owner_transaction().await?;
+    sqlx::query(
+        "INSERT INTO principals(id,kind,display_name) VALUES($1,'USER','Terminal manager')",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("INSERT INTO principal_identities(principal_id,issuer,subject) VALUES($1,'https://issuer.example.test',$2)")
+        .bind(id).bind(id.to_string()).execute(&mut *tx).await?;
+    for action in ["grants:write", "sessions:create"] {
+        sqlx::query(
+            "INSERT INTO grants(tenant_id,project_id,principal_id,action) VALUES($1,$2,$3,$4)",
+        )
+        .bind(tenant)
+        .bind(project)
+        .bind(id)
+        .bind(action)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    let manager = Actor {
+        tenant_id: tenant,
+        principal_id: id,
+        request_id: Uuid::new_v4(),
+        authorization: Some(VerifiedIdentity {
+            issuer: "https://issuer.example.test".into(),
+            subject: id.to_string(),
+            client_id: None,
+            scope_profile: ScopeProfile::ActionScopes,
+            scopes: vec!["grants:write".into(), "sessions:create".into()],
+            expires_at: chrono::Utc::now().timestamp() + 120,
+        }),
+    };
+    let request = CreateGrant {
+        principal_id: f.actor.principal_id,
+        action: "sessions:create".into(),
+        expires_at: Some(chrono::Utc::now() + chrono::Duration::seconds(90)),
+    };
+    let granted = f
+        .database
+        .create_project_grant(&manager, project, &request, "grant-terminal")
+        .await
+        .map_err(api_failure)?;
+    Ok((manager, granted.body.resource))
 }
 
 #[tokio::test]
@@ -322,6 +378,16 @@ async fn revocation_while_recording_exit_rolls_back_the_release() -> anyhow::Res
 #[tokio::test]
 #[ignore = "requires PostgreSQL, admission role and two loopback WebSockets"]
 async fn live_supervisor_closes_both_sockets_when_grant_changes() -> anyhow::Result<()> {
+    check_live_revocation(false).await
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL, admission role and two loopback WebSockets"]
+async fn managed_terminal_revocation_interrupts_the_active_relay() -> anyhow::Result<()> {
+    check_live_revocation(true).await
+}
+
+async fn check_live_revocation(revoke_session: bool) -> anyhow::Result<()> {
     use futures_util::StreamExt;
     let _serial = support::serial().await;
     let s = Box::pin(Session::new()).await?;
@@ -340,9 +406,25 @@ async fn live_supervisor_closes_both_sockets_when_grant_changes() -> anyhow::Res
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        sqlx::query("UPDATE grants SET enabled=false WHERE principal_id=$1 AND action='instances:hard_stop'")
+        if revoke_session {
+            tx.commit().await?;
+            let revoked = f
+                .database
+                .revoke_project_grant(
+                    &s.manager,
+                    s.runtime.instance.project_id,
+                    s.grant.id,
+                    "revoke-terminal",
+                    s.grant.version,
+                )
+                .await
+                .map_err(api_failure)?;
+            assert!(revoked.body.resource.revoked_at.is_some());
+        } else {
+            sqlx::query("UPDATE grants SET enabled=false WHERE principal_id=$1 AND action='instances:hard_stop'")
             .bind(s.actor.principal_id).execute(&mut *tx).await?;
-        tx.commit().await?;
+            tx.commit().await?;
+        }
         Ok::<_, anyhow::Error>(())
     };
     tokio::time::timeout(Duration::from_secs(8), async {

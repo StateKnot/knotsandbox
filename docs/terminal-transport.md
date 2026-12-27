@@ -4,7 +4,9 @@
 
 ## 会话与回收
 
-顺序应用迁移 0053、0054，并同步应用 `scripts/sql/` 下的 `roles.sql`、`admission-role.sql`、`worker-role.sql` 和 `termination-role.sql`。升级前应暂停派发并排空旧版本 Worker，确认新版本的租户策略、角色授权与回收测试通过后再启用内部调用。迁移不创建用户授权。正式管理接口尚未开放 `sessions:create` 的委派。
+顺序应用迁移 0053 至 0055，并同步应用 `scripts/sql/` 下的 `roles.sql`、`admission-role.sql`、`worker-role.sql` 和 `termination-role.sql`。升级前应暂停派发并排空旧版本 Worker，确认新版本的租户策略、角色授权与回收测试通过后再启用内部调用。迁移不创建用户授权，现有项目通配授权仍然匹配新动作。
+
+管理员可通过[项目授权 API](grants.md#interactive-terminal-access)或控制台的「账户与授权」为已登记的主体创建、停用、恢复或撤销 `sessions:create`。此操作不附带 `instances:hard_stop`。两种权限须分别审核，授权版本变化后旧票据或活动会话不能恢复使用。调用方仍需检查 `terminal_sessions` 能力。
 
 1. 已认证的调用方通过 `Database::issue_terminal_ticket` 申请票据，须具备项目的 `sessions:create` 与 `instances:hard_stop`。请求时长为 1 至 3600 秒，且须完全落在身份、授权及计算租约有效期内。票据最长 30 秒可兑换。只在签发响应中返回一次随机凭证，库内只存摘要。签发不占用活动槽。
 2. `redeem_terminal_ticket` 同时验证凭证、已认证身份、授权版本、实例版本和本次启动身份。工作区和实例加锁后，同一事务内消费凭证、占用排他槽、写事件和审计。提交后 `TerminalLease::take_attempt` 仅返回一次传输参数。响应丢失时不能重发派发请求。
@@ -41,4 +43,4 @@ python3 -B /pty-test.py /usr/local/bin/sandbox-runner
 /test-terminal --include-ignored --nocapture
 ```
 
-测试通过两个真实回环 WebSocket 和 Linux 伪终端验证收发。Kubernetes API 和 kubelet 由协议测试端代替。账本用 `scripts/test-local-acceptance.py` 中的 `terminal_ledger` 组独立验证。同一脚本的 `admission` 组通过独立数据库角色和回环连接覆盖并发准入、授权变化、退出与断线。生产开放仍需完成授权管理、正式 API、客户端和真实集群验证。
+测试通过两个真实回环 WebSocket 和 Linux 伪终端验证收发。Kubernetes API 和 kubelet 由协议测试端代替。账本用 `scripts/test-local-acceptance.py` 中的 `terminal_ledger` 组独立验证。`grants` 组覆盖签名 API 和实际 Node SDK，`admission` 组通过独立数据库角色和回环连接覆盖并发准入、管理撤权、退出与断线。生产开放仍需完成终端连接 API、客户端和真实集群验证。

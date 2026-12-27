@@ -53,3 +53,30 @@ Tenant membership disable is local: it blocks old JWTs, old receipts and new
 execution dispatch in that tenant without disabling the global principal or the
 same identity in another tenant. Already accepted SYSTEM safety cleanup remains
 available.
+
+## Interactive terminal access
+
+Apply migration 0055 before deploying a client or server that manages
+`sessions:create`. It adds the action to the existing project grant function.
+It inserts no grants and changes no role memberships. Existing wildcard grants
+still match project actions. During rollback, disable or revoke outstanding
+terminal grants with the compatible API before reverting that API.
+
+Use the [TypeScript grant example](../sdk/typescript/README.md#terminal-grants)
+or the console's **账户与授权** page. Select the target project, verify the
+registered principal ID, choose `sessions:create` and set a short expiry.
+The manager needs `grants:write` and `sessions:create` for that project.
+With action-scoped access tokens both scopes are required to create or re-enable
+the grant. A token cannot extend the manager's database permissions.
+
+Before allowing a connection, check `terminal_sessions` in the capability
+response. It remains false in this release. An authorized terminal also needs
+the independent `instances:hard_stop` permission and both action scopes in
+action-scoped mode. A disconnect or loss of either permission can trigger a
+whole-instance stop, including other processes. Grant those permissions only on
+instances whose project allows that policy.
+
+Disabling, revoking or changing the grant version invalidates the original
+session authority. The supervisor rechecks it on heartbeat and settlement.
+Restoring a grant does not restore an old ticket. A disconnected session holds
+the activity slot pending trusted cleanup. See [terminal transport](terminal-transport.md).

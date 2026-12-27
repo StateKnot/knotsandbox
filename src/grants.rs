@@ -40,6 +40,7 @@ pub const PROJECT_ACTIONS: &[&str] = &[
     "executions:read",
     "executions:cancel",
     "executions:output:read",
+    "sessions:create",
     "files:read",
     "files:write",
     "automations:read",

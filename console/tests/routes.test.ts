@@ -107,6 +107,10 @@ test("offered project actions are delegable under the latest formal SQL contract
     (value) => value[1]!,
   );
   assert.ok(offered.length >= 20);
+  assert.ok(
+    offered.includes("sessions:create"),
+    "terminal grants are manageable",
+  );
   for (const action of offered)
     assert.ok(allowed.includes(action), `formal SQL cannot delegate ${action}`);
 });

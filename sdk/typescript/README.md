@@ -344,3 +344,35 @@ returns the original receipt. Fetch the latest state before the next change.
 - A workspace in `DELETING` has an immutable intent. Follow `active_operation_id`. Loss of authority before cloud dispatch blocks further destruction and retains the storage charge. Escalate a blocked intent for operator review. Never infer successful cleanup from a deadline, a stored expiry or an accepted request.
 
 For upgrades, apply migration 0052 and reapply the API and volume-deleter role scripts before starting the updated services. The volume deleter polls for due work. No existing deadline grants deletion rights.
+
+## Terminal grants
+
+Migration 0055 adds `sessions:create` to the project grant API. The application
+must first resolve a registered service principal in the intended tenant.
+Persist the intent, including the expiry and idempotency key, before sending it.
+
+```ts
+const result = await client.POST("/v1/projects/{id}/grants", {
+  params: {
+    path: { id: projectId },
+    header: { "X-Tenant-ID": tenantId, "Idempotency-Key": intent.key },
+  },
+  body: {
+    principal_id: intent.principalId,
+    action: "sessions:create",
+    expires_at: intent.expiresAt,
+  },
+});
+if (!result.data) throw new Error("Check grant status before retrying");
+const grantId = result.data.resource.id;
+```
+
+Read the current grant before updating or revoking it. Send its strong ETag
+as `If-Match` with a fresh idempotency key for each new intent. On an uncertain
+outcome, reuse the original key and parameters. Read again after a replay to
+obtain the current version. The receipt describes the original mutation.
+
+This grant does not include `instances:hard_stop` or open a connection.
+The `terminal_sessions` capability stays disabled pending the public terminal
+transport. See [project grants](../../docs/grants.md#interactive-terminal-access)
+for scope, expiry and whole-instance stop implications.

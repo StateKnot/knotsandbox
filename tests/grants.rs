@@ -13,7 +13,7 @@ use http_body_util::BodyExt;
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use sandbox_platform::{
     api::{AppState, router},
-    auth::{AuthConfig, JwtAuthenticator},
+    auth::{AuthConfig, JwtAuthenticator, ScopeProfile},
     db::Actor,
     grants::{CreateGrant, UpdateGrant},
     history::{CursorSigner, HistoryQuery},
@@ -392,54 +392,8 @@ async fn signed_http_grants_require_etags_and_reject_old_jwt_after_tenant_disabl
 -> anyhow::Result<()> {
     let _serial = support::serial().await;
     let data = GrantFixture::new(None).await?;
-    let jwk: Value = serde_json::from_str(include_str!("fixtures/auth/jwk-a.json"))?;
-    let kid = jwk["kid"].as_str().context("No kid")?.to_owned();
-    let keys = json!({"keys":[jwk]});
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let address = listener.local_addr()?;
-    let server = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            Router::new().route(
-                "/jwks",
-                get(move || {
-                    let keys = keys.clone();
-                    async move { axum::Json(keys) }
-                }),
-            ),
-        )
-        .await
-    });
-    data.fixture.bind_client_id("grants-test").await?;
-    let auth = JwtAuthenticator::new(AuthConfig {
-        scope_profile: Default::default(),
-        issuer: "https://issuer.example.test".into(),
-        audience: "sandbox-api".into(),
-        jwks_url: format!("http://{address}/jwks"),
-        required_scopes: vec!["sandbox:access".into()],
-        jwks_ttl_seconds: 300,
-        clock_skew_seconds: 0,
-        allow_loopback_http: true,
-        max_token_lifetime_seconds: 300,
-    })?;
-    let mut header = Header::new(Algorithm::RS256);
-    header.typ = Some("at+jwt".into());
-    header.kid = Some(kid);
-    let now = Utc::now().timestamp();
-    let token = encode(
-        &header,
-        &json!({"iss":"https://issuer.example.test","sub":data.fixture.actor.principal_id.to_string(),"aud":"sandbox-api","client_id":"grants-test","jti":Uuid::new_v4().to_string(),"iat":now,"exp":now+300,"scope":"sandbox:access"}),
-        &EncodingKey::from_rsa_der(include_bytes!("fixtures/auth/rsa-a.der")),
-    )?;
-    let app = router(Arc::new(AppState {
-        output_reader: None,
-        metrics: None,
-        database: data.fixture.database.clone(),
-        auth,
-        cursor_signer: CursorSigner::from_json(include_str!("fixtures/history/cursor-keys.json"))?,
-        default_ttl_seconds: 300,
-        max_ttl_seconds: 86400,
-    }));
+    let (app, header, server) = grant_router(&data, ScopeProfile::GenericAccess).await?;
+    let token = grant_token(&data, &header, "sandbox:access")?;
     let path = format!("/v1/projects/{}/grants", data.project);
     let request = |method: &str,
                    path: &str,
@@ -535,7 +489,12 @@ async fn signed_http_grants_require_etags_and_reject_old_jwt_after_tenant_disabl
     // Exercise the public grant path: fixtures must not bypass the
     // supported-action check by provisioning only direct owner grants.
     let grant_ceiling = Utc::now() + Duration::hours(1);
-    for action in ["files:read", "files:write", "workspaces:manage_retention"] {
+    for action in [
+        "files:read",
+        "files:write",
+        "workspaces:manage_retention",
+        "sessions:create",
+    ] {
         let denied = app
             .clone()
             .oneshot(request(
@@ -602,4 +561,144 @@ async fn signed_http_grants_require_etags_and_reject_old_jwt_after_tenant_disabl
     assert_eq!(denied.status(), StatusCode::NOT_FOUND);
     server.abort();
     Ok(())
+}
+
+async fn grant_router(
+    data: &GrantFixture,
+    scope_profile: ScopeProfile,
+) -> anyhow::Result<(Router, Header, tokio::task::JoinHandle<std::io::Result<()>>)> {
+    let jwk: Value = serde_json::from_str(include_str!("fixtures/auth/jwk-a.json"))?;
+    let kid = jwk["kid"].as_str().context("No kid")?.to_owned();
+    let keys = json!({"keys":[jwk]});
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            Router::new().route(
+                "/jwks",
+                get(move || {
+                    let keys = keys.clone();
+                    async move { axum::Json(keys) }
+                }),
+            ),
+        )
+        .await
+    });
+    data.fixture.bind_client_id("grants-test").await?;
+    let auth = JwtAuthenticator::new(AuthConfig {
+        scope_profile,
+        issuer: "https://issuer.example.test".into(),
+        audience: "sandbox-api".into(),
+        jwks_url: format!("http://{address}/jwks"),
+        required_scopes: vec!["sandbox:access".into()],
+        jwks_ttl_seconds: 300,
+        clock_skew_seconds: 0,
+        allow_loopback_http: true,
+        max_token_lifetime_seconds: 300,
+    })?;
+    let mut header = Header::new(Algorithm::RS256);
+    header.typ = Some("at+jwt".into());
+    header.kid = Some(kid);
+    let app = router(Arc::new(AppState {
+        output_reader: None,
+        metrics: None,
+        database: data.fixture.database.clone(),
+        auth,
+        cursor_signer: CursorSigner::from_json(include_str!("fixtures/history/cursor-keys.json"))?,
+        default_ttl_seconds: 300,
+        max_ttl_seconds: 86400,
+    }));
+    Ok((app, header, server))
+}
+
+fn grant_token(data: &GrantFixture, header: &Header, scope: &str) -> anyhow::Result<String> {
+    let now = Utc::now().timestamp();
+    Ok(encode(
+        header,
+        &json!({"iss":"https://issuer.example.test","sub":data.fixture.actor.principal_id.to_string(),"aud":"sandbox-api","client_id":"grants-test","jti":Uuid::new_v4().to_string(),"iat":now,"exp":now+300,"scope":scope}),
+        &EncodingKey::from_rsa_der(include_bytes!("fixtures/auth/rsa-a.der")),
+    )?)
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL, built Node SDK and signed loopback HTTP"]
+async fn terminal_grant_sdk_enforces_scopes_project_boundaries_and_versioned_revocation()
+-> anyhow::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let _serial = support::serial().await;
+    let data = GrantFixture::new(None).await?;
+    let sibling = Uuid::new_v4();
+    let tenant = data.fixture.actor.tenant_id;
+    let mut tx = data.fixture.owner_transaction().await?;
+    sqlx::query("INSERT INTO projects(id,tenant_id,name,max_ttl_seconds,runtime_namespace,storage_class) VALUES($1,$2,'Sibling',86400,$3,'integration-storage')")
+        .bind(sibling).bind(tenant).bind(format!("it-{}",sibling.simple())).execute(&mut *tx).await?;
+    for (project, action) in [
+        (data.project, "sessions:create"),
+        (sibling, "grants:write"),
+        (sibling, "grants:read"),
+    ] {
+        sqlx::query(
+            "INSERT INTO grants(tenant_id,project_id,principal_id,action) VALUES($1,$2,$3,$4)",
+        )
+        .bind(tenant)
+        .bind(project)
+        .bind(data.fixture.actor.principal_id)
+        .bind(action)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    let (app, header, keys) = grant_router(&data, ScopeProfile::ActionScopes).await?;
+    let token = grant_token(
+        &data,
+        &header,
+        "sandbox:access grants:read grants:write sessions:create",
+    )?;
+    let restricted = grant_token(&data, &header, "sandbox:access grants:read grants:write")?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let origin = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let input = json!({"baseUrl":origin,"tenantId":tenant,"token":token,"restricted":restricted,
+       "target":data.target,"project":data.project,"sibling":sibling,"expires":Utc::now()+Duration::minutes(2)});
+    let result = async {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut child = tokio::process::Command::new("node")
+            .arg(root.join("tests/fixtures/terminal-grants.mjs"))
+            .current_dir(root)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut stdin = child.stdin.take().context("private SDK input")?;
+        stdin.write_all(&serde_json::to_vec(&input)?).await?;
+        stdin.shutdown().await?;
+        drop(stdin);
+        let output =
+            tokio::time::timeout(std::time::Duration::from_secs(10), child.wait_with_output())
+                .await??;
+        let signal = std::str::from_utf8(&output.stderr).unwrap_or_default();
+        let diagnostic = if signal.len() < 96
+            && signal.starts_with("GRANT_SDK_FAILED_")
+            && signal
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            signal
+        } else {
+            "GRANT_SDK_FAILED"
+        };
+        anyhow::ensure!(
+            output.status.success() && output.stdout == b"TERMINAL_GRANT_REVOKED_V4",
+            "{diagnostic}"
+        );
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    server.abort();
+    keys.abort();
+    result
 }

@@ -27,6 +27,7 @@ const actions: Schema["CreateProjectGrant"]["action"][] = [
   "executions:read",
   "executions:cancel",
   "executions:output:read",
+  "sessions:create",
   "files:read",
   "files:write",
   "backups:create",
@@ -149,6 +150,7 @@ export function Accounts({
   const [conflict, setConflict] = useState<string | null>(null);
   const [revoke, setRevoke] = useState(false),
     [createPermanent, setCreatePermanent] = useState(false);
+  const [grantAction, setGrantAction] = useState("instances:create");
   const alive = useRef(true);
   useEffect(() => {
     alive.current = true;
@@ -713,13 +715,30 @@ export function Accounts({
             </label>
             <label className="field">
               <span>授权动作</span>
-              <select name="action" aria-label="授权动作">
+              <select
+                name="action"
+                aria-label="授权动作"
+                value={grantAction}
+                onChange={(event) => setGrantAction(event.target.value)}
+                aria-describedby={
+                  grantAction === "sessions:create"
+                    ? "terminal-grant-help"
+                    : undefined
+                }
+              >
                 {actions.map((action) => (
                   <option key={action} value={action}>
                     {action}
                   </option>
                 ))}
               </select>
+              {grantAction === "sessions:create" && (
+                <small id="terminal-grant-help">
+                  此授权仅允许申请交互终端。使用时还需单独授予
+                  instances:hard_stop，
+                  断线或撤权可能触发整机停机。当前版本尚未开放终端连接。
+                </small>
+              )}
             </label>
             <label className="field">
               <span>授权到期时间</span>

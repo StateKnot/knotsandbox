@@ -65,14 +65,14 @@ SUITES = [
     ("action_scope", "sandbox_platform", "action_scope_ceiling_blocks_mutations_streams_and_delegation", ""),
     ("bootstrap_prerequisite", "database", "forced_rls_isolates_rows_and_transaction_context_does_not_leak", ""),
     ("bootstrap", "bootstrap", "", ""),
-    ("grants", "grants", "", ""),
+    ("grants", "grants", "", "terminal_grant_sdk_enforces_scopes_project_boundaries_and_versioned_revocation"),
     ("capabilities", "capabilities", "", "capabilities_report_only_implemented_contract_and_live_project_limits_after_explicit_authorization"),
     ("executions", "executions", "", ""),
     ("file_transfers", "file_transfers", "", ""),
 ]
 # A broader local acceptance caller may supply exact expected counts. The
 # standalone review matrix retains its established selection and resources.
-EXPECTED_COUNTS = {"fresh_database_setup": 1, "output_startup": 1, "resource_accounting": 9, "resource_accounting_http": 9, "timers": 9, "pod_observation": 8, "pod_observation_http": 1, "db_cancellation": 1, "bff_pg": 5, "automation_upgrade": 1, "worker_dispatch": 4, "worker_continuation": 6}
+EXPECTED_COUNTS = {"grants": 5, "fresh_database_setup": 1, "output_startup": 1, "resource_accounting": 9, "resource_accounting_http": 9, "timers": 9, "pod_observation": 8, "pod_observation_http": 1, "db_cancellation": 1, "bff_pg": 5, "automation_upgrade": 1, "worker_dispatch": 4, "worker_continuation": 6}
 
 
 def public_fingerprints():
@@ -191,8 +191,8 @@ def run(args):
             sql.append("CREATE ROLE " + role + " LOGIN NOINHERIT NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE PASSWORD '" + password + "';")
         fixture.invoke(psql, env=psql_env, text="\n".join(sql))
         expected = [{"version": int(path.name.split("_", 1)[0]), "success": True, "checksum": hashlib.sha384(path.read_bytes()).hexdigest()} for path in sorted((ROOT / "migrations").glob("*.sql"))]
-        if [row["version"] for row in expected] != [*range(1, 38), *range(39, 55)]:
-            raise RuntimeError("review requires real formal migrations 1..37+39..54, never 38")
+        if [row["version"] for row in expected] != [*range(1, 38), *range(39, 56)]:
+            raise RuntimeError("review requires real formal migrations 1..37+39..55, never 38")
         for index, (name, target, filter_name, required) in enumerate(SUITES, 1):
             if not re.fullmatch(r"[a-z][a-z0-9_]{0,39}", name):
                 raise RuntimeError("interface suite name invalid")

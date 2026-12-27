@@ -6864,6 +6864,11 @@ components:
         principal_id: *18
         action:
           type: string
+          description: >-
+            sessions:create delegates only the project permission to request an
+            interactive terminal. Actual use also requires instances:hard_stop
+            and an available terminal_sessions capability. Disconnect or
+            revocation during an active session can stop the entire instance.
           enum:
           - instances:create
           - instances:read
@@ -6884,6 +6889,7 @@ components:
           - executions:read
           - executions:cancel
           - executions:output:read
+          - sessions:create
           - files:read
           - files:write
           - automations:read
