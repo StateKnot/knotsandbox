@@ -1,6 +1,17 @@
 # 交互终端传输协议
 
-当前提供 Rust 传输模块和来宾 Runner。公开能力 `terminal_sessions` 保持关闭。测试中的回环路径仅用于协议验收，暂未接入产品 HTTP 路由或生产 CONNECT 准入。
+当前提供 Rust 传输模块、来宾 Runner 和数据库会话账本。公开能力 `terminal_sessions` 保持关闭。测试中的回环路径仅用于协议验收，暂未接入产品 HTTP 路由或生产 CONNECT 准入。
+
+## 会话与回收
+
+迁移 0053 需要同步应用 `scripts/sql/roles.sql`、`worker-role.sql` 和 `termination-role.sql`。升级前应暂停派发并排空旧版本 Worker，确认新版本的租户策略、角色授权与回收测试通过后再启用内部调用。迁移不创建用户授权。正式管理接口尚未开放 `sessions:create` 的委派。
+
+1. 已认证的调用方通过 `Database::issue_terminal_ticket` 申请票据，须具备项目的 `sessions:create` 与 `instances:hard_stop`。请求时长为 1 至 3600 秒，且须完全落在身份、授权及计算租约有效期内。票据最长 30 秒可兑换。只在签发响应中返回一次随机凭证，库内只存摘要。签发不占用活动槽。
+2. `redeem_terminal_ticket` 同时验证凭证、已认证身份、授权版本、实例版本和本次启动身份。工作区和实例加锁后，同一事务内消费凭证、占用排他槽、写事件和审计。提交后 `TerminalLease::take_attempt` 仅返回一次传输参数。响应丢失时不能重发派发请求。
+3. 监督器在连接前及连接期间调用 `heartbeat_terminal`。建议每 5 秒复查，必须在前一次返回的截止时间前完成。失去授权、心跳失败或超时立即取消传输，调用 `interrupt_terminal`。该操作只通知定时器，重复调用不会再次生成断线事件。监督器失联时，最近一次成功心跳后最多 15 秒进入可回收状态。实际停机还需要 Worker 调度、可信终止与卷清理时间。
+4. 定时器重新核对当前实例和活动槽后提交整机停机。它可能中断实例内其他后台服务。主机证明与清理回执同时成立时才会释放活动槽与计算配额，工作区保留。进程结果记录为未知。按实例查询事件、审计和 SSE 补读可以追溯到对应会话。
+
+当前账本只支持可信整机回收。正常退出后单独归还终端槽还需关联生产 CONNECT 准入回执与 `TerminalExit`，接入前所有已兑换尝试都按整机回收处理。只有手工停机、租约到期或安全停机流程能够结算。绝不能以关闭 WebSocket 代替结算。
 
 ## 网关调用约束
 
@@ -31,4 +42,4 @@ python3 -B /pty-test.py /usr/local/bin/sandbox-runner
 /test-terminal --include-ignored --nocapture
 ```
 
-测试通过两个真实回环 WebSocket 和 Linux 伪终端验证收发。Kubernetes API 和 kubelet 由协议测试端代替。生产开放还需会话授权与账本、准入、失联回收和真实集群验证。
+测试通过两个真实回环 WebSocket 和 Linux 伪终端验证收发。Kubernetes API 和 kubelet 由协议测试端代替。账本用 `scripts/test-local-acceptance.py` 中的 `terminal_ledger` 组独立验证。生产开放还需接入授权管理、准入、监督器、正常退出结算、正式 API 和真实集群验证。

@@ -380,9 +380,9 @@ async fn snapshot(owner: &PgPool, scopes: &[Scope]) -> anyhow::Result<Snapshot> 
     .fetch_one(owner)
     .await?;
     facts.insert("platform_configuration".to_owned(), config);
-    // Exclude only additive 0042/0045/0046/0047/0049/0050/0052 relations. Every historical relation's
+    // Exclude only additive 0042/0045/0046/0047/0049/0050/0052/0053 relations. Every historical relation's
     // RLS flags and complete policy rows remain in the exact comparison.
-    let rls: Value = sqlx::query_scalar("SELECT coalesce(jsonb_agg(to_jsonb(r) ORDER BY r.relname),'[]'::jsonb) FROM (SELECT c.relname,c.relrowsecurity,c.relforcerowsecurity,(SELECT jsonb_agg(to_jsonb(p) ORDER BY p.polname) FROM pg_policy p WHERE p.polrelid=c.oid) AS policies FROM pg_class c WHERE c.relnamespace='public'::regnamespace AND c.relkind IN('r','p') AND c.relname NOT IN('automation_notifications','launch_resource_contracts','quota_resource_receipts','launch_quota_bindings','quota_resource_legacy_baseline','launch_pod_resource_observations','launch_registration_legacy_baseline','node_image_reader_grants','node_image_reader_audit','operation_dispatch_scan_positions','instance_idle_policies','project_idle_defaults','instance_idle_origins','workspace_delete_delegations','workspace_retention_dispatch')) r").fetch_one(owner).await?;
+    let rls: Value = sqlx::query_scalar("SELECT coalesce(jsonb_agg(to_jsonb(r) ORDER BY r.relname),'[]'::jsonb) FROM (SELECT c.relname,c.relrowsecurity,c.relforcerowsecurity,(SELECT jsonb_agg(to_jsonb(p) ORDER BY p.polname) FROM pg_policy p WHERE p.polrelid=c.oid) AS policies FROM pg_class c WHERE c.relnamespace='public'::regnamespace AND c.relkind IN('r','p') AND c.relname NOT IN('automation_notifications','launch_resource_contracts','quota_resource_receipts','launch_quota_bindings','quota_resource_legacy_baseline','launch_pod_resource_observations','launch_registration_legacy_baseline','node_image_reader_grants','node_image_reader_audit','operation_dispatch_scan_positions','instance_idle_policies','project_idle_defaults','instance_idle_origins','workspace_delete_delegations','workspace_retention_dispatch','terminal_sessions')) r").fetch_one(owner).await?;
     facts.insert("existing_rls_policies".to_owned(), rls);
     // A trigger name alone is not its identity: append_only already protects
     // older tables. Match each new 0045/0046/0047 trigger by its exact relation and name.
@@ -453,6 +453,34 @@ async fn snapshot(owner: &PgPool, scopes: &[Scope]) -> anyhow::Result<Snapshot> 
     "#).fetch_one(owner).await?;
     facts.insert("existing_function_security".to_owned(), functions);
     Ok(facts)
+}
+
+async fn assert_terminal_upgrade(owner: &PgPool, installed: bool) -> anyhow::Result<()> {
+    let restricted:bool=sqlx::query_scalar(r#"
+        SELECT c.relowner=current_user::regrole AND c.relrowsecurity AND c.relforcerowsecurity
+          AND (SELECT count(*) FROM pg_policy WHERE polrelid=c.oid)=1
+          AND EXISTS(SELECT 1 FROM pg_policy p WHERE p.polrelid=c.oid AND p.polpermissive
+            AND p.polname='tenant_isolation' AND p.polcmd='*' AND p.polroles=ARRAY[0::oid]
+            AND replace(replace(pg_get_expr(p.polqual,p.polrelid),'public.',''),' ','')='(tenant_id=sandbox_current_tenant_id())'
+            AND replace(replace(pg_get_expr(p.polwithcheck,p.polrelid),'public.',''),' ','')='(tenant_id=sandbox_current_tenant_id())')
+          AND NOT has_table_privilege('sandbox_app',c.oid,'DELETE,UPDATE,INSERT')
+          AND NOT has_column_privilege('sandbox_app',c.oid,'termination_proof_id','UPDATE,INSERT')
+          AND has_column_privilege('sandbox_app',c.oid,'ticket_hash','INSERT')=$1
+          AND has_column_privilege('sandbox_app',c.oid,'dispatch_attempt_id','UPDATE')=$1
+          AND has_column_privilege('sandbox_termination',c.oid,'termination_proof_id','UPDATE')=$1
+          AND has_column_privilege('sandbox_worker',c.oid,'supervisor_until','SELECT')=$1
+          AND NOT has_any_column_privilege('sandbox_worker',c.oid,'INSERT,UPDATE')
+          AND NOT has_column_privilege('sandbox_worker',c.oid,'ticket_hash','SELECT')
+          AND NOT has_column_privilege('sandbox_termination',c.oid,'identity_subject','SELECT')
+          AND NOT has_column_privilege('sandbox_termination',c.oid,'ticket_hash','SELECT')
+          AND NOT has_any_column_privilege('sandbox_gateway',c.oid,'SELECT,UPDATE,INSERT')
+        FROM pg_class c WHERE c.oid='public.terminal_sessions'::regclass
+    "#).bind(installed).fetch_one(owner).await?;
+    ensure!(
+        restricted,
+        "Terminal tickets need forced tenant isolation, restricted readers and termination-only proof settlement"
+    );
+    Ok(())
 }
 
 async fn assert_retention_upgrade(owner: &PgPool, installed: bool) -> anyhow::Result<()> {
@@ -1043,6 +1071,7 @@ async fn upgrade_from_v41_preserves_historical_automation_and_rejects_invalid_so
     assert_dispatch_upgrade(&owner).await?;
     assert_idle_policy_upgrade(&owner, false).await?;
     assert_retention_upgrade(&owner, false).await?;
+    assert_terminal_upgrade(&owner, false).await?;
     assert_resource_accounting_upgrade(&owner, &scopes).await?;
     assert_pod_observation_upgrade(&owner, &scopes).await?;
     let installation = assert_operator_authorization_upgrade(&owner, &app, false).await?;
@@ -1065,6 +1094,7 @@ async fn upgrade_from_v41_preserves_historical_automation_and_rejects_invalid_so
     assert_dispatch_upgrade(&owner).await?;
     assert_idle_policy_upgrade(&owner, true).await?;
     assert_retention_upgrade(&owner, true).await?;
+    assert_terminal_upgrade(&owner, true).await?;
     ensure!(
         assert_operator_authorization_upgrade(&owner, &app, true).await? == installation,
         "Role installation must preserve the installation identity"
@@ -1272,6 +1302,7 @@ async fn upgrade_from_v41_preserves_historical_automation_and_rejects_invalid_so
     all_roles(&owner).await?;
     assert_idle_policy_upgrade(&owner, true).await?;
     assert_retention_upgrade(&owner, true).await?;
+    assert_terminal_upgrade(&owner, true).await?;
     ensure!(
         assert_operator_authorization_upgrade(&owner, &app, true).await? == installation,
         "Migration/role replay must preserve installation identity and must not preauthorize readers"

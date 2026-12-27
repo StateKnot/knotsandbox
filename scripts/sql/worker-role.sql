@@ -19,6 +19,8 @@ GRANT EXECUTE ON FUNCTION sandbox_current_tenant_id(),sandbox_principal_enabled(
 GRANT EXECUTE ON FUNCTION sandbox_due_instances(integer) TO sandbox_worker;
 GRANT SELECT(tenant_id,project_id,instance_id,generation,version,mode,timeout_seconds,enabled_at,delegation_expires_at,protected_until,project_default_version) ON instance_idle_policies TO sandbox_worker;
 GRANT SELECT ON instance_idle_origins TO sandbox_worker;
+GRANT SELECT(tenant_id,project_id,instance_id,id,runtime_generation,launch_id,pod_uid,cluster_epoch,
+    expires_at,supervisor_until,interrupted_at,dispatch_attempt_id,termination_proof_id) ON terminal_sessions TO sandbox_worker;
 GRANT EXECUTE ON FUNCTION sandbox_idle_authorized(uuid,uuid) TO sandbox_worker;
 GRANT SELECT ON tenants,projects,grants,template_versions,security_policy_versions,platform_configuration TO sandbox_worker;
 GRANT SELECT,UPDATE ON instances,workspaces,operations,executions,quota_reservations TO sandbox_worker;

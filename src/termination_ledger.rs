@@ -801,11 +801,32 @@ impl Database {
         let files:Vec<(Uuid,Uuid,Option<Uuid>,String,String,bool)>=sqlx::query_as("SELECT id,operation_id,dispatch_attempt_id,status,direction,slot_held FROM file_transfers WHERE tenant_id=$1 AND instance_id=$2 AND process_status NOT IN('EXITED','VM_TERMINATED') ORDER BY id FOR UPDATE")
             .bind(s.tenant_id).bind(s.instance_id).fetch_all(&mut **tx).await?;
         let writers: Vec<_> = files.iter().filter(|f| f.5).collect();
-        let held = executions.len() + writers.len();
+        // Include every held terminal, even when its launch is inconsistent.
+        // Filtering out a stale owner here could hide a second live activity.
+        let terminals: Vec<(Uuid, Uuid, bool)> = sqlx::query_as(
+            "SELECT id,dispatch_attempt_id,
+                (project_id,runtime_generation,launch_id,pod_uid,cluster_epoch)=($3,$4,$5,$6,$7)
+             FROM terminal_sessions WHERE tenant_id=$1 AND instance_id=$2
+               AND dispatch_attempt_id IS NOT NULL AND termination_proof_id IS NULL FOR UPDATE",
+        )
+        .bind(s.tenant_id)
+        .bind(s.instance_id)
+        .bind(s.project_id)
+        .bind(s.generation)
+        .bind(s.launch_id)
+        .bind(permit.request.launch.pod_uid)
+        .bind(s.cluster_epoch)
+        .fetch_all(&mut **tx)
+        .await?;
+        let held = executions.len() + writers.len() + terminals.len();
         let slot_matches = if let Some(execution) = executions.first() {
             s.activity_kind.as_deref() == Some("EXECUTION") && s.activity_id == Some(execution.0)
         } else if let Some(file) = writers.first() {
             s.activity_kind.as_deref() == Some("FILE_WRITE") && s.activity_id == Some(file.0)
+        } else if let Some((id, _, matches_launch)) = terminals.first() {
+            *matches_launch
+                && s.activity_kind.as_deref() == Some("TERMINAL")
+                && s.activity_id == Some(*id)
         } else {
             true
         };
@@ -885,6 +906,24 @@ impl Database {
         };
         sqlx::query("INSERT INTO termination_cleanup_receipts(proof_id,tenant_id,old_pod_uid,pod_resource_version,pod_absent_at,volume_checked_at,completion) VALUES($1,$2,$3,$4,$5,$6,$7)")
             .bind(proof_id).bind(s.tenant_id).bind(permit.request.launch.pod_uid).bind(cleanup.pod_resource_version()).bind(cleanup.pod_absent_at()).bind(cleanup.volume_checked_at()).bind(completion.as_str()).execute(&mut **tx).await?;
+        for (id, attempt, _) in terminals {
+            let closed=sqlx::query("UPDATE terminal_sessions SET termination_proof_id=$4
+                WHERE tenant_id=$1 AND id=$2 AND dispatch_attempt_id=$3 AND termination_proof_id IS NULL")
+                .bind(s.tenant_id).bind(id).bind(attempt).bind(proof_id).execute(&mut **tx).await?;
+            if closed.rows_affected() != 1 {
+                return Err(blocked("ACTIVITY_LEDGER_MISMATCH"));
+            }
+            let details = json!({"instance_id":s.instance_id,"dispatch_attempt_id":attempt,
+                "termination_proof_id":proof_id,"status":"OUTCOME_UNKNOWN","activity_completion_kind":"VM_TERMINATED"});
+            sqlx::query("INSERT INTO audit_events(tenant_id,project_id,actor_principal_id,request_id,operation_id,resource_id,action,outcome,details)
+                VALUES($1,$2,$3,$4,$5,$6,'terminal.vm_terminated','SUCCEEDED',$7)")
+                .bind(s.tenant_id).bind(s.project_id).bind(s.actor_principal_id).bind(s.request_id)
+                .bind(s.operation_id).bind(id).bind(&details).execute(&mut **tx).await?;
+            sqlx::query("INSERT INTO domain_events(tenant_id,project_id,aggregate_id,aggregate_version,event_type,operation_id,request_id,payload)
+                VALUES($1,$2,$3,4,'terminal.vm_terminated',$4,$5,$6)")
+                .bind(s.tenant_id).bind(s.project_id).bind(id).bind(s.operation_id).bind(s.request_id)
+                .bind(details).execute(&mut **tx).await?;
+        }
         // The same authenticated whole-VM proof closes every concurrent
         // download as well as the exclusive uploader. Retained object bytes
         // are deliberately excluded from this reservation release.

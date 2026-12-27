@@ -176,7 +176,9 @@ impl Database {
             event: EventRecord,
         }
         let rows = sqlx::query_as::<_, Row>(
-            "SELECT p.sequence,($3::uuid IS NULL OR e.aggregate_id=$3 OR EXISTS(SELECT 1 FROM operations o WHERE o.tenant_id=e.tenant_id AND o.id=e.operation_id AND o.instance_id=$3)) AS matches,e.id,e.tenant_id,e.project_id,e.aggregate_id,e.aggregate_version,e.event_type,e.schema_version,e.operation_id,e.request_id,e.occurred_at FROM event_stream_positions p JOIN domain_events e ON e.id=p.event_id AND e.tenant_id=p.tenant_id AND e.project_id=p.project_id WHERE p.tenant_id=$1 AND p.project_id=$2 AND p.sequence>$4 AND p.sequence<=$5 ORDER BY p.sequence LIMIT 64",
+            "SELECT p.sequence,($3::uuid IS NULL OR e.aggregate_id=$3 OR EXISTS(SELECT 1 FROM operations o WHERE o.tenant_id=e.tenant_id AND o.id=e.operation_id AND o.instance_id=$3)
+                OR (e.event_type LIKE 'terminal.%' AND EXISTS(SELECT 1 FROM terminal_sessions s
+                    WHERE s.tenant_id=e.tenant_id AND s.project_id=e.project_id AND s.id=e.aggregate_id AND s.instance_id=$3))) AS matches,e.id,e.tenant_id,e.project_id,e.aggregate_id,e.aggregate_version,e.event_type,e.schema_version,e.operation_id,e.request_id,e.occurred_at FROM event_stream_positions p JOIN domain_events e ON e.id=p.event_id AND e.tenant_id=p.tenant_id AND e.project_id=p.project_id WHERE p.tenant_id=$1 AND p.project_id=$2 AND p.sequence>$4 AND p.sequence<=$5 ORDER BY p.sequence LIMIT 64",
         )
         .bind(actor.tenant_id)
         .bind(query.project_id)

@@ -372,7 +372,9 @@ impl Database {
     ) -> Result<HistoryPage<EventRecord>, ApiError> {
         let mut tx = self.begin(actor.tenant_id).await?;
         let window = authorize_window(&mut tx, actor, query, "events:read", signer).await?;
-        let rows=sqlx::query_as::<_,EventRecord>("SELECT e.id,e.tenant_id,e.project_id,e.aggregate_id,e.aggregate_version,e.event_type,e.schema_version,e.operation_id,e.request_id,e.occurred_at FROM domain_events e WHERE e.tenant_id=$1 AND e.project_id=$2 AND ($3::uuid IS NULL OR e.aggregate_id=$3 OR EXISTS(SELECT 1 FROM operations o WHERE o.tenant_id=e.tenant_id AND o.id=e.operation_id AND o.instance_id=$3)) AND e.occurred_at<=$4 AND ($5::timestamptz IS NULL OR (e.occurred_at,e.id)<($5,$6)) ORDER BY e.occurred_at DESC,e.id DESC LIMIT $7")
+        let rows=sqlx::query_as::<_,EventRecord>("SELECT e.id,e.tenant_id,e.project_id,e.aggregate_id,e.aggregate_version,e.event_type,e.schema_version,e.operation_id,e.request_id,e.occurred_at FROM domain_events e WHERE e.tenant_id=$1 AND e.project_id=$2 AND ($3::uuid IS NULL OR e.aggregate_id=$3 OR EXISTS(SELECT 1 FROM operations o WHERE o.tenant_id=e.tenant_id AND o.id=e.operation_id AND o.instance_id=$3)
+                OR (e.event_type LIKE 'terminal.%' AND EXISTS(SELECT 1 FROM terminal_sessions s
+                    WHERE s.tenant_id=e.tenant_id AND s.project_id=e.project_id AND s.id=e.aggregate_id AND s.instance_id=$3))) AND e.occurred_at<=$4 AND ($5::timestamptz IS NULL OR (e.occurred_at,e.id)<($5,$6)) ORDER BY e.occurred_at DESC,e.id DESC LIMIT $7")
             .bind(actor.tenant_id).bind(query.project_id).bind(query.instance_id).bind(window.cutoff).bind(window.after_time).bind(window.after_id).bind(window.limit+1).fetch_all(&mut *tx).await?;
         let result = window.page(rows, query, actor, "events:read", signer)?;
         tx.commit().await?;
@@ -386,7 +388,9 @@ impl Database {
     ) -> Result<HistoryPage<AuditRecord>, ApiError> {
         let mut tx = self.begin(actor.tenant_id).await?;
         let window = authorize_window(&mut tx, actor, query, "audit:read", signer).await?;
-        let rows=sqlx::query_as::<_,AuditRecord>("SELECT a.id,a.tenant_id,a.project_id,a.actor_principal_id,a.request_id,a.operation_id,a.resource_id,a.action,a.outcome,a.occurred_at FROM audit_events a WHERE a.tenant_id=$1 AND a.project_id=$2 AND ($3::uuid IS NULL OR a.resource_id=$3 OR EXISTS(SELECT 1 FROM operations o WHERE o.tenant_id=a.tenant_id AND o.id=a.operation_id AND o.instance_id=$3)) AND a.occurred_at<=$4 AND ($5::timestamptz IS NULL OR (a.occurred_at,a.id)<($5,$6)) ORDER BY a.occurred_at DESC,a.id DESC LIMIT $7")
+        let rows=sqlx::query_as::<_,AuditRecord>("SELECT a.id,a.tenant_id,a.project_id,a.actor_principal_id,a.request_id,a.operation_id,a.resource_id,a.action,a.outcome,a.occurred_at FROM audit_events a WHERE a.tenant_id=$1 AND a.project_id=$2 AND ($3::uuid IS NULL OR a.resource_id=$3 OR EXISTS(SELECT 1 FROM operations o WHERE o.tenant_id=a.tenant_id AND o.id=a.operation_id AND o.instance_id=$3)
+                OR (a.action LIKE 'terminal.%' AND EXISTS(SELECT 1 FROM terminal_sessions s
+                    WHERE s.tenant_id=a.tenant_id AND s.project_id=a.project_id AND s.id=a.resource_id AND s.instance_id=$3))) AND a.occurred_at<=$4 AND ($5::timestamptz IS NULL OR (a.occurred_at,a.id)<($5,$6)) ORDER BY a.occurred_at DESC,a.id DESC LIMIT $7")
             .bind(actor.tenant_id).bind(query.project_id).bind(query.instance_id).bind(window.cutoff).bind(window.after_time).bind(window.after_id).bind(window.limit+1).fetch_all(&mut *tx).await?;
         let result = window.page(rows, query, actor, "audit:read", signer)?;
         tx.commit().await?;

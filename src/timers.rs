@@ -250,9 +250,25 @@ impl Database {
         // Re-evaluate after the renewal/activity lock. A stale idle timestamp
         // cannot supersede an in-flight launch. Lease expiry still can.
         let snapshot = timer_snapshot(&mut tx, tenant, instance.project_id, id).await?;
-        let Some(reason) = snapshot.due_stop_reason else {
-            tx.commit().await?;
-            return Ok(None);
+        // A lost terminal must not wait for the much longer compute TTL.
+        // Do not turn a stale scheduling hint into authority to stop a new VM.
+        let reason = match snapshot.due_stop_reason {
+            Some(reason) => reason,
+            None if instance.slot_held && sqlx::query_scalar::<_,bool>(
+                "SELECT EXISTS(SELECT 1 FROM instances i JOIN terminal_sessions s
+                    ON (i.tenant_id,i.project_id,i.id,i.activity_id)=(s.tenant_id,s.project_id,s.instance_id,s.id)
+                    WHERE i.tenant_id=$1 AND i.id=$2 AND i.slot_held AND i.activity_kind='TERMINAL'
+                      AND i.activity_generation=i.runtime_generation AND i.desired_state='RUNNING'
+                      AND i.stop_accepted_at IS NULL AND i.active_operation_id IS NULL
+                      AND (i.runtime_generation,i.launch_id,i.pod_uid,i.cluster_epoch)=
+                          (s.runtime_generation,s.launch_id,s.pod_uid,s.cluster_epoch)
+                      AND s.dispatch_attempt_id IS NOT NULL AND s.termination_proof_id IS NULL
+                      AND least(s.interrupted_at,s.supervisor_until,s.expires_at)<=clock_timestamp())",
+            ).bind(tenant).bind(id).fetch_one(&mut *tx).await? => StopReason::Security,
+            None => {
+                tx.commit().await?;
+                return Ok(None);
+            }
         };
         let now = snapshot.evaluated_at;
         let reason = reason.as_str();
@@ -332,10 +348,10 @@ impl Database {
             &actor,
             &updated,
             &operation,
-            if reason == "LEASE_EXPIRED" {
-                "instances:expire"
-            } else {
-                "instances:idle_stop"
+            match reason {
+                "LEASE_EXPIRED" => "instances:expire",
+                "SECURITY" => "instances:terminal_safety_stop",
+                _ => "instances:idle_stop",
             },
         )
         .await?;

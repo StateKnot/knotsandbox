@@ -38,6 +38,7 @@ spec.loader.exec_module(review)
 ADDITIONAL = [
     ("lifecycle_authorization", "lifecycle_authorization", "", 1, "生命周期操作的实时授权"),
     ("gateway_ledger", "gateway_ledger", "", 9, "执行网关、单次连接与输出账本"),
+    ("terminal_ledger", "sandbox_platform", "terminal_ledger::tests::", 6, "终端单次兑换、授权复核、活动槽、断线停机与可信回收"),
     ("admission", "admission", "", 4, "运行授权与准入检查"),
     ("history", "history", "", 4, "操作记录、审计分页与权限撤回"),
     ("diagnostics", "diagnostics", "", 8, "健康诊断、范围隔离与有界锁等待"),

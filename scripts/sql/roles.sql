@@ -65,6 +65,10 @@ GRANT SELECT,INSERT ON workspace_delete_delegations TO sandbox_app;
 GRANT EXECUTE ON FUNCTION sandbox_reclamation_grants(uuid,uuid,uuid,timestamptz),sandbox_reclamation_authorized(uuid,uuid,uuid) TO sandbox_app;
 -- Migration 0036 file-transfer component grants.
 GRANT SELECT,INSERT,UPDATE ON file_transfers,file_transfer_parts TO sandbox_app;
+GRANT SELECT,INSERT(tenant_id,project_id,instance_id,id,principal_id,identity_issuer,identity_subject,
+    identity_client_id,principal_version,binding_generation,grant_versions,instance_version,
+    runtime_generation,launch_id,pod_uid,cluster_epoch,issued_at,ticket_expires_at,expires_at,ticket_hash),
+    UPDATE(ticket_hash,redeemed_at,dispatch_attempt_id,supervisor_until,interrupted_at) ON terminal_sessions TO sandbox_app;
 COMMIT;
 
 GRANT EXECUTE ON FUNCTION sandbox_authorize_service_clients(uuid,text), sandbox_read_service_clients(uuid,uuid,timestamptz,timestamptz,uuid,integer), sandbox_mutate_service_client(uuid,text,uuid,text,text,text,text,boolean,bigint) TO sandbox_app;
