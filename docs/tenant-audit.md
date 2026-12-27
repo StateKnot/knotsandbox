@@ -36,10 +36,16 @@ if (!page.data) throw new Error('MISSING_TENANT_AUDIT_PAGE');
 
 控制台“账户与授权”中的“租户账户审计”可以不选择项目使用。用户显式读取后才发送请求；切换页大小、刷新、身份变化或拒绝读取时隐藏旧数据并取消旧请求，迟到响应不能恢复旧内容。元数据只留在页面内存，不写本地持久缓存。
 
+## 按时间段下载
+
+`GET /v1/tenant-audit-records/export` 沿用租户账户审计权限。传入 `from`（含）和 `until`（不含），每次最多覆盖已过去的 24 小时。响应按时间和 UUID 升序排列，每批不超过 100 条。每次下载前后均复核权限。请求带项目参数会返回 400。与项目审计一样，不输出原始详情。租户记录的 `project_id` 固定为 null。
+
+先校验 `Content-Digest` 并保存原文，再将 `next.from`、`next.from_id` 一起用作下一批的起点。保留原始微秒精度、租户和截止时间。详见[分段语义与补读](history.md#audit-downloads)及 [Node.js 接入](../sdk/typescript/README.md#verified-audit-downloads)。多次读取之间可能出现延迟提交，不能用扫描结束作为删库依据。
+
 ## 本轮验证与剩余工作
 
 2026-10-11，本地固定镜像 TLS PostgreSQL、正常42条迁移及独立 owner/app 登录下，新增5项实际测试全部执行通过：正常登记／变更审计、脱敏与项目／租户隔离、当前身份及scope授权、双向游标隔离、四种真实表锁等待后的撤权／期限，以及签名JWT/JWKS→真实Node SDK→Rust TCP Interface。完整受影响回归13组63项通过；普通 Rust 424通过、245项环境专项明确ignored，严格Clippy/fmt通过。SDK69、控制台单测66、OpenAPI合同12通过；新增账户浏览器合同5项与备份能力合同4项通过。
 
 证据在 `.local/progress-20261011-tenant-audit/pg-final/record.json`；完整交付索引见[本轮记录](../research/tenant-audit-delivery-20261011.md)。控制台测试使用编译后的真实React页面和HTTP合同夹具，未将其计作新的Keycloak/BFF全链验收。本次没有连接云端或提交Git。
 
-审计归档／导出／保留策略产品化、人类账户管理、目标环境身份与TLS、实云隔离、HA／容量和签名发布仍按开发表继续完成；本模块的局部通过不表示整产品已完成上线验收。
+审计后台归档和保留策略产品化、人类账户管理、目标环境身份与TLS、实云隔离、HA／容量和签名发布仍按开发表继续完成；本模块的局部通过不表示整产品已完成上线验收。

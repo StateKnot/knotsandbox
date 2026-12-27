@@ -868,6 +868,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/audit-records/export": {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Tenant selection UUID; the verified principal must have current product grants. */
+                "X-Tenant-ID": components["parameters"]["TenantId"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Download a redacted project audit segment
+         * @description Requires audit:read. One statement reads up to 100 records ordered by (occurred_at,id) ascending. Use a past interval of at most 24 hours. Pass both fields of next as the inclusive lower bound and keep until and scope fixed. Null next ends the scan. Late commits may require reconciliation. Verify Content-Digest against the original response bytes before persisting. A segment does not certify archival durability.
+         */
+        get: operations["exportProjectAuditRecords"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/audit-records": {
         parameters: {
             query?: never;
@@ -883,6 +906,29 @@ export interface paths {
          * @description Requires audit:read in the requested project and live enabled tenant/principal/project/grant on every page. Inaccessible or unknown project/instance scope returns 404. Optional instance_id filters records directly attached to the instance or through its operation. Newest first, ordered by time then UUID; page size 1..100 (default 50). Keep all request scope and limit values unchanged for the signed next_cursor. Cursors expire after 24 hours and cannot authorize access after grant revocation. Cursor tampering, expiration, wrong scope or changed page size returns 400 INVALID_CURSOR. cutoff fixes the first-page time upper bound; this is a read view, not a repeatable-read snapshot or an event delivery acknowledgement. Concurrent late commits and retention may change membership across pages. Instance filters include terminal and port sessions. The optional runtime_approval records the immutable versions approved at acceptance. It cannot establish current authorization, workload readiness or a verified guest. Arbitrary details, identity credentials and tenant-level records are withheld.
          */
         get: operations["listAuditRecords"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/tenant-audit-records/export": {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Tenant selection UUID; the verified principal must have current product grants. */
+                "X-Tenant-ID": components["parameters"]["TenantId"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Download a redacted tenant audit segment
+         * @description Requires tenant_audit:read. One statement reads up to 100 records ordered by (occurred_at,id) ascending. Use a past interval of at most 24 hours. Pass both fields of next as the inclusive lower bound and keep until and scope fixed. Null next ends the scan. Late commits may require reconciliation. Verify Content-Digest against the original response bytes before persisting. A segment does not certify archival durability.
+         */
+        get: operations["exportTenantAuditRecords"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2312,6 +2358,46 @@ export interface components {
             /** Format: date-time */
             occurred_at: string;
             runtime_approval?: components["schemas"]["RuntimeApproval"];
+        };
+        /** @description Inclusive lower bound of the next segment. Keep the exact timestamp and UUID. */
+        AuditExportBoundary: {
+            /** Format: date-time */
+            from: string;
+            /** Format: uuid */
+            from_id: string;
+        };
+        ProjectAuditExport: {
+            /** @constant */
+            format: "knotsandbox.audit.v1";
+            /** Format: uuid */
+            tenant_id: string;
+            /** Format: uuid */
+            project_id: string;
+            /** Format: date-time */
+            from: string;
+            /** Format: uuid */
+            from_id: string | null;
+            /** Format: date-time */
+            until: string;
+            record_count: number;
+            items: components["schemas"]["AuditRecord"][];
+            next: null | components["schemas"]["AuditExportBoundary"];
+        };
+        TenantAuditExport: {
+            /** @constant */
+            format: "knotsandbox.audit.v1";
+            /** Format: uuid */
+            tenant_id: string;
+            project_id: null;
+            /** Format: date-time */
+            from: string;
+            /** Format: uuid */
+            from_id: string | null;
+            /** Format: date-time */
+            until: string;
+            record_count: number;
+            items: components["schemas"]["TenantAuditRecord"][];
+            next: null | components["schemas"]["AuditExportBoundary"];
         };
         AuditRecordPage: {
             items: components["schemas"]["AuditRecord"][];
@@ -5410,6 +5496,47 @@ export interface operations {
             default: components["responses"]["Problem"];
         };
     };
+    exportProjectAuditRecords: {
+        parameters: {
+            query: {
+                project_id: string;
+                /** @description Inclusive RFC 3339 timestamp, at most six fractional digits. */
+                from: string;
+                /** @description Inclusive UUID at from, defaults to the all-zero UUID. */
+                from_id?: string;
+                /** @description Exclusive RFC 3339 timestamp, at most six fractional digits. */
+                until: string;
+            };
+            header: {
+                /** @description Tenant selection UUID; the verified principal must have current product grants. */
+                "X-Tenant-ID": components["parameters"]["TenantId"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description A single no-store JSON download, scoped to the requested project */
+            200: {
+                headers: {
+                    "X-Request-ID": components["headers"]["RequestId"];
+                    /** @description SHA-256 of the body bytes with standard base64 encoding. */
+                    "Content-Digest": string;
+                    "Content-Disposition": "attachment; filename=\"project-audit.json\"";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectAuditExport"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Problem"];
+        };
+    };
     listAuditRecords: {
         parameters: {
             query: {
@@ -5435,6 +5562,46 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AuditRecordPage"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Problem"];
+        };
+    };
+    exportTenantAuditRecords: {
+        parameters: {
+            query: {
+                /** @description Inclusive RFC 3339 timestamp, at most six fractional digits. */
+                from: string;
+                /** @description Inclusive UUID at from, defaults to the all-zero UUID. */
+                from_id?: string;
+                /** @description Exclusive RFC 3339 timestamp, at most six fractional digits. */
+                until: string;
+            };
+            header: {
+                /** @description Tenant selection UUID; the verified principal must have current product grants. */
+                "X-Tenant-ID": components["parameters"]["TenantId"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description A single no-store JSON download, scoped to the requested tenant */
+            200: {
+                headers: {
+                    "X-Request-ID": components["headers"]["RequestId"];
+                    /** @description SHA-256 of the body bytes with standard base64 encoding. */
+                    "Content-Digest": string;
+                    "Content-Disposition": "attachment; filename=\"tenant-audit.json\"";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TenantAuditExport"];
                 };
             };
             400: components["responses"]["BadRequest"];

@@ -311,6 +311,33 @@ class ApiContract(unittest.TestCase):
         self.assertEqual({p["name"] for p in route["parameters"]}, {"limit", "cursor"})
         self.assertTrue({"400", "401", "403", "404"}.issubset(route["responses"]))
 
+    def test_audit_downloads_require_bounded_redacted_scope_and_digest(self):
+        tenant = json.loads((ROOT / "sdk/typescript/test/fixtures/tenant-audit-page.json").read_text())["items"][0]
+        for scope, path, project in [
+            ("Tenant", "tenant-audit-records", None), ("Project", "audit-records", tenant["id"]),
+        ]:
+            endpoint = DOCUMENT["paths"][f"/v1/{path}/export"]["get"]
+            params = {p["name"] for p in endpoint["parameters"] if p.get("required")}
+            self.assertEqual(params, {"from", "until", "project_id"} if project else {"from", "until"})
+            response = endpoint["responses"]["200"]
+            self.assertIn("Content-Digest", response["headers"])
+            name = f"{scope}AuditExport"
+            self.assertEqual(response["content"]["application/json"]["schema"]["$ref"], f"#/components/schemas/{name}")
+            validate = schema_validator(name)
+            row = dict(tenant, project_id=project)
+            batch = {
+                "format": "knotsandbox.audit.v1", "tenant_id": row["tenant_id"], "project_id": project,
+                "from": "2026-10-11T00:00:00Z", "from_id": None, "until": "2026-10-12T00:00:00Z",
+                "items": [row], "record_count": 1, "next": None,
+            }
+            validate.validate(batch)
+            boundary = {"from": row["occurred_at"], "from_id": row["request_id"]}
+            validate.validate(dict(batch, next=boundary, items=[row]*100, record_count=100))
+            for changes in ({"items": [dict(row, details={"secret": "hidden"})]}, {"items": [row]*101},
+                            {"record_count": 101}, {"next": {"from": row["occurred_at"]}},
+                            {"project_id": None if project else row["id"]}, {"format": "unknown"}):
+                self.assertFalse(validate.is_valid({**batch, **changes}))
+
     def test_all_local_references_and_schema_syntax(self):
         self.assertEqual(DOCUMENT["openapi"], "3.1.0")
         for reference in references(DOCUMENT):

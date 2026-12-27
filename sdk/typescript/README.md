@@ -468,3 +468,30 @@ WSS, the documented connection path and `knotsandbox.terminal.v1`. Set
 Do not send query parameters, cookies or Origin. Disable redirects and retries.
 The JSON transport rejects ordinary GETs on this streaming route. Browser
 connections remain disabled. See [terminal transport](../../docs/terminal-transport.md).
+
+## Verified audit downloads
+
+Use `downloadAuditSegment` with the configured Node.js client. The helper accepts UTC timestamps ending in `Z` with up to six fractional digits. It checks the body digest, response scope, range, ascending keys and continuation before returning the original bytes. The API accepts past intervals up to 24 hours. Use `scope: "tenant"` without `projectId` to read account audit only. The two grants are independent.
+
+```ts
+import { downloadAuditSegment, type SandboxClient } from "@sandbox-platform/client";
+
+async function exportProject(
+  client: SandboxClient, tenantId: string, projectId: string, from: string, until: string,
+  persist: (part: Awaited<ReturnType<typeof downloadAuditSegment>>) => Promise<void>,
+  signal: AbortSignal,
+) {
+  let lower: { from: string; fromId?: string } = { from };
+  for (;;) {
+    const part = await downloadAuditSegment(client, {
+      scope: "project", tenantId, projectId, ...lower, until, signal,
+    });
+    await persist(part);
+    const next = part.segment.next;
+    if (next === null) return;
+    lower = { from: next.from, fromId: next.from_id };
+  }
+}
+```
+
+Have `persist` durably store `part.bytes` and `part.contentDigest` before recording the checkpoint. Preserve microseconds when resuming. The helper makes one bounded download at a time. It surfaces HTTP failures as `AuditExportError`, a missing or incorrect checksum as `AUDIT_DIGEST_MISMATCH`, and inconsistent records as `INVALID_AUDIT_SEGMENT`. Stop on these errors and keep the previous checkpoint. Use the transport's default response budget unless you have measured a tighter safe bound. For late commits and retention limits see the [audit download contract](../../docs/history.md#audit-downloads).

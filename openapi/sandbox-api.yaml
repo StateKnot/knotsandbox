@@ -1952,6 +1952,60 @@ paths:
           "$ref": "#/components/responses/Unavailable"
         default:
           "$ref": "#/components/responses/Problem"
+  "/v1/audit-records/export":
+    parameters:
+    - "$ref": "#/components/parameters/TenantId"
+    get:
+      tags: [Audit]
+      operationId: exportProjectAuditRecords
+      summary: Download a redacted project audit segment
+      description: >
+        Requires audit:read. One statement reads up to 100 records ordered by
+        (occurred_at,id) ascending. Use a past interval of at most 24 hours.
+        Pass both fields of next as the inclusive lower bound and keep until
+        and scope fixed. Null next ends the scan. Late commits may require
+        reconciliation. Verify Content-Digest against the original response
+        bytes before persisting. A segment does not certify archival durability.
+      parameters:
+      - name: project_id
+        in: query
+        required: true
+        schema: { type: string, format: uuid }
+      - name: from
+        in: query
+        required: true
+        description: Inclusive RFC 3339 timestamp, at most six fractional digits.
+        schema: { type: string, format: date-time }
+      - name: from_id
+        in: query
+        description: Inclusive UUID at from, defaults to the all-zero UUID.
+        schema: { type: string, format: uuid }
+      - name: until
+        in: query
+        required: true
+        description: Exclusive RFC 3339 timestamp, at most six fractional digits.
+        schema: { type: string, format: date-time }
+      responses:
+        '200':
+          description: A single no-store JSON download, scoped to the requested project
+          headers:
+            X-Request-ID: { "$ref": "#/components/headers/RequestId" }
+            Content-Digest:
+              required: true
+              description: SHA-256 of the body bytes with standard base64 encoding.
+              schema: { type: string, pattern: '^sha-256=:[a-zA-Z0-9+/]{43}=:$' }
+            Content-Disposition:
+              required: true
+              schema: { type: string, const: 'attachment; filename="project-audit.json"' }
+          content:
+            application/json:
+              schema: { "$ref": "#/components/schemas/ProjectAuditExport" }
+        '400': { "$ref": "#/components/responses/BadRequest" }
+        '401': { "$ref": "#/components/responses/Unauthenticated" }
+        '403': { "$ref": "#/components/responses/Forbidden" }
+        '404': { "$ref": "#/components/responses/NotFound" }
+        '503': { "$ref": "#/components/responses/Unavailable" }
+        default: { "$ref": "#/components/responses/Problem" }
   "/v1/audit-records":
     parameters:
     - "$ref": "#/components/parameters/TenantId"
@@ -2023,6 +2077,56 @@ paths:
           "$ref": "#/components/responses/Unavailable"
         default:
           "$ref": "#/components/responses/Problem"
+  "/v1/tenant-audit-records/export":
+    parameters:
+    - "$ref": "#/components/parameters/TenantId"
+    get:
+      tags: [Audit]
+      operationId: exportTenantAuditRecords
+      summary: Download a redacted tenant audit segment
+      description: >
+        Requires tenant_audit:read. One statement reads up to 100 records ordered by
+        (occurred_at,id) ascending. Use a past interval of at most 24 hours.
+        Pass both fields of next as the inclusive lower bound and keep until
+        and scope fixed. Null next ends the scan. Late commits may require
+        reconciliation. Verify Content-Digest against the original response
+        bytes before persisting. A segment does not certify archival durability.
+      parameters:
+      - name: from
+        in: query
+        required: true
+        description: Inclusive RFC 3339 timestamp, at most six fractional digits.
+        schema: { type: string, format: date-time }
+      - name: from_id
+        in: query
+        description: Inclusive UUID at from, defaults to the all-zero UUID.
+        schema: { type: string, format: uuid }
+      - name: until
+        in: query
+        required: true
+        description: Exclusive RFC 3339 timestamp, at most six fractional digits.
+        schema: { type: string, format: date-time }
+      responses:
+        '200':
+          description: A single no-store JSON download, scoped to the requested tenant
+          headers:
+            X-Request-ID: { "$ref": "#/components/headers/RequestId" }
+            Content-Digest:
+              required: true
+              description: SHA-256 of the body bytes with standard base64 encoding.
+              schema: { type: string, pattern: '^sha-256=:[a-zA-Z0-9+/]{43}=:$' }
+            Content-Disposition:
+              required: true
+              schema: { type: string, const: 'attachment; filename="tenant-audit.json"' }
+          content:
+            application/json:
+              schema: { "$ref": "#/components/schemas/TenantAuditExport" }
+        '400': { "$ref": "#/components/responses/BadRequest" }
+        '401': { "$ref": "#/components/responses/Unauthenticated" }
+        '403': { "$ref": "#/components/responses/Forbidden" }
+        '404': { "$ref": "#/components/responses/NotFound" }
+        '503': { "$ref": "#/components/responses/Unavailable" }
+        default: { "$ref": "#/components/responses/Problem" }
   "/v1/tenant-audit-records":
     parameters:
     - "$ref": "#/components/parameters/TenantId"
@@ -5578,6 +5682,7 @@ components:
         runner_version: { type: string, minLength: 1, maxLength: 64 }
     AuditRecord:
       type: object
+      additionalProperties: false
       required:
       - id
       - tenant_id
@@ -5632,6 +5737,54 @@ components:
           format: date-time
         runtime_approval:
           "$ref": "#/components/schemas/RuntimeApproval"
+    AuditExportBoundary:
+      type: object
+      additionalProperties: false
+      required: [from, from_id]
+      description: Inclusive lower bound of the next segment. Keep the exact timestamp and UUID.
+      properties:
+        from: { type: string, format: date-time }
+        from_id: { type: string, format: uuid }
+    ProjectAuditExport:
+      type: object
+      additionalProperties: false
+      required: [format, tenant_id, project_id, from, from_id, until, record_count, items, next]
+      properties:
+        format: { type: string, const: knotsandbox.audit.v1 }
+        tenant_id: { type: string, format: uuid }
+        project_id: { type: string, format: uuid }
+        from: { type: string, format: date-time }
+        from_id: { type: [string, 'null'], format: uuid }
+        until: { type: string, format: date-time }
+        record_count: { type: integer, minimum: 0, maximum: 100 }
+        items:
+          type: array
+          maxItems: 100
+          items: { "$ref": "#/components/schemas/AuditRecord" }
+        next:
+          oneOf:
+          - { type: 'null' }
+          - { "$ref": "#/components/schemas/AuditExportBoundary" }
+    TenantAuditExport:
+      type: object
+      additionalProperties: false
+      required: [format, tenant_id, project_id, from, from_id, until, record_count, items, next]
+      properties:
+        format: { type: string, const: knotsandbox.audit.v1 }
+        tenant_id: { type: string, format: uuid }
+        project_id: { type: 'null' }
+        from: { type: string, format: date-time }
+        from_id: { type: [string, 'null'], format: uuid }
+        until: { type: string, format: date-time }
+        record_count: { type: integer, minimum: 0, maximum: 100 }
+        items:
+          type: array
+          maxItems: 100
+          items: { "$ref": "#/components/schemas/TenantAuditRecord" }
+        next:
+          oneOf:
+          - { type: 'null' }
+          - { "$ref": "#/components/schemas/AuditExportBoundary" }
     AuditRecordPage:
       type: object
       required:

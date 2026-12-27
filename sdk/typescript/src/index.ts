@@ -6,6 +6,7 @@ import { validatePodResourceEvidence } from "./resource-observation.js";
 
 export * from "./transport.js";
 export * from "./events.js";
+export * from "./audit-export.js";
 export * from "./output-stream.js";
 export * from "./files.js";
 export * from "./terminal.js";

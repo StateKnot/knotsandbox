@@ -28,6 +28,8 @@ use crate::{
     service_clients::{RegisterServiceClient, ServiceClientMutationResult, UpdateServiceClient},
 };
 
+mod audit_export;
+
 pub struct AppState {
     pub database: Database,
     pub auth: JwtAuthenticator,
@@ -169,7 +171,9 @@ pub fn router_with_automations(
         .route("/v1/events", get(list_events))
         .route("/v1/events/stream", get(crate::event_stream::stream_events))
         .route("/v1/audit-records", get(list_audit_records))
+        .route("/v1/audit-records/export", get(audit_export::project))
         .route("/v1/tenant-audit-records", get(list_tenant_audit_records))
+        .route("/v1/tenant-audit-records/export", get(audit_export::tenant))
         .route(
             "/v1/instances/{id}/executions",
             axum::routing::post(create_execution),

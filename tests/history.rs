@@ -267,11 +267,9 @@ async fn histories_hide_cross_scope_resources_and_recheck_revocation_even_with_v
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "Requires real PostgreSQL 17+, both TEST_*DATABASE_URL credentials and a loopback mock JWKS listener"]
-async fn signed_http_history_contract_is_paginated_redacted_and_revocable() -> anyhow::Result<()> {
-    let _serial = support::serial().await;
-    let data = HistoryFixture::new().await?;
+async fn signed_history_app(
+    data: &HistoryFixture,
+) -> anyhow::Result<(Router, String, tokio::task::JoinHandle<std::io::Result<()>>)> {
     let jwk: Value = serde_json::from_str(include_str!("fixtures/auth/jwk-a.json"))?;
     let kid = jwk["kid"].as_str().context("No kid")?.to_owned();
     let keys = json!({"keys":[jwk]});
@@ -320,6 +318,15 @@ async fn signed_http_history_contract_is_paginated_redacted_and_revocable() -> a
         default_ttl_seconds: 300,
         max_ttl_seconds: 86400,
     }));
+    Ok((app, token, server))
+}
+
+#[tokio::test]
+#[ignore = "Requires real PostgreSQL 17+, both TEST_*DATABASE_URL credentials and a loopback mock JWKS listener"]
+async fn signed_http_history_contract_is_paginated_redacted_and_revocable() -> anyhow::Result<()> {
+    let _serial = support::serial().await;
+    let data = HistoryFixture::new().await?;
+    let (app, token, server) = signed_history_app(&data).await?;
     for kind in ["operations", "events", "audit-records"] {
         let path = format!("/v1/{kind}?project_id={}&limit=2", data.query.project_id);
         let request = |path: &str| {
@@ -422,5 +429,185 @@ async fn legacy_lifecycle_receipt_and_operation_detail_withhold_raw_error_fields
         json!({"code":"DEPENDENCY_UNAVAILABLE","retryable":true})
     );
     assert!(!replay.to_string().contains("PRIVATE-MARKER"));
+    Ok(())
+}
+
+async fn revoke_during_read<T>(
+    f: &Fixture,
+    action: &str,
+    table: &str,
+    read: impl Future<Output = T>,
+) -> anyhow::Result<T> {
+    use tokio::time::{Duration, sleep, timeout};
+    let mut lock = f.owner_transaction().await?;
+    sqlx::query(&format!("LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE"))
+        .execute(&mut *lock)
+        .await?;
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *lock)
+        .await?;
+    let revoke = async {
+        let waiting = async {
+            loop {
+                let blocked: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))",
+                ).bind(pid).fetch_one(&f.owner).await?;
+                if blocked {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        };
+        timeout(Duration::from_secs(2), waiting)
+            .await
+            .context("history read did not wait on PostgreSQL")??;
+        let changed = sqlx::query(
+            "UPDATE grants SET enabled=false WHERE tenant_id=$1 AND principal_id=$2 AND action=$3",
+        )
+        .bind(f.actor.tenant_id)
+        .bind(f.actor.principal_id)
+        .bind(action)
+        .execute(&mut *lock)
+        .await?;
+        assert_eq!(changed.rows_affected(), 1);
+        lock.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (result, change) = tokio::join!(read, revoke);
+    change?;
+    Ok(result)
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL with independent owner and API roles"]
+async fn project_histories_recheck_grants_after_lock_wait() -> anyhow::Result<()> {
+    let _serial = support::serial().await;
+    let data = HistoryFixture::new().await?;
+    let f = &data.fixture;
+    for (kind, action, table) in [
+        ("operations", "operations:read", "operations"),
+        ("events", "events:read", "domain_events"),
+        ("audit-records", "audit:read", "audit_events"),
+    ] {
+        let page =
+            revoke_during_read(f, action, table, data.list(kind, &f.actor, &data.query)).await?;
+        assert!(
+            matches!(page, Err(e) if e.status == StatusCode::NOT_FOUND),
+            "{kind} disclosed a page after its grant was revoked"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "signed audit export over disposable PostgreSQL and loopback JWKS"]
+async fn project_audit_exports_redacted_verifiable_segments_without_losing_equal_times()
+-> anyhow::Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use sha2::{Digest, Sha256};
+    let _guard = support::serial().await;
+    let data = HistoryFixture::new().await?;
+    let f = &data.fixture;
+    let (app, token, server) = signed_history_app(&data).await?;
+    let path = "/v1/audit-records/export";
+    let from = "2024-01-02T03:04:05.123456Z";
+    let until = "2024-01-02T03:04:05.123457Z";
+    let project = data.query.project_id;
+    let mut tx = f.owner_transaction().await?;
+    let mut ids:Vec<Uuid>=sqlx::query_scalar("INSERT INTO audit_events(tenant_id,project_id,request_id,action,outcome,details,occurred_at)
+        SELECT $1,$2,gen_random_uuid(),'export.test','ACCEPTED',$3,$4 FROM generate_series(1,101) RETURNING id")
+        .bind(f.actor.tenant_id).bind(project).bind(json!({"command":"PRIVATE_MARKER"}))
+        .bind(from.parse::<DateTime<Utc>>()?).fetch_all(&mut *tx).await?;
+    ids.sort();
+    sqlx::query("INSERT INTO audit_events(tenant_id,project_id,request_id,action,outcome,occurred_at)
+        VALUES($1,$2,gen_random_uuid(),'too.late','FAILED',$3),($1,NULL,gen_random_uuid(),'account.only','FAILED',$4)")
+        .bind(f.actor.tenant_id).bind(project).bind(until.parse::<DateTime<Utc>>()?).bind(from.parse::<DateTime<Utc>>()?)
+        .execute(&mut *tx).await?;
+    tx.commit().await?;
+    let read = |q: String| {
+        let app = app.clone();
+        let req = Request::builder()
+            .uri(format!("{path}?{q}"))
+            .header("authorization", format!("Bearer {token}"))
+            .header("x-tenant-id", f.actor.tenant_id.to_string())
+            .body(Body::empty());
+        async move { Ok::<_, anyhow::Error>(app.oneshot(req?).await?) }
+    };
+    let query = format!("project_id={project}&from={from}&until={until}");
+    let mut observed = Vec::new();
+    let mut q = query.clone();
+    for page in 0..2 {
+        let response = read(q.clone()).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert_eq!(
+            response.headers()["content-disposition"],
+            "attachment; filename=\"project-audit.json\""
+        );
+        let digest = response.headers()["content-digest"].to_str()?.to_owned();
+        let bytes = response.into_body().collect().await?.to_bytes();
+        assert_eq!(
+            digest,
+            format!("sha-256=:{}:", STANDARD.encode(Sha256::digest(&bytes)))
+        );
+        let body: Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(body["format"], "knotsandbox.audit.v1");
+        assert_eq!(body["tenant_id"], json!(f.actor.tenant_id));
+        assert_eq!(body["project_id"], json!(project));
+        assert_eq!(body["from"], from);
+        assert_eq!(body["until"], until);
+        assert!(!body.to_string().contains("PRIVATE_MARKER"));
+        let rows = body["items"].as_array().context("export records")?;
+        assert_eq!(rows.len(), if page == 0 { 100 } else { 1 });
+        assert_eq!(body["record_count"], rows.len());
+        for item in rows {
+            assert_eq!(item["action"], "export.test");
+            assert!(item.get("details").is_none());
+            observed.push(serde_json::from_value::<Uuid>(item["id"].clone())?);
+        }
+        if page == 0 {
+            assert_eq!(body["next"], json!({"from":from,"from_id":ids[100]}));
+            assert_eq!(
+                bytes,
+                read(q.clone())
+                    .await?
+                    .into_body()
+                    .collect()
+                    .await?
+                    .to_bytes()
+            );
+            q = format!("{query}&from_id={}", ids[100]);
+        } else {
+            assert_eq!(body["from_id"], json!(ids[100]));
+            assert_eq!(body.get("next"), Some(&Value::Null));
+        }
+    }
+    assert_eq!(observed, ids);
+    for bad in [
+        format!("from={from}&until={until}"),
+        format!("{query}&raw=true"),
+        format!("project_id={project}&from={until}&until={from}"),
+        format!("project_id={project}&from={from}&until=2024-01-04T00:00:00Z"),
+        format!(
+            "project_id={project}&from=2024-01-01T00:00:00.0000001Z&until=2024-01-01T01:00:00Z"
+        ),
+        format!("project_id={project}&from=2099-01-01T00:00:00Z&until=2099-01-01T01:00:00Z"),
+    ] {
+        assert_eq!(read(bad).await?.status(), StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(
+        read(format!(
+            "project_id={}&from={from}&until={until}",
+            Uuid::new_v4()
+        ))
+        .await?
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    let denied = revoke_during_read(f, "audit:read", "audit_events", read(q.clone())).await??;
+    assert_eq!(read(q).await?.status(), StatusCode::NOT_FOUND);
+    assert_eq!(denied.status(), StatusCode::NOT_FOUND);
+    assert!(!denied.headers().contains_key("content-digest"));
+    server.abort();
     Ok(())
 }

@@ -47,6 +47,11 @@ impl HistoryRow for TenantAuditRecord {
     }
 }
 
+pub(crate) const TENANT_AUDIT_SELECT: &str =
+    "SELECT a.id,a.tenant_id,a.project_id,a.actor_principal_id,a.request_id,
+             a.operation_id,a.resource_id,a.action,a.outcome,a.occurred_at
+             FROM audit_events a WHERE a.tenant_id=$1 AND a.project_id IS NULL";
+
 impl Database {
     pub async fn list_tenant_audit_records(
         &self,
@@ -68,14 +73,12 @@ impl Database {
             .fetch_one(&mut *tx)
             .await?;
         let window = Window::new(&scope, actor, READ_ACTION, signer, now)?;
-        let rows = sqlx::query_as::<_, TenantAuditRecord>(
-            "SELECT a.id,a.tenant_id,a.project_id,a.actor_principal_id,a.request_id,\
-             a.operation_id,a.resource_id,a.action,a.outcome,a.occurred_at \
-             FROM audit_events a WHERE a.tenant_id=$1 AND a.project_id IS NULL \
+        let rows = sqlx::query_as::<_, TenantAuditRecord>(&format!(
+            "{TENANT_AUDIT_SELECT}
              AND a.occurred_at<=$2 \
              AND ($3::timestamptz IS NULL OR (a.occurred_at,a.id)<($3,$4)) \
-             ORDER BY a.occurred_at DESC,a.id DESC LIMIT $5",
-        )
+             ORDER BY a.occurred_at DESC,a.id DESC LIMIT $5"
+        ))
         .bind(actor.tenant_id)
         .bind(window.cutoff)
         .bind(window.after_time)
@@ -93,7 +96,10 @@ impl Database {
     }
 }
 
-async fn authorize(tx: &mut Transaction<'_, Postgres>, actor: &Actor) -> Result<(), ApiError> {
+pub(crate) async fn authorize(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: &Actor,
+) -> Result<(), ApiError> {
     let identity = actor.authorization.as_ref();
     if identity.is_some_and(|identity| !identity.permits(READ_ACTION)) {
         return Err(ApiError::new(

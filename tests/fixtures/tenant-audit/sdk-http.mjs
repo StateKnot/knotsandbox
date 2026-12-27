@@ -1,7 +1,7 @@
 // Actual generated transport -> signed Rust TCP interface -> PostgreSQL.
 // Credentials arrive only through stdin; failures expose no request or token.
 import assert from "node:assert/strict";
-import { createSandboxClient } from "../../../sdk/typescript/dist/index.js";
+import { createSandboxClient, downloadAuditSegment, AuditExportError } from "../../../sdk/typescript/dist/index.js";
 try {
   let input = "";
   for await (const chunk of process.stdin) {
@@ -42,6 +42,21 @@ try {
     assert.equal(next.data.cutoff, first.data.cutoff);
     assert.notEqual(next.data.items[0].id, first.data.items[0].id);
     assert.equal(calls, 2);
+  }
+  const now = Date.now();
+  const download = () => downloadAuditSegment(client, {
+    scope: "tenant", tenantId, from: new Date(now - 7200000).toISOString(),
+    until: new Date(now - 30000).toISOString(),
+  });
+  if (phase === "REVOKED") {
+    await assert.rejects(download(), error => error instanceof AuditExportError &&
+      error.status === 404 && error.code === "RESOURCE_NOT_FOUND");
+  } else {
+    const { bytes, segment } = await download();
+    assert.equal(segment.record_count, 3);
+    assert.equal(segment.next, null);
+    assert.ok(segment.items.every(row => row.project_id === null && row.action === "test.tenant_history"));
+    assert.ok(!Buffer.from(bytes).toString().includes("PRIVATE_TENANT_AUDIT_MARKER"));
   }
   process.stdout.write(JSON.stringify({ phase, status: first.response.status, token_provider_calls: calls }));
 } catch {

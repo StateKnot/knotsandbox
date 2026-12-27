@@ -748,6 +748,40 @@ async fn signed_http_and_actual_node_sdk_tenant_audit_contract_is_redacted_and_r
             "reject unsupported query or invalid continuation"
         );
     }
+    let from = (Utc::now() - chrono::Duration::hours(2))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let until = (Utc::now() - chrono::Duration::seconds(30))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let export = format!("/v1/tenant-audit-records/export?from={from}&until={until}");
+    let segment = app.clone().oneshot(request(&export)?).await?;
+    assert_eq!(segment.status(), StatusCode::OK);
+    assert_eq!(
+        segment.headers()["content-disposition"],
+        "attachment; filename=\"tenant-audit.json\""
+    );
+    let raw = segment.into_body().collect().await?.to_bytes();
+    let batch: Value = serde_json::from_slice(&raw)?;
+    assert_eq!(batch["record_count"], 3);
+    assert_eq!(batch.get("project_id"), Some(&Value::Null));
+    assert!(!batch.to_string().contains("PRIVATE_TENANT_AUDIT_MARKER"));
+    for row in batch["items"].as_array().context("tenant export")? {
+        assert_eq!(row.get("project_id"), Some(&Value::Null));
+        assert_eq!(row["action"], "test.tenant_history");
+        assert!(row.get("details").is_none());
+    }
+    let mixed = format!("{export}&project_id={}", f.request.project_id);
+    assert_eq!(
+        app.clone().oneshot(request(&mixed)?).await?.status(),
+        StatusCode::BAD_REQUEST
+    );
+    let project = format!(
+        "/v1/audit-records/export?project_id={}&from={from}&until={until}",
+        f.request.project_id
+    );
+    assert_eq!(
+        app.clone().oneshot(request(&project)?).await?.status(),
+        StatusCode::NOT_FOUND
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let api = tokio::spawn({
@@ -760,6 +794,7 @@ async fn signed_http_and_actual_node_sdk_tenant_audit_contract_is_redacted_and_r
         let mut tx=f.owner_transaction().await?;
         sqlx::query("UPDATE grants SET enabled=false WHERE tenant_id=$1 AND principal_id=$2 AND action='tenant_audit:read'").bind(f.actor.tenant_id).bind(f.actor.principal_id).execute(&mut *tx).await?;
         tx.commit().await?;
+        assert_eq!(app.clone().oneshot(request(&export)?).await?.status(),StatusCode::NOT_FOUND);
         let denied=app.oneshot(request(&format!("/v1/tenant-audit-records?limit=1&cursor={cursor}"))?).await?;
         ensure!(denied.status()==StatusCode::NOT_FOUND,"HTTP old cursor rechecks current grant");
         node_sdk(&origin,&f,&token,"REVOKED").await?;
