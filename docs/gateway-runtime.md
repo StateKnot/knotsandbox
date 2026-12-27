@@ -1,5 +1,7 @@
 # 执行网关运行合同
 
+[交互终端传输协议](terminal-transport.md)使用独立的 PTY 连接。此处的命令网关只领取命令和已有的文件操作。终端尚未开放给调用方，禁止把交互会话作为普通 EXECUTE 重试。
+
 此网关实现控制面持久派发、单次 Kubernetes exec、受限输出协议、原生 OSS 分块持久化和故障安全停止。它不能证明 guest 内没有恶意后台进程，也不把 Pod 消失或 runner 回执当作 VM 已终止。当前本地验证覆盖真实 PostgreSQL 与 HTTP/WebSocket，Kubernetes 对象、guest 和 OSS HTTP 服务使用测试替身；目标 Kata/Cilium/CSI 集群与真实 OSS 尚未验收。
 
 ## 启动和凭据

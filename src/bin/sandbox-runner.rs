@@ -10,6 +10,7 @@ use uuid::Uuid;
 enum Command {
     Idle,
     Health,
+    Terminal,
     Exec(ExecBinding),
     FileTransfer(sandbox_platform::file_transfer::protocol::FileBinding),
 }
@@ -18,6 +19,17 @@ fn parse_command(args: &[String]) -> Option<Command> {
     match args {
         [action] if action == "idle" => Some(Command::Idle),
         [action] if action == "health" => Some(Command::Health),
+        [action, session_flag, session, attempt_flag, attempt]
+            if action == "terminal"
+                && session_flag == "--session-id"
+                && attempt_flag == "--dispatch-attempt-id"
+                && [session, attempt].iter().all(|id| {
+                    Uuid::parse_str(id)
+                        .is_ok_and(|value| !value.is_nil() && value.to_string() == id.as_str())
+                }) =>
+        {
+            Some(Command::Terminal)
+        }
         [
             action,
             execution_flag,
@@ -64,11 +76,17 @@ async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(command) = parse_command(&args) else {
         eprintln!(
-            "usage: sandbox-runner idle|health|exec --execution-id UUID --dispatch-attempt-id UUID|file-transfer --transfer-id UUID --dispatch-attempt-id UUID"
+            "usage: sandbox-runner idle|health|exec --execution-id UUID --dispatch-attempt-id UUID|file-transfer --transfer-id UUID --dispatch-attempt-id UUID|terminal --session-id UUID --dispatch-attempt-id UUID"
         );
         return ExitCode::from(64);
     };
     match command {
+        Command::Terminal => {
+            // A successful exec replaces this process and preserves the remote
+            // PTY and its exit status. Never print client data on failure.
+            let _ = start_terminal();
+            ExitCode::from(70)
+        }
         Command::Idle => match idle().await {
             Ok(()) => ExitCode::SUCCESS,
             Err(_) => ExitCode::from(70),
@@ -141,6 +159,45 @@ async fn main() -> ExitCode {
             }
         }
     }
+}
+
+/// Kubernetes provides the controlling PTY. The guest does not authorize a
+/// session and never accepts a shell command, path or environment via argv.
+fn start_terminal() -> std::io::Result<()> {
+    use nix::unistd::{getegid, geteuid};
+    use std::{
+        io::{self, IsTerminal},
+        os::unix::process::CommandExt,
+    };
+
+    let (input, output, error) = (io::stdin(), io::stdout(), io::stderr());
+    if geteuid().as_raw() != 1000
+        || getegid().as_raw() != 1000
+        || !input.is_terminal()
+        || !output.is_terminal()
+        || !error.is_terminal()
+        || !std::fs::symlink_metadata("/workspace")?.is_dir()
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let tty = nix::sys::stat::fstat(&input)?;
+    for other in [
+        nix::sys::stat::fstat(&output)?,
+        nix::sys::stat::fstat(&error)?,
+    ] {
+        if (tty.st_dev, tty.st_ino, tty.st_rdev) != (other.st_dev, other.st_ino, other.st_rdev) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+    }
+    Err(std::process::Command::new("/bin/sh")
+        .arg("-i")
+        .current_dir("/workspace")
+        .env_clear()
+        .env("HOME", "/workspace")
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .env("TERM", "xterm-256color")
+        .env("LANG", "C.UTF-8")
+        .exec())
 }
 
 async fn shutdown_signal() -> std::io::Result<()> {

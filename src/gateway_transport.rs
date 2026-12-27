@@ -113,7 +113,7 @@ fn exec_request(
         .map_err(|_| ExecTransportError::Protocol)
 }
 
-fn bounded_config() -> WebSocketConfig {
+pub(crate) fn bounded_config() -> WebSocketConfig {
     WebSocketConfig::default()
         .read_buffer_size(8192)
         .write_buffer_size(0)

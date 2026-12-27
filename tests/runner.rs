@@ -444,3 +444,44 @@ mod linux {
         assert!(matches!(frames[0].event, RunnerEvent::Error { .. }));
     }
 }
+
+#[test]
+fn terminal_entry_requires_fixed_flags_and_canonical_ids_before_tty_setup() -> anyhow::Result<()> {
+    let session = Uuid::new_v4().to_string();
+    let attempt = Uuid::new_v4().to_string();
+    let arguments = [
+        "terminal",
+        "--session-id",
+        &session,
+        "--dispatch-attempt-id",
+        &attempt,
+    ]
+    .map(str::to_owned);
+    let run = |args: &[String]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_sandbox-runner"))
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .output()
+    };
+    let denied = run(&arguments)?;
+    assert_eq!(denied.status.code(), Some(70));
+    assert!(denied.stdout.is_empty());
+    for (index, value) in [
+        (1, "--execution-id".to_owned()),
+        (2, Uuid::nil().to_string()),
+        (2, session.replace('-', "")),
+        (3, "--session-id".to_owned()),
+        (4, Uuid::nil().to_string()),
+    ] {
+        let mut bad = arguments.clone();
+        bad[index] = value;
+        assert_eq!(run(&bad)?.status.code(), Some(64));
+    }
+    let mut extra = arguments.to_vec();
+    extra.push("--command=private-marker".to_owned());
+    let denied = run(&extra)?;
+    assert_eq!(denied.status.code(), Some(64));
+    assert!(denied.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&denied.stderr).contains("private-marker"));
+    Ok(())
+}

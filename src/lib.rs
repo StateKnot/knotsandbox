@@ -61,6 +61,7 @@ mod oss_signing;
 pub mod output_store;
 
 pub mod gateway_transport;
+pub mod terminal_transport;
 
 pub mod gateway;
 
