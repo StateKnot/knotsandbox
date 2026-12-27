@@ -303,8 +303,11 @@ impl FixtureRuntime {
             )
             .await
             .map_err(api_failure)?;
+        self.claim_stop(accepted.body.operation.id).await
+    }
+    async fn claim_stop(&self, operation: Uuid) -> anyhow::Result<Claim> {
         let mut tx = self.f.owner_transaction().await?;
-        sqlx::query("UPDATE operations SET next_attempt_at=(SELECT COALESCE(min(eligible_at),clock_timestamp())-interval '1 day' FROM operation_dispatch WHERE queue_role='TERMINATION') WHERE tenant_id=$1 AND id=$2").bind(self.f.actor.tenant_id).bind(accepted.body.operation.id).execute(&mut *tx).await?;
+        sqlx::query("UPDATE operations SET next_attempt_at=(SELECT COALESCE(min(eligible_at),clock_timestamp())-interval '1 day' FROM operation_dispatch WHERE queue_role='TERMINATION') WHERE tenant_id=$1 AND id=$2").bind(self.f.actor.tenant_id).bind(operation).execute(&mut *tx).await?;
         tx.commit().await?;
         let claim = self
             .engine
@@ -313,7 +316,7 @@ impl FixtureRuntime {
             .map_err(api_failure)?
             .context("termination claim")?;
         ensure!(
-            claim.operation_id == accepted.body.operation.id,
+            claim.operation_id == operation,
             "test must claim own prioritized op"
         );
         Ok(claim)
@@ -411,15 +414,19 @@ pub(crate) fn cleanup_runtime(
         requests,
     )
 }
-#[tokio::test]
-#[ignore = "Requires local PostgreSQL and dedicated TEST_TERMINATION_DATABASE_URL plus real loopback mTLS"]
-async fn verified_stop_releases_compute_and_unknown_execution_only_after_volume_cleanup()
--> anyhow::Result<()> {
-    let _serial = test_support_db::serial().await;
-    let f = FixtureRuntime::new(true).await?;
+async fn dispatch_and_cancel(
+    f: &FixtureRuntime,
+    gateway: &OperationEngine,
+) -> anyhow::Result<(crate::model::Execution, Claim)> {
     f.running().await?;
     let mut tx = f.f.owner_transaction().await?;
-    for action in ["executions:create", "executions:read"] {
+    for action in [
+        "executions:create",
+        "executions:read",
+        "executions:cancel",
+        "audit:read",
+        "events:read",
+    ] {
         sqlx::query(
             "INSERT INTO grants(tenant_id,project_id,principal_id,action) VALUES($1,$2,$3,$4)",
         )
@@ -462,13 +469,137 @@ async fn verified_stop_releases_compute_and_unknown_execution_only_after_volume_
             .body
             .resource;
     let mut tx = f.f.owner_transaction().await?;
-    sqlx::query("UPDATE executions SET dispatch_attempt_id=gen_random_uuid(),dispatch_attempted_at=clock_timestamp(),dispatch_lease_token=1,status='DISPATCHING' WHERE tenant_id=$1 AND id=$2").bind(f.f.actor.tenant_id).bind(execution.id).execute(&mut *tx).await?;
-    sqlx::query("UPDATE executions SET status='OUTCOME_UNKNOWN',termination_status='UNKNOWN' WHERE tenant_id=$1 AND id=$2").bind(f.f.actor.tenant_id).bind(execution.id).execute(&mut *tx).await?;
+    sqlx::query("UPDATE operations SET next_attempt_at=(SELECT COALESCE(min(eligible_at),clock_timestamp())-interval '1 day' FROM operation_dispatch WHERE queue_role='GATEWAY') WHERE tenant_id=$1 AND id=$2")
+        .bind(f.f.actor.tenant_id).bind(execution.operation_id).execute(&mut *tx).await?;
     tx.commit().await?;
-    let claim = f.accept(InstanceAction::Stop).await?;
+    let worker = gateway
+        .claim_execution()
+        .await
+        .map_err(api_failure)?
+        .context("gateway claim")?;
+    assert_eq!(worker.operation_id, execution.operation_id);
+    let identity = crate::execution::DispatchIdentity {
+        runtime_generation: f.launch.generation,
+        launch_id: f.launch.launch_id,
+        pod_uid: f.launch.pod_uid,
+        cluster_epoch: f.node.cluster_epoch,
+    };
+    let prepared = gateway
+        .database
+        .begin_execution_dispatch(gateway, &worker, execution.id, identity)
+        .await
+        .map_err(api_failure)?;
+    // Exercise the database CONNECT gate without claiming a live Kubernetes webhook.
+    let admitted: bool = sqlx::query_scalar("SELECT sandbox_admit_execution_connect($1,$2,$3,$4)")
+        .bind(f.f.actor.tenant_id)
+        .bind(execution.id)
+        .bind(prepared.dispatch_attempt_id)
+        .bind(Uuid::new_v4())
+        .fetch_one(&f.f.owner)
+        .await?;
+    assert!(admitted);
+    let sent =
+        f.f.database
+            .get_execution(&f.f.actor, execution.id)
+            .await
+            .map_err(api_failure)?;
+    let cancelled =
+        f.f.database
+            .cancel_execution(
+                &f.f.actor,
+                execution.id,
+                &crate::model::CancelExecution {
+                    hard_stop_instance: true,
+                },
+                "cancel-dispatched",
+                sent.version,
+            )
+            .await
+            .map_err(api_failure)?
+            .body;
+    assert_eq!(cancelled.resource.status, "OUTCOME_UNKNOWN");
+    assert_eq!(cancelled.resource.termination_status, "PENDING");
+    assert!(cancelled.resource.slot_held);
+    let stop = f.claim_stop(cancelled.operation.id).await?;
+    Ok((execution, stop))
+}
+
+async fn check_execution_history(
+    f: &FixtureRuntime,
+    execution: &crate::model::Execution,
+    confirmed: bool,
+) -> anyhow::Result<()> {
+    use crate::history::{CursorSigner, HistoryQuery};
+    let signer =
+        CursorSigner::from_json(include_str!("../tests/fixtures/history/cursor-keys.json"))?;
+    let query = HistoryQuery {
+        project_id: f.launch.project_id,
+        instance_id: Some(f.launch.instance_id),
+        limit: Some(100),
+        cursor: None,
+    };
+    let events =
+        f.f.database
+            .list_events(&f.f.actor, &query, &signer)
+            .await
+            .map_err(api_failure)?;
+    let audits =
+        f.f.database
+            .list_audit_records(&f.f.actor, &query, &signer)
+            .await
+            .map_err(api_failure)?;
+    let terminal: Vec<_> = events
+        .items
+        .iter()
+        .filter(|e| e.event_type == "execution.vm_terminated")
+        .collect();
+    let records: Vec<_> = audits
+        .items
+        .iter()
+        .filter(|a| a.action == "executions:vm_terminated")
+        .collect();
+    assert_eq!(
+        (terminal.len(), records.len()),
+        (usize::from(confirmed), usize::from(confirmed))
+    );
+    if confirmed {
+        let (event, audit) = (terminal[0], records[0]);
+        assert_eq!(event.aggregate_id, execution.id);
+        assert_eq!(event.aggregate_version, execution.version);
+        assert_eq!(event.operation_id, Some(execution.operation_id));
+        assert_eq!(audit.resource_id, Some(execution.id));
+        assert_eq!(audit.operation_id, event.operation_id);
+        assert_eq!(audit.request_id, event.request_id);
+        assert_eq!(audit.outcome, "SUCCEEDED");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires local PostgreSQL, dedicated gateway and termination roles and real loopback mTLS"]
+async fn verified_stop_releases_compute_and_unknown_execution_only_after_volume_cleanup()
+-> anyhow::Result<()> {
+    let _serial = test_support_db::serial().await;
+    let verified = Fixture::prepare_verified_connections().await?;
+    sqlx::raw_sql(include_str!("../scripts/sql/gateway-role.sql"))
+        .execute(&verified.owner())
+        .await?;
+    let termination = verified
+        .runtime("TEST_TERMINATION_DATABASE_URL", "sandbox_termination", 5)
+        .await?;
+    let db = verified
+        .runtime("TEST_GATEWAY_DATABASE_URL", "sandbox_gateway", 4)
+        .await?;
+    let gateway = OperationEngine::new(
+        db.database_for("sandbox_gateway")?,
+        "cancel-test-gateway".into(),
+    )?;
+    let f = FixtureRuntime::new_with_verified_connections(true, &verified, &termination).await?;
+    let (execution, claim) = Box::pin(dispatch_and_cancel(&f, &gateway)).await?;
     let (proof, id) = f.proof(&claim).await?;
     let (pending, _) = cleanup_runtime(&f.launch, true);
     assert!(pending.cleanup(&proof).await?.is_none());
+    check_execution_history(&f, &execution, false).await?;
     assert_eq!(f.pending_dimension("CPU_MILLIS").await?, 2000);
     assert_eq!(f.pending_dimension("EXECUTIONS").await?, 2);
     let (runtime, _) = cleanup_runtime(&f.launch, false);
@@ -502,6 +633,7 @@ async fn verified_stop_releases_compute_and_unknown_execution_only_after_volume_
     assert_eq!(got.status, "OUTCOME_UNKNOWN");
     assert_eq!(got.termination_status, "CONFIRMED");
     assert!(!got.slot_held);
+    check_execution_history(&f, &got, true).await?;
     let mut tx = f.f.owner_transaction().await?;
     let ws: String =
         sqlx::query_scalar("SELECT status FROM workspaces WHERE tenant_id=$1 AND id=$2")

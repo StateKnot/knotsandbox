@@ -37,7 +37,7 @@ spec.loader.exec_module(review)
 #  the ordinary test executable. Never select all ignored library tests.
 ADDITIONAL = [
     ("lifecycle_authorization", "lifecycle_authorization", "", 1, "生命周期操作的实时授权"),
-    ("gateway_ledger", "gateway_ledger", "", 6, "执行网关、单次连接与输出账本"),
+    ("gateway_ledger", "gateway_ledger", "", 9, "执行网关、单次连接与输出账本"),
     ("admission", "admission", "", 4, "运行授权与准入检查"),
     ("history", "history", "", 4, "操作记录、审计分页与权限撤回"),
     ("diagnostics", "diagnostics", "", 8, "健康诊断、范围隔离与有界锁等待"),

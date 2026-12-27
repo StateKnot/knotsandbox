@@ -198,8 +198,6 @@ impl Gateway {
                 .database
                 .stop_execution_for_safety(claim.tenant_id, snapshot.execution_id, "TRANSPORT_LOST")
                 .await?;
-            self.mark_partial_output(claim.tenant_id, snapshot.execution_id)
-                .await?;
             return Ok(());
         }
         if snapshot.now >= snapshot.deadline {
@@ -426,19 +424,10 @@ impl Gateway {
                 .database
                 .stop_execution_for_safety(claim.tenant_id, execution, reason)
                 .await?;
-            self.mark_partial_output(claim.tenant_id, execution).await?;
             Ok(())
         } else {
             self.engine.wait(claim, "WAITING_DISPATCH", code, 10).await
         }
-    }
-
-    async fn mark_partial_output(&self, tenant: Uuid, execution: Uuid) -> Result<(), ApiError> {
-        let mut tx = self.engine.database.begin(tenant).await?;
-        sqlx::query("UPDATE executions SET output_status=CASE WHEN EXISTS(SELECT 1 FROM execution_output_segments s WHERE s.tenant_id=$1 AND s.execution_id=$2) THEN 'PARTIAL' ELSE 'LOST' END WHERE tenant_id=$1 AND id=$2 AND slot_held AND status IN ('OUTCOME_UNKNOWN','TIMED_OUT','CANCELLED') AND output_status='PENDING'")
-            .bind(tenant).bind(execution).execute(&mut *tx).await?;
-        tx.commit().await?;
-        Ok(())
     }
 
     async fn persist_outputs(

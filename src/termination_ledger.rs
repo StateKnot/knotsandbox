@@ -929,8 +929,30 @@ impl Database {
             } else {
                 "CANCELLED"
             };
-            sqlx::query("UPDATE executions SET termination_status='CONFIRMED',termination_proof_id=$3,activity_completion_kind='VM_TERMINATED',slot_held=false,status=$4,completed_at=COALESCE(completed_at,clock_timestamp()),output_status=CASE WHEN output_status='PENDING' THEN 'LOST' ELSE output_status END WHERE tenant_id=$1 AND id=$2")
-                .bind(s.tenant_id).bind(id).bind(proof_id).bind(resolved).execute(&mut **tx).await?;
+            let (version, output_status): (i64, String) = sqlx::query_as(
+                "UPDATE executions SET termination_status='CONFIRMED',termination_proof_id=$3,
+                 activity_completion_kind='VM_TERMINATED',slot_held=false,status=$4,
+                 completed_at=COALESCE(completed_at,clock_timestamp()),
+                 output_status=CASE WHEN output_status='PENDING' THEN 'LOST' ELSE output_status END
+                 WHERE tenant_id=$1 AND id=$2 RETURNING version,output_status",
+            )
+            .bind(s.tenant_id)
+            .bind(id)
+            .bind(proof_id)
+            .bind(resolved)
+            .fetch_one(&mut **tx)
+            .await?;
+            // Correlate the stop request with the original EXECUTE operation.
+            // Only VM termination was established. The command may have run.
+            let details = json!({
+                "termination_proof_id":proof_id, "stop_operation_id":s.operation_id,
+                "termination_status":"CONFIRMED", "activity_completion_kind":"VM_TERMINATED",
+                "status":resolved, "output_status":output_status, "automatic_replay_allowed":false
+            });
+            sqlx::query("INSERT INTO audit_events(tenant_id,project_id,actor_principal_id,request_id,operation_id,resource_id,action,outcome,details) VALUES($1,$2,$3,$4,$5,$6,'executions:vm_terminated','SUCCEEDED',$7)")
+                .bind(s.tenant_id).bind(s.project_id).bind(s.actor_principal_id).bind(s.request_id).bind(operation).bind(id).bind(&details).execute(&mut **tx).await?;
+            sqlx::query("INSERT INTO domain_events(tenant_id,project_id,aggregate_id,aggregate_version,event_type,operation_id,request_id,payload) VALUES($1,$2,$3,$4,'execution.vm_terminated',$5,$6,$7)")
+                .bind(s.tenant_id).bind(s.project_id).bind(id).bind(version).bind(operation).bind(s.request_id).bind(details).execute(&mut **tx).await?;
             sqlx::query("UPDATE operations SET status='CANCELLED',stage='VM_TERMINATED',cancel_requested=true,lease_owner=NULL,lease_until=NULL,lease_token=lease_token+1,wait_reason=NULL,completed_at=clock_timestamp(),updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2 AND status IN('QUEUED','RUNNING','WAITING')")
                 .bind(s.tenant_id).bind(operation).execute(&mut **tx).await?;
         }

@@ -10,7 +10,7 @@ use sandbox_platform::{
     engine::{Claim, OperationEngine},
     execution::DispatchIdentity,
     gateway_ledger::{NormalProcessCompletion, StoredOutputSegment},
-    model::{CreateExecution, ExecutionResultRef, ExecutionTimeoutPolicy},
+    model::{CancelExecution, CreateExecution, ExecutionResultRef, ExecutionTimeoutPolicy},
     runner::RunSummary,
 };
 use support::{Fixture, api_failure};
@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 struct Dispatched {
     f: Fixture,
+    identity: DispatchIdentity,
     engine: OperationEngine,
     claim: Claim,
     execution: Uuid,
@@ -112,20 +113,16 @@ impl Dispatched {
             "test expected its prioritized execution"
         );
         let execution = accepted.body.resource.id;
+        let identity = DispatchIdentity {
+            runtime_generation: generation,
+            launch_id: launch,
+            pod_uid: pod,
+            cluster_epoch: epoch,
+        };
         let attempt = if dispatch {
             let prepared = engine
                 .database
-                .begin_execution_dispatch(
-                    &engine,
-                    &claim,
-                    execution,
-                    DispatchIdentity {
-                        runtime_generation: generation,
-                        launch_id: launch,
-                        pod_uid: pod,
-                        cluster_epoch: epoch,
-                    },
-                )
+                .begin_execution_dispatch(&engine, &claim, execution, identity)
                 .await
                 .map_err(api_failure)?;
             let attempt = prepared.dispatch_attempt_id;
@@ -146,12 +143,30 @@ impl Dispatched {
         };
         Ok(Self {
             f,
+            identity,
             engine,
             claim,
             execution,
             attempt,
             instance,
         })
+    }
+    fn first_segment(&self) -> StoredOutputSegment {
+        let sha = "b".repeat(64);
+        StoredOutputSegment {
+            execution_id: self.execution,
+            dispatch_attempt_id: self.attempt,
+            sequence: 0,
+            first_frame_sequence: 0,
+            last_frame_sequence: 1,
+            raw_bytes: 3,
+            object_bytes: 128,
+            sha256: sha.clone(),
+            object_key: format!(
+                "tenants/{}/executions/{}/attempts/{}/segments/0-{sha}.ndjson",
+                self.f.actor.tenant_id, self.execution, self.attempt
+            ),
+        }
     }
     fn completion(&self) -> NormalProcessCompletion {
         let sha = "a".repeat(64);
@@ -245,6 +260,11 @@ async fn unknown_or_lost_lease_cannot_be_reclassified_by_late_guest_report() -> 
     );
     d.engine
         .database
+        .record_execution_output_segment(&d.engine, &d.claim, &d.first_segment())
+        .await
+        .map_err(api_failure)?;
+    d.engine
+        .database
         .mark_execution_outcome_unknown(d.f.actor.tenant_id, d.execution, d.attempt)
         .await
         .map_err(api_failure)?;
@@ -261,15 +281,14 @@ async fn unknown_or_lost_lease_cannot_be_reclassified_by_late_guest_report() -> 
             .await
             .is_err()
     );
-    let mut tx = d.f.owner_transaction().await?;
-    let (status, slot): (String, bool) =
-        sqlx::query_as("SELECT status,slot_held FROM executions WHERE tenant_id=$1 AND id=$2")
-            .bind(d.f.actor.tenant_id)
-            .bind(d.execution)
-            .fetch_one(&mut *tx)
-            .await?;
-    assert_eq!((status.as_str(), slot), ("OUTCOME_UNKNOWN", true));
-    tx.commit().await?;
+    let got =
+        d.f.database
+            .get_execution(&d.f.actor, d.execution)
+            .await
+            .map_err(api_failure)?;
+    assert_eq!(got.status, "OUTCOME_UNKNOWN");
+    assert!(got.slot_held);
+    assert_eq!(got.output_status, "PARTIAL");
     Ok(())
 }
 
@@ -278,21 +297,7 @@ async fn unknown_or_lost_lease_cannot_be_reclassified_by_late_guest_report() -> 
 async fn output_receipts_are_immutable_idempotent_and_tenant_scoped() -> anyhow::Result<()> {
     let _scope = support::serial().await;
     let d = Dispatched::new().await?;
-    let sha = "b".repeat(64);
-    let receipt = StoredOutputSegment {
-        execution_id: d.execution,
-        dispatch_attempt_id: d.attempt,
-        sequence: 0,
-        first_frame_sequence: 0,
-        last_frame_sequence: 1,
-        raw_bytes: 3,
-        object_bytes: 128,
-        sha256: sha.clone(),
-        object_key: format!(
-            "tenants/{}/executions/{}/attempts/{}/segments/0-{sha}.ndjson",
-            d.f.actor.tenant_id, d.execution, d.attempt
-        ),
-    };
+    let receipt = d.first_segment();
     for _ in 0..2 {
         d.engine
             .database
@@ -335,6 +340,27 @@ async fn output_receipts_are_immutable_idempotent_and_tenant_scoped() -> anyhow:
             .await?;
     assert_eq!(count, 0);
     tx.commit().await?;
+    let sent =
+        d.f.database
+            .get_execution(&d.f.actor, d.execution)
+            .await
+            .map_err(api_failure)?;
+    let receipt =
+        d.f.database
+            .cancel_execution(
+                &d.f.actor,
+                d.execution,
+                &CancelExecution {
+                    hard_stop_instance: true,
+                },
+                "cancel-after-receipt",
+                sent.version,
+            )
+            .await
+            .map_err(api_failure)?
+            .body;
+    assert_eq!(receipt.resource.output_status, "PARTIAL");
+    assert!(receipt.resource.slot_held);
     // The non-owner API role cannot manufacture the trusted completion columns.
     let mut tx =
         d.f.database
@@ -416,7 +442,37 @@ async fn gateway_restart_never_reconnects_a_persisted_dispatch_and_keeps_quota()
         claimed.operation_id == d.claim.operation_id && claimed.lease_token > d.claim.lease_token,
         "recovery must advance same operation lease"
     );
+    // Even a live replacement lease cannot adopt the previous process.
+    let segment = gateway
+        .engine
+        .database
+        .record_execution_output_segment(&gateway.engine, &claimed, &d.first_segment())
+        .await;
+    let completion = gateway
+        .engine
+        .database
+        .complete_execution_process(
+            &gateway.engine,
+            &claimed,
+            d.execution,
+            d.attempt,
+            &d.completion(),
+        )
+        .await;
+    assert_eq!(
+        [
+            segment.err().map(|e| e.code),
+            completion.err().map(|e| e.code)
+        ],
+        [Some("EXECUTION_COMPLETION_FENCED"); 2]
+    );
     gateway.reconcile(&claimed).await.map_err(api_failure)?;
+    let stopped =
+        d.f.database
+            .get_execution(&d.f.actor, d.execution)
+            .await
+            .map_err(api_failure)?;
+    assert_eq!(stopped.output_status, "LOST");
     assert_eq!(
         calls.load(Ordering::SeqCst),
         0,
@@ -449,5 +505,248 @@ async fn gateway_restart_never_reconnects_a_persisted_dispatch_and_keeps_quota()
             .await
             .is_err()
     );
+    Ok(())
+}
+
+enum Interruption {
+    LeaseExpiry,
+    RevokeHardStop,
+}
+
+impl Dispatched {
+    // Force an actual event-stream wait after the gateway's initial claim check.
+    // Use the owner for contention and revocation, then inspect service reads.
+    async fn interrupt_event(
+        &self,
+        cause: Interruption,
+    ) -> anyhow::Result<impl std::future::Future<Output = anyhow::Result<()>> + '_> {
+        let mut tx = self.f.owner_transaction().await?;
+        let blocker: i32 = sqlx::query_scalar(
+            "SELECT pg_backend_pid() FROM event_stream_heads
+            WHERE tenant_id=$1 AND project_id=$2 FOR UPDATE",
+        )
+        .bind(self.claim.tenant_id)
+        .bind(self.f.request.project_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let until: Option<chrono::DateTime<chrono::Utc>> =
+            if matches!(cause, Interruption::LeaseExpiry) {
+                let mut owner = self.f.owner_transaction().await?;
+                let expiry = sqlx::query_scalar(
+                    "UPDATE operations SET lease_until=clock_timestamp()+interval '1 second'
+            WHERE tenant_id=$1 AND id=$2 RETURNING lease_until",
+                )
+                .bind(self.claim.tenant_id)
+                .bind(self.claim.operation_id)
+                .fetch_one(&mut *owner)
+                .await?;
+                owner.commit().await?;
+                Some(expiry)
+            } else {
+                None
+            };
+        Ok(async move {
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    let (waiting, expired): (bool, Option<bool>) = sqlx::query_as(
+                        "SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+                        WHERE $1=ANY(pg_blocking_pids(pid))),clock_timestamp()>=$2",
+                    )
+                    .bind(blocker)
+                    .bind(until)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    if expired.unwrap_or(waiting) {
+                        ensure!(waiting, "gateway must reach the event lock before expiry");
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                anyhow::Ok(())
+            })
+            .await??;
+            if matches!(cause, Interruption::RevokeHardStop) {
+                let changed = sqlx::query("UPDATE grants SET enabled=false WHERE tenant_id=$1 AND project_id=$2 AND principal_id=$3 AND action='instances:hard_stop' AND enabled")
+                    .bind(self.claim.tenant_id).bind(self.f.request.project_id).bind(self.f.actor.principal_id)
+                    .execute(&mut *tx).await?;
+                ensure!(
+                    changed.rows_affected() == 1,
+                    "expected one active hard-stop grant"
+                );
+            }
+            tx.commit().await?;
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+#[ignore = "Requires real TLS PostgreSQL with the dedicated gateway role"]
+async fn completion_losing_lease_in_event_wait_cannot_release_or_publish() -> anyhow::Result<()> {
+    let _scope = support::serial().await;
+    let d = Dispatched::new().await?;
+    let before =
+        d.f.database
+            .get_execution(&d.f.actor, d.execution)
+            .await
+            .map_err(api_failure)?;
+    let release = d.interrupt_event(Interruption::LeaseExpiry).await?;
+    let completion = d.completion();
+    let (result, wait) = tokio::join!(
+        d.engine.database.complete_execution_process(
+            &d.engine,
+            &d.claim,
+            d.execution,
+            d.attempt,
+            &completion
+        ),
+        release
+    );
+    wait?;
+    assert_eq!(result.err().map(|e| e.code), Some("WORKER_LEASE_LOST"));
+    let after =
+        d.f.database
+            .get_execution(&d.f.actor, d.execution)
+            .await
+            .map_err(api_failure)?;
+    assert_eq!(after.version, before.version);
+    assert!(after.slot_held);
+    assert_eq!(after.status, "DISPATCHING");
+    assert_eq!(after.output_status, "PENDING");
+    let operation =
+        d.f.database
+            .get_operation(&d.f.actor, d.claim.operation_id)
+            .await
+            .map_err(api_failure)?;
+    assert_eq!(operation.status, "RUNNING");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires TLS PostgreSQL and real execution dispatch lease loss"]
+async fn late_gateway_cannot_issue_a_command_or_acknowledge_an_output_segment() -> anyhow::Result<()>
+{
+    let _scope = support::serial().await;
+    let queued = Dispatched::setup(false, 1024).await?;
+    let release = queued.interrupt_event(Interruption::LeaseExpiry).await?;
+    let (dispatch, wait) = tokio::join!(
+        queued.engine.database.begin_execution_dispatch(
+            &queued.engine,
+            &queued.claim,
+            queued.execution,
+            queued.identity
+        ),
+        release
+    );
+    wait?;
+    let sent = Dispatched::new().await?;
+    let release = sent.interrupt_event(Interruption::LeaseExpiry).await?;
+    let segment = sent.first_segment();
+    let (published, wait) = tokio::join!(
+        sent.engine
+            .database
+            .record_execution_output_segment(&sent.engine, &sent.claim, &segment),
+        release
+    );
+    wait?;
+    assert_eq!(
+        [
+            dispatch.err().map(|e| e.code),
+            published.err().map(|e| e.code)
+        ],
+        [Some("WORKER_LEASE_LOST"), Some("WORKER_LEASE_LOST")]
+    );
+    let observed = queued
+        .f
+        .database
+        .get_execution(&queued.f.actor, queued.execution)
+        .await
+        .map_err(api_failure)?;
+    assert_eq!(observed.status, "QUEUED");
+    assert!(observed.dispatch_attempted_at.is_none());
+    assert!(observed.slot_held);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires TLS PostgreSQL with concurrent hard-stop revocation"]
+async fn revocation_during_event_wait_rolls_back_dispatch_output_and_completion()
+-> anyhow::Result<()> {
+    let _scope = support::serial().await;
+    let queued = Dispatched::setup(false, 1024).await?;
+    let release = queued.interrupt_event(Interruption::RevokeHardStop).await?;
+    let (dispatch, wait) = tokio::join!(
+        queued.engine.database.begin_execution_dispatch(
+            &queued.engine,
+            &queued.claim,
+            queued.execution,
+            queued.identity
+        ),
+        release
+    );
+    wait?;
+    let sent = Dispatched::new().await?;
+    let release = sent.interrupt_event(Interruption::RevokeHardStop).await?;
+    let segment = sent.first_segment();
+    let (published, wait) = tokio::join!(
+        sent.engine
+            .database
+            .record_execution_output_segment(&sent.engine, &sent.claim, &segment),
+        release
+    );
+    wait?;
+    let done = Dispatched::new().await?;
+    let release = done.interrupt_event(Interruption::RevokeHardStop).await?;
+    let completion = done.completion();
+    let (completed, wait) = tokio::join!(
+        done.engine.database.complete_execution_process(
+            &done.engine,
+            &done.claim,
+            done.execution,
+            done.attempt,
+            &completion
+        ),
+        release
+    );
+    wait?;
+    assert_eq!(
+        [
+            dispatch.err().map(|e| e.code),
+            published.err().map(|e| e.code),
+            completed.err().map(|e| e.code)
+        ],
+        [Some("RESOURCE_NOT_FOUND"); 3]
+    );
+    for (d, status) in [
+        (&queued, "QUEUED"),
+        (&sent, "DISPATCHING"),
+        (&done, "DISPATCHING"),
+    ] {
+        let got =
+            d.f.database
+                .get_execution(&d.f.actor, d.execution)
+                .await
+                .map_err(api_failure)?;
+        assert_eq!(got.status, status);
+        assert!(got.slot_held);
+        assert_eq!(got.output_status, "PENDING");
+    }
+    // The accepted safety policy still stops the launch. A rolled-back segment
+    // must not leave a receipt that could make its output appear recoverable.
+    sent.engine
+        .database
+        .stop_execution_for_safety(sent.f.actor.tenant_id, sent.execution, "TRANSPORT_LOST")
+        .await
+        .map_err(api_failure)?
+        .context("accepted safety stop")?;
+    let closed = sent
+        .f
+        .database
+        .get_execution(&sent.f.actor, sent.execution)
+        .await
+        .map_err(api_failure)?;
+    assert_eq!(closed.output_status, "LOST");
+    assert_eq!(closed.termination_status, "PENDING");
+    assert!(closed.slot_held);
     Ok(())
 }

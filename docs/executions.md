@@ -1,10 +1,9 @@
 # Execution API and dispatch boundary
 
-This build implements durable command acceptance, execution metadata reads and
-whole-instance cancellation. The worker currently retains commands at
-`WAITING_GATEWAY`; it does **not** remotely launch accepted commands. The database
-dispatch gate is implemented for the future verified Kubernetes exec caller.
-These APIs and database tests do not demonstrate cloud execution or VM isolation.
+The API accepts a command durably. A separately deployed [execution gateway](gateway-runtime.md)
+claims it, verifies the launch and requests a single Kubernetes exec connection.
+An acceptance receipt only confirms that the command was queued. Use execution
+metadata to track the result and whole-instance cancellation.
 
 ## Microservice contract
 
@@ -77,7 +76,9 @@ reference contains an object key scoped to
 these fields and does not return arbitrary stored JSON or Runner-supplied URLs.
 Invalid references are withheld with `output_status: LOST`; execution metadata
 and its current ETag remain readable so damaged output cannot block cancellation.
-This build has no output download or SSE-output route and issues no presigned URL.
+With `executions:output:read`, use [paginated output](execution-output.md) or
+[the resumable SSE stream](execution-output-stream.md). Neither route issues
+presigned URLs.
 
 ## Acceptance, dispatch and termination
 
@@ -108,6 +109,12 @@ worker claim, cancellation and deadline. It commits a unique attempt ID and
 `DISPATCHING` **before** returning the in-memory Runner request. Only after that
 successful commit may the caller initiate one remote exec call.
 
+Before committing a dispatch, output receipt or normal completion, the gateway
+rechecks the worker lease, initiating principal's grants, safe mode, epoch,
+template and policy approval, and time remaining. This includes time spent
+waiting for the project's event stream. A replacement worker cannot append
+segments or submit a result for an attempt issued under a previous lease.
+
 A retry finds the persisted attempt and refuses to return another dispatch.
 After an ambiguous commit or transport loss, the caller must reconcile or record
 `OUTCOME_UNKNOWN`; it must never automatically repeat the command. Dispatch
@@ -121,6 +128,12 @@ to `PENDING`. A queued execution can therefore remain `QUEUED` with an explicit
 `cancel_requested_at` while awaiting VM termination evidence. A dispatched execution
 with an uncertain result becomes `OUTCOME_UNKNOWN`.
 
+For dispatched commands, execution cancellation, an explicit safety stop or
+loss of the result closes pending output in the same transaction. A committed
+segment receipt for that attempt yields `PARTIAL`. With no receipts the status
+is `LOST`. A receipt records the stored segment index. Reads still verify the
+object's integrity.
+
 Cancellation, timeout and ambiguous transport failure retain the slot and
 EXECUTIONS quota until trusted VM termination. A guest exit receipt, guest
 `killpg`, a Pod delete request or cancellation acceptance does not establish that
@@ -130,6 +143,13 @@ background processes or the VM have stopped and must not set VM termination to
 `CONFIRMED`. Even after VM termination is `CONFIRMED`, an
 `OUTCOME_UNKNOWN` business result remains unknown. A cancellation for an older
 launch cannot stop a different current launch.
+
+After trusted termination and storage cleanup, instance history contains an
+`execution.vm_terminated` event and an `executions:vm_terminated` audit record.
+Both refer to the original execution operation and share the stop request ID.
+The event version identifies the settled execution. The audit outcome
+`SUCCEEDED` describes termination settlement only. Read the execution again
+to determine its business outcome and output status.
 
 ## Verification
 
@@ -146,5 +166,7 @@ The tests use real PostgreSQL transactions and RSA-signed access tokens. Ready
 records are owner-seeded test prerequisites; they do not represent a Kubernetes
 observation. Tests cover concurrency, idempotency, quota rollback, launch evidence,
 revocation, a single durable dispatch attempt, strong cancellation and metadata
-privacy. Production release still requires the actual exec transport, output
-storage, node-failure handling and trusted VM-termination verification.
+privacy. The local acceptance matrix also exercises the gateway and termination
+roles, admission database gate, loopback mTLS and concurrent settlement against
+simulated Kubernetes storage responses. Production verification still requires
+the target Kata runtime, storage driver, output store and node-failure tests.

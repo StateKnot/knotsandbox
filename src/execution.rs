@@ -63,6 +63,30 @@ struct ExecutionRow {
 }
 
 impl ExecutionRow {
+    // Call with the execution locked. Segment publication takes the same lock,
+    // so the receipt set cannot grow between this read and closing the writer.
+    async fn interrupted_output(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+    ) -> Result<&str, ApiError> {
+        if self.resource.output_status != "PENDING" {
+            return Ok(&self.resource.output_status);
+        }
+        let Some(attempt) = self.dispatch_attempt_id else {
+            return Ok("LOST");
+        };
+        let retained: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM execution_output_segments
+             WHERE tenant_id=$1 AND execution_id=$2 AND dispatch_attempt_id=$3)",
+        )
+        .bind(self.resource.tenant_id)
+        .bind(self.resource.id)
+        .bind(attempt)
+        .fetch_one(&mut **tx)
+        .await?;
+        Ok(if retained { "PARTIAL" } else { "LOST" })
+    }
+
     fn identity(&self) -> Result<DispatchIdentity, ApiError> {
         Ok(DispatchIdentity {
             runtime_generation: self.resource.runtime_generation,
@@ -520,19 +544,6 @@ impl Database {
                 "Stored runner request exceeds the protocol input limit",
             ));
         }
-        let remaining = (execution
-            .resource
-            .deadline
-            .min(instance.compute_lease_expires_at)
-            - now)
-            .num_seconds();
-        if remaining < 1 {
-            return Err(ApiError::conflict(
-                "EXECUTION_DEADLINE_EXPIRED",
-                "Execution deadline elapsed before a dispatch attempt",
-            ));
-        }
-        request.timeout_seconds = request.timeout_seconds.min(remaining as u64);
         let attempt = Uuid::new_v4();
         sqlx::query("UPDATE executions SET status='DISPATCHING',dispatch_attempt_id=$3,dispatch_attempted_at=$4,dispatch_lease_token=$5 WHERE tenant_id=$1 AND id=$2")
             .bind(claim.tenant_id).bind(id).bind(attempt).bind(now).bind(claim.lease_token).execute(&mut *tx).await?;
@@ -561,6 +572,15 @@ impl Database {
             json!({"dispatch_attempt_id":attempt,"runtime_generation":identity.runtime_generation}),
         )
         .await?;
+        let remaining =
+            crate::gateway_ledger::recheck_execution_write(&mut tx, engine, claim, id).await?;
+        if remaining < 1 {
+            return Err(ApiError::conflict(
+                "EXECUTION_DEADLINE_EXPIRED",
+                "Execution deadline elapsed before a dispatch attempt",
+            ));
+        }
+        request.timeout_seconds = request.timeout_seconds.min(remaining);
         tx.commit().await?;
         Ok(PreparedExecution {
             dispatch_attempt_id: attempt,
@@ -597,8 +617,9 @@ impl Database {
             execution.resource.status.as_str(),
             "DISPATCHING" | "RUNNING"
         ) {
-            sqlx::query("UPDATE executions SET status='OUTCOME_UNKNOWN',termination_status=CASE WHEN termination_status='NOT_REQUESTED' THEN 'UNKNOWN' ELSE termination_status END,output_status=CASE WHEN output_status='PENDING' THEN 'LOST' ELSE output_status END WHERE tenant_id=$1 AND id=$2")
-                .bind(tenant).bind(id).execute(&mut *tx).await?;
+            let output = execution.interrupted_output(&mut tx).await?;
+            sqlx::query("UPDATE executions SET status='OUTCOME_UNKNOWN',termination_status=CASE WHEN termination_status='NOT_REQUESTED' THEN 'UNKNOWN' ELSE termination_status END,output_status=$3 WHERE tenant_id=$1 AND id=$2")
+                .bind(tenant).bind(id).bind(output).execute(&mut *tx).await?;
             sqlx::query("UPDATE operations SET status='WAITING',stage='OUTCOME_UNKNOWN',wait_reason='DISPATCH_RESULT_UNKNOWN_NO_REPLAY',next_attempt_at=clock_timestamp()+interval '5 minutes',lease_owner=NULL,lease_until=NULL,lease_token=lease_token+1,updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2 AND status IN ('QUEUED','RUNNING','WAITING')")
                 .bind(tenant).bind(execution.resource.operation_id).execute(&mut *tx).await?;
             let principal = sqlx::query_scalar(
@@ -723,8 +744,13 @@ async fn request_stop_locked(
     sqlx::query("UPDATE operations SET status='CANCELLED',stage='CANCELLED_BY_HARD_STOP',cancel_requested=true,lease_owner=NULL,lease_until=NULL,lease_token=lease_token+1,completed_at=$3,updated_at=$3 WHERE tenant_id=$1 AND id=$2 AND status IN ('QUEUED','RUNNING','WAITING')")
         .bind(actor.tenant_id).bind(execution.resource.operation_id).bind(now).execute(&mut **tx).await?;
     let timed_out = reason == "EXECUTION_TIMEOUT" && execution.dispatch_attempt_id.is_none();
-    sqlx::query("UPDATE executions SET cancel_requested_at=COALESCE(cancel_requested_at,$3),cancel_operation_id=$4,termination_status='PENDING',status=CASE WHEN status IN ('DISPATCHING','RUNNING') THEN 'OUTCOME_UNKNOWN' WHEN $5 AND status='QUEUED' THEN 'TIMED_OUT' ELSE status END,completed_at=CASE WHEN $5 AND status='QUEUED' THEN $3 ELSE completed_at END WHERE tenant_id=$1 AND id=$2")
-        .bind(actor.tenant_id).bind(execution.resource.id).bind(now).bind(stop_id).bind(timed_out).execute(&mut **tx).await?;
+    let output = if execution.dispatch_attempt_id.is_some() || timed_out {
+        execution.interrupted_output(tx).await?
+    } else {
+        &execution.resource.output_status
+    };
+    sqlx::query("UPDATE executions SET cancel_requested_at=COALESCE(cancel_requested_at,$3),cancel_operation_id=$4,termination_status='PENDING',status=CASE WHEN status IN ('DISPATCHING','RUNNING') THEN 'OUTCOME_UNKNOWN' WHEN $5 AND status='QUEUED' THEN 'TIMED_OUT' ELSE status END,completed_at=CASE WHEN $5 AND status='QUEUED' THEN $3 ELSE completed_at END,output_status=$6 WHERE tenant_id=$1 AND id=$2")
+        .bind(actor.tenant_id).bind(execution.resource.id).bind(now).bind(stop_id).bind(timed_out).bind(output).execute(&mut **tx).await?;
     Ok(stop_id)
 }
 
