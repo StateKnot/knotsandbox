@@ -807,7 +807,7 @@ impl Database {
             "SELECT id,dispatch_attempt_id,
                 (project_id,runtime_generation,launch_id,pod_uid,cluster_epoch)=($3,$4,$5,$6,$7)
              FROM terminal_sessions WHERE tenant_id=$1 AND instance_id=$2
-               AND dispatch_attempt_id IS NOT NULL AND termination_proof_id IS NULL FOR UPDATE",
+               AND dispatch_attempt_id IS NOT NULL AND termination_proof_id IS NULL AND process_exited_at IS NULL FOR UPDATE",
         )
         .bind(s.tenant_id)
         .bind(s.instance_id)
@@ -908,7 +908,7 @@ impl Database {
             .bind(proof_id).bind(s.tenant_id).bind(permit.request.launch.pod_uid).bind(cleanup.pod_resource_version()).bind(cleanup.pod_absent_at()).bind(cleanup.volume_checked_at()).bind(completion.as_str()).execute(&mut **tx).await?;
         for (id, attempt, _) in terminals {
             let closed=sqlx::query("UPDATE terminal_sessions SET termination_proof_id=$4
-                WHERE tenant_id=$1 AND id=$2 AND dispatch_attempt_id=$3 AND termination_proof_id IS NULL")
+                WHERE tenant_id=$1 AND id=$2 AND dispatch_attempt_id=$3 AND termination_proof_id IS NULL AND process_exited_at IS NULL")
                 .bind(s.tenant_id).bind(id).bind(attempt).bind(proof_id).execute(&mut **tx).await?;
             if closed.rows_affected() != 1 {
                 return Err(blocked("ACTIVITY_LEDGER_MISMATCH"));

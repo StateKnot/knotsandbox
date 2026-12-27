@@ -864,6 +864,7 @@ pub fn file_transfer_connect_identity(
 enum RunnerConnection {
     Execution,
     FileTransfer,
+    Terminal,
 }
 
 fn runner_connect_identity(
@@ -886,16 +887,22 @@ fn runner_connect_identity(
             && options.kind == "PodExecOptions"
             && options.stdin
             && options.stdout
-            && options.stderr
-            && !options.tty
             && options.command.len() == 6
             && options.command[0] == "/usr/local/bin/sandbox-runner"
-            && ((options.command[1] == "exec" && options.command[2] == "--execution-id")
-                || (options.command[1] == "file-transfer"
-                    && options.command[2] == "--transfer-id"))
             && options.command[4] == "--dispatch-attempt-id",
-        "Only the fixed non-TTY runner protocol is permitted",
+        "Only the fixed runner protocol is permitted",
     )?;
+    let kind = match (
+        options.command[1].as_str(),
+        options.command[2].as_str(),
+        options.tty,
+        options.stderr,
+    ) {
+        ("exec", "--execution-id", false, true) => RunnerConnection::Execution,
+        ("file-transfer", "--transfer-id", false, true) => RunnerConnection::FileTransfer,
+        ("terminal", "--session-id", true, false) => RunnerConnection::Terminal,
+        _ => return Err(Denial::policy("Runner command and streams do not match")),
+    };
     let execution = Uuid::parse_str(&options.command[3])
         .map_err(|_| Denial::policy("Invalid execution identity"))?;
     let attempt = Uuid::parse_str(&options.command[5])
@@ -907,11 +914,6 @@ fn runner_connect_identity(
             && options.command[5] == attempt.to_string(),
         "Canonical non-nil execution identities are required",
     )?;
-    let kind = if options.command[1] == "exec" {
-        RunnerConnection::Execution
-    } else {
-        RunnerConnection::FileTransfer
-    };
     Ok((kind, execution, attempt))
 }
 
@@ -1206,7 +1208,10 @@ impl AdmissionService {
         let (kind, execution, attempt) = runner_connect_identity(request, &self.config)?;
         let review = Uuid::parse_str(&request.uid)
             .map_err(|_| Denial::policy("Invalid admission request identity"))?;
-        checked(!review.is_nil(), "Admission request identity is nil")?;
+        checked(
+            !review.is_nil() && review.to_string() == request.uid,
+            "Invalid admission request identity",
+        )?;
         let mut tx = self
             .database
             .begin(tenant)
@@ -1214,6 +1219,7 @@ impl AdmissionService {
             .map_err(|_| Denial::dependency())?;
         let instance: Option<Uuid> = sqlx::query_scalar(match kind {
             RunnerConnection::Execution => "SELECT instance_id FROM executions WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
+            RunnerConnection::Terminal => "SELECT instance_id FROM terminal_sessions WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
             RunnerConnection::FileTransfer => "SELECT instance_id FROM file_transfers WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
         })
         .bind(tenant)
@@ -1350,6 +1356,41 @@ impl AdmissionService {
                     .fetch_one(&self.database.pool)
                     .await
                     .map_err(|_| Denial::dependency())?
+            }
+            RunnerConnection::Terminal => {
+                let context = &authority.context;
+                let pod_uid = authority
+                    .pod_uid
+                    .as_deref()
+                    .and_then(|uid| Uuid::parse_str(uid).ok())
+                    .ok_or(Denial::dependency())?;
+                let mut tx = self
+                    .database
+                    .begin(tenant)
+                    .await
+                    .map_err(|_| Denial::dependency())?;
+                let allowed: bool = sqlx::query_scalar(
+                    "SELECT sandbox_admit_terminal_connect($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
+                )
+                .bind(project)
+                .bind(context.instance_id)
+                .bind(execution)
+                .bind(attempt)
+                .bind(review)
+                .bind(context.generation)
+                .bind(context.launch_id)
+                .bind(pod_uid)
+                .bind(context.cluster_epoch)
+                .bind(&request.namespace)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|_| Denial::dependency())?;
+                if allowed {
+                    tx.commit().await.map_err(|_| Denial::dependency())?;
+                } else {
+                    tx.rollback().await.map_err(|_| Denial::dependency())?;
+                }
+                allowed
             }
             RunnerConnection::FileTransfer => {
                 sqlx::query_scalar("SELECT sandbox_check_file_connect($1,$2,$3,$4,true)")

@@ -444,6 +444,7 @@ async fn snapshot(owner: &PgPool, scopes: &[Scope]) -> anyhow::Result<Snapshot> 
               'public.sandbox_node_image_binding(text,text,text,bigint,uuid)',
               'public.sandbox_idle_grant_versions(uuid,uuid,uuid,timestamptz)',
               'public.sandbox_idle_authorized(uuid,uuid)',
+              'public.sandbox_admit_terminal_connect(uuid,uuid,uuid,uuid,uuid,bigint,uuid,uuid,uuid,text)',
               'public.sandbox_reclamation_grants(uuid,uuid,uuid,timestamptz)',
               'public.sandbox_reclamation_authorized(uuid,uuid,uuid)',
               'public.sandbox_queue_workspace_retention()',
@@ -465,6 +466,20 @@ async fn assert_terminal_upgrade(owner: &PgPool, installed: bool) -> anyhow::Res
             AND replace(replace(pg_get_expr(p.polwithcheck,p.polrelid),'public.',''),' ','')='(tenant_id=sandbox_current_tenant_id())')
           AND NOT has_table_privilege('sandbox_app',c.oid,'DELETE,UPDATE,INSERT')
           AND NOT has_column_privilege('sandbox_app',c.oid,'termination_proof_id','UPDATE,INSERT')
+          AND has_column_privilege('sandbox_app',c.oid,'process_exit_code','UPDATE')=$1
+          AND NOT has_column_privilege('sandbox_app',c.oid,'exec_admission_uid','UPDATE,INSERT')
+          AND NOT has_column_privilege('sandbox_app',c.oid,'exec_admitted_at','UPDATE,INSERT')
+          AND has_column_privilege('sandbox_admission',c.oid,'instance_id','SELECT')=$1
+          AND NOT has_column_privilege('sandbox_admission',c.oid,'ticket_hash','SELECT')
+          AND NOT has_column_privilege('sandbox_admission',c.oid,'identity_subject','SELECT')
+          AND NOT has_any_column_privilege('sandbox_admission',c.oid,'UPDATE,INSERT')
+          AND has_column_privilege('sandbox_termination',c.oid,'process_exited_at','SELECT')=$1
+          AND EXISTS (SELECT 1 FROM pg_proc f WHERE f.oid='public.sandbox_admit_terminal_connect(uuid,uuid,uuid,uuid,uuid,bigint,uuid,uuid,uuid,text)'::regprocedure
+            AND f.proowner=current_user::regrole AND f.prosecdef AND f.proisstrict
+            AND f.proconfig=ARRAY['search_path=pg_catalog']
+            AND has_function_privilege('sandbox_admission',f.oid,'EXECUTE')=$1
+            AND NOT EXISTS (SELECT 1 FROM aclexplode(coalesce(f.proacl,acldefault('f',f.proowner))) x
+              WHERE x.grantee<>f.proowner AND NOT ($1 AND x.grantee='sandbox_admission'::regrole AND NOT x.is_grantable)))
           AND has_column_privilege('sandbox_app',c.oid,'ticket_hash','INSERT')=$1
           AND has_column_privilege('sandbox_app',c.oid,'dispatch_attempt_id','UPDATE')=$1
           AND has_column_privilege('sandbox_termination',c.oid,'termination_proof_id','UPDATE')=$1

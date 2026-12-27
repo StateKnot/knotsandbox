@@ -6,11 +6,12 @@ use crate::{
     error::ApiError,
     execution::{DispatchIdentity, check_version, lock_workspace, ready_identity},
     model::Instance,
-    terminal_transport::TerminalAttempt,
+    terminal_transport::{TerminalAttempt, TerminalExit, TerminalWatch},
 };
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
 use sqlx::{Postgres, Transaction};
+use tokio::time::Instant;
 use uuid::Uuid;
 
 type Tx<'a> = Transaction<'a, Postgres>;
@@ -35,6 +36,7 @@ pub struct TerminalLease {
     instance: Uuid,
     dispatch: Uuid,
     attempt: Option<TerminalAttempt>,
+    first_deadline: Instant,
 }
 
 impl TerminalLease {
@@ -51,6 +53,13 @@ fn stale() -> ApiError {
         "TERMINAL_AUTHORITY_CHANGED",
         "Terminal authorization or runtime is no longer current",
     )
+}
+
+// A delayed SQL round-trip or a backwards wall-clock step must not give
+// the relay extra time beyond a 15-second supervisor lease.
+fn supervisor_deadline(started: Instant, until: DateTime<Utc>) -> Result<Instant, ApiError> {
+    let remaining = (until - Utc::now()).to_std().map_err(|_| stale())?;
+    Ok((started + std::time::Duration::from_secs(15)).min(Instant::now() + remaining))
 }
 
 async fn now(tx: &mut Tx<'_>) -> Result<DateTime<Utc>, ApiError> {
@@ -114,7 +123,7 @@ async fn recheck(
 ) -> Result<(), ApiError> {
     let attempt = match phase {
         Phase::Ticket => None,
-        Phase::Redemption(id) | Phase::Active(id) => Some(id),
+        Phase::Redemption(id) | Phase::Active(id) | Phase::Exited(id) => Some(id),
     };
     authorize(tx, actor, instance.project_id).await?;
     let auth = actor
@@ -133,7 +142,8 @@ async fn recheck(
           AND (i.runtime_generation,i.launch_id,i.pod_uid,i.cluster_epoch)=(s.runtime_generation,s.launch_id,s.pod_uid,s.cluster_epoch)
           AND s.dispatch_attempt_id IS NOT DISTINCT FROM $9
           AND (($9 IS NULL AND NOT i.slot_held AND s.instance_version=i.spec_version)
-            OR ($9 IS NOT NULL AND i.slot_held AND i.activity_id=s.id AND i.activity_kind='TERMINAL'
+            OR ($11 AND NOT i.slot_held AND i.activity_id IS NULL)
+            OR ($9 IS NOT NULL AND NOT $11 AND i.slot_held AND i.activity_id=s.id AND i.activity_kind='TERMINAL'
                 AND i.activity_generation=i.runtime_generation))
           AND NOT EXISTS (SELECT 1 FROM jsonb_each_text(s.grant_versions) v
             WHERE NOT EXISTS (SELECT 1 FROM grants g WHERE g.tenant_id=s.tenant_id AND g.id=v.key::uuid
@@ -141,11 +151,12 @@ async fn recheck(
                 AND g.principal_id=s.principal_id AND (g.project_id=s.project_id OR g.project_id IS NULL)
                 AND (g.expires_at IS NULL OR g.expires_at>=s.expires_at)))
           AND s.interrupted_at IS NULL AND s.termination_proof_id IS NULL
+          AND (s.process_exited_at IS NOT NULL)=$11
           AND ($9 IS NULL OR clock_timestamp()<s.supervisor_until)
           AND ($10 OR clock_timestamp()<s.ticket_expires_at))")
         .bind(actor.tenant_id).bind(instance.id).bind(id).bind(actor.principal_id)
         .bind(&auth.issuer).bind(&auth.subject).bind(&auth.client_id).bind(auth.expires_at).bind(attempt)
-        .bind(matches!(phase, Phase::Active(_))).fetch_one(&mut **tx).await?;
+        .bind(matches!(phase, Phase::Active(_) | Phase::Exited(_))).bind(matches!(phase,Phase::Exited(_))).fetch_one(&mut **tx).await?;
     if !live {
         return Err(stale());
     }
@@ -156,6 +167,7 @@ enum Phase {
     Ticket,
     Redemption(Uuid),
     Active(Uuid),
+    Exited(Uuid),
 }
 
 impl Database {
@@ -259,12 +271,13 @@ impl Database {
         let identity = ready(&mut tx, &instance).await?;
         recheck(&mut tx, actor, &instance, sid, Phase::Ticket).await?;
         let attempt = Uuid::new_v4();
-        let (expires_at,namespace)=sqlx::query_as("UPDATE terminal_sessions s SET dispatch_attempt_id=$5,ticket_hash=NULL,redeemed_at=clock_timestamp(),
+        let started = Instant::now();
+        let (expires_at,namespace,until)=sqlx::query_as("UPDATE terminal_sessions s SET dispatch_attempt_id=$5,ticket_hash=NULL,redeemed_at=clock_timestamp(),
             supervisor_until=least(s.expires_at,clock_timestamp()+interval '15 seconds')
             FROM instances i WHERE s.tenant_id=$1 AND s.instance_id=$2 AND s.id=$3 AND s.ticket_hash=$4
             AND s.dispatch_attempt_id IS NULL AND s.ticket_expires_at>clock_timestamp()
             AND (i.tenant_id,i.id)=(s.tenant_id,s.instance_id)
-            RETURNING s.expires_at,i.namespace")
+            RETURNING s.expires_at,i.namespace,s.supervisor_until")
             .bind(actor.tenant_id).bind(id).bind(sid).bind(hash).bind(attempt)
             .fetch_optional(&mut *tx).await?.ok_or_else(ApiError::not_found)?;
         let updated=sqlx::query("UPDATE instances SET slot_held=true,activity_kind='TERMINAL',activity_id=$3,
@@ -286,8 +299,10 @@ impl Database {
         .await?;
         ready(&mut tx, &instance).await?;
         recheck(&mut tx, actor, &instance, sid, Phase::Redemption(attempt)).await?;
+        let first_deadline = supervisor_deadline(started, until)?;
         tx.commit().await?;
         Ok(TerminalLease {
+            first_deadline,
             session_id: sid,
             actor: actor.clone(),
             instance: id,
@@ -330,7 +345,7 @@ impl Database {
         let previous: DateTime<Utc> = sqlx::query_scalar(
             "SELECT supervisor_until FROM terminal_sessions
             WHERE tenant_id=$1 AND id=$2 AND dispatch_attempt_id=$3 AND interrupted_at IS NULL
-            AND termination_proof_id IS NULL FOR UPDATE",
+            AND termination_proof_id IS NULL AND process_exited_at IS NULL FOR UPDATE",
         )
         .bind(actor.tenant_id)
         .bind(lease.session_id)
@@ -358,6 +373,112 @@ impl Database {
         Ok(until)
     }
 
+    /// Own the watch until a trusted exit is settled or the stop timer takes
+    /// over. Dropping this future also drops the watch and stops the relay.
+    pub async fn supervise_terminal(
+        &self,
+        lease: &TerminalLease,
+        watch: TerminalWatch,
+    ) -> Result<i32, ApiError> {
+        if !watch.belongs_to(lease.session_id, lease.dispatch) {
+            return Err(stale());
+        }
+        let outcome = self.watch_terminal(lease, watch).await;
+        if outcome.is_err() {
+            // Never wait for the database while the failed relay is still live.
+            // If notification fails, the previous supervisor deadline remains.
+            self.interrupt_terminal(lease).await?;
+        }
+        outcome
+    }
+
+    async fn watch_terminal(
+        &self,
+        lease: &TerminalLease,
+        watch: TerminalWatch,
+    ) -> Result<i32, ApiError> {
+        let mut deadline = lease.first_deadline;
+        let result = watch.wait();
+        tokio::pin!(result);
+        loop {
+            let started = Instant::now();
+            if started >= deadline {
+                return Err(stale());
+            }
+            let until = tokio::time::timeout_at(deadline, self.heartbeat_terminal(lease))
+                .await
+                .map_err(|_| stale())??;
+            if Instant::now() >= deadline {
+                return Err(stale());
+            }
+            deadline = supervisor_deadline(started, until)?;
+            tokio::select! {
+                biased;
+                _=tokio::time::sleep_until(deadline)=>return Err(stale()),
+                outcome=&mut result=>{
+                    let exit=outcome.map_err(|_|ApiError::conflict("TERMINAL_INTERRUPTED","Terminal exit could not be confirmed"))?;
+                    return self.complete_terminal(lease,&exit).await;
+                }
+                _=tokio::time::sleep_until(started+std::time::Duration::from_secs(5))=>{}
+            }
+        }
+    }
+
+    async fn complete_terminal(
+        &self,
+        lease: &TerminalLease,
+        exit: &TerminalExit,
+    ) -> Result<i32, ApiError> {
+        let actor = &lease.actor;
+        let tenant = actor.tenant_id;
+        let sid = lease.session_id;
+        let mut tx = self.begin(tenant).await?;
+        let i = lock(&mut tx, actor, lease.instance).await?;
+        let identity = ready(&mut tx, &i).await?;
+        let code = exit
+            .exit_for(sid, lease.dispatch, identity)
+            .ok_or_else(stale)?;
+        recheck(&mut tx, actor, &i, sid, Phase::Active(lease.dispatch)).await?;
+        let settled = sqlx::query(
+            "UPDATE terminal_sessions SET process_exited_at=clock_timestamp(),process_exit_code=$4
+            WHERE tenant_id=$1 AND id=$2 AND dispatch_attempt_id=$3 AND exec_admitted_at IS NOT NULL
+            AND supervisor_until>clock_timestamp() AND interrupted_at IS NULL
+            AND process_exited_at IS NULL AND termination_proof_id IS NULL",
+        )
+        .bind(tenant)
+        .bind(sid)
+        .bind(lease.dispatch)
+        .bind(code)
+        .execute(&mut *tx)
+        .await?;
+        if settled.rows_affected() != 1 {
+            return Err(stale());
+        }
+        let released=sqlx::query("UPDATE instances SET slot_held=false,activity_kind=NULL,activity_id=NULL,activity_generation=NULL,
+            spec_version=spec_version+1,updated_at=clock_timestamp()
+            WHERE tenant_id=$1 AND id=$2 AND slot_held AND activity_kind='TERMINAL'
+            AND activity_id=$3 AND activity_generation=runtime_generation")
+            .bind(tenant).bind(i.id).bind(sid).execute(&mut *tx).await?;
+        if released.rows_affected() != 1 {
+            return Err(stale());
+        }
+        crate::file_transfer::ledger::refresh_idle(&mut tx, tenant, i.id).await?;
+        event(
+            &mut tx,
+            actor,
+            i.project_id,
+            sid,
+            3,
+            "terminal.exited",
+            json!({"instance_id":i.id,"attempt_id":lease.dispatch,"exit_code":code}),
+        )
+        .await?;
+        ready(&mut tx, &i).await?;
+        recheck(&mut tx, actor, &i, sid, Phase::Exited(lease.dispatch)).await?;
+        tx.commit().await?;
+        Ok(code)
+    }
+
     /// Safety notifications survive caller revocation. They can only shorten
     /// the exact attempt's deadline and never release its slot.
     pub async fn interrupt_terminal(&self, lease: &TerminalLease) -> Result<bool, ApiError> {
@@ -371,7 +492,7 @@ impl Database {
             FROM instances i WHERE s.tenant_id=$1 AND s.instance_id=$2 AND s.id=$3 AND s.dispatch_attempt_id=$4
             AND (i.tenant_id,i.project_id,i.id,i.activity_id)=(s.tenant_id,s.project_id,s.instance_id,s.id)
             AND (i.runtime_generation,i.launch_id,i.pod_uid,i.cluster_epoch)=(s.runtime_generation,s.launch_id,s.pod_uid,s.cluster_epoch)
-            AND s.interrupted_at IS NULL AND s.termination_proof_id IS NULL")
+            AND s.interrupted_at IS NULL AND s.termination_proof_id IS NULL AND s.process_exited_at IS NULL")
             .bind(tenant).bind(i.id).bind(lease.session_id).bind(lease.dispatch).execute(&mut *tx).await?;
         if updated.rows_affected() == 0 {
             return Ok(false);

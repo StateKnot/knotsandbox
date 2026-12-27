@@ -1,8 +1,8 @@
 //! Two loopback WebSocket upgrades. Kubernetes is a protocol peer only.
+#[path = "support/terminal_socket.rs"]
+mod terminal_socket;
 use anyhow::Context;
-use axum::{
-    Router, extract::WebSocketUpgrade, http::StatusCode, response::IntoResponse, routing::get,
-};
+use axum::http::StatusCode;
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use sandbox_platform::{
@@ -10,27 +10,13 @@ use sandbox_platform::{
     gateway_runtime::VerifiedRuntime,
     terminal_transport::{TerminalAttempt, TerminalError, TerminalExit},
 };
-use std::{
-    sync::{Arc, Mutex},
-    time::Duration,
-};
-use tokio::{
-    net::{TcpListener, TcpStream},
-    sync::oneshot,
-};
-use tokio_tungstenite::{
-    WebSocketStream, accept_hdr_async, client_async,
-    tungstenite::{
-        Message,
-        client::IntoClientRequest,
-        handshake::server::{Callback, ErrorResponse, Request, Response},
-    },
-};
+use std::time::Duration;
+use terminal_socket::{PROTOCOL, Socket};
+use tokio::sync::oneshot;
+use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-const PROTOCOL: &str = "knotsandbox.terminal.v1";
-type Socket = WebSocketStream<TcpStream>;
 type Report = Result<TerminalExit, TerminalError>;
 
 struct TestSession {
@@ -64,8 +50,8 @@ async fn configured(
     let mut verified = VerifiedRuntime {
         identity,
         namespace: "sandbox-test".into(),
-        pod_name: pod.clone(),
-        container: container.clone(),
+        pod_name: pod,
+        container,
     };
     let mut attempt = TerminalAttempt {
         session_id,
@@ -76,55 +62,16 @@ async fn configured(
         expires_at: Utc::now() + chrono::Duration::seconds(30),
     };
     configure(&mut attempt, &mut verified);
-    let api = TcpListener::bind("127.0.0.1:0").await?;
-    let mut config = kube::Config::new(format!("http://{}", api.local_addr()?).parse()?);
-    config.default_retry = false;
-    let kube = kube::Client::try_from(config)?;
+    let terminal_socket::Peer {
+        user,
+        remote,
+        watch,
+        cancel,
+    } = terminal_socket::open(attempt, verified, protocol).await?;
     let (tx, result) = oneshot::channel();
-    let cancel = CancellationToken::new();
-    let ticket = Arc::new(Mutex::new(Some((attempt, verified, tx, cancel.clone()))));
-    let handler = move |ws: WebSocketUpgrade| {
-        let ticket = ticket.clone();
-        let kube = kube.clone();
-        async move {
-            let Some((attempt, verified, report, revocation)) =
-                ticket.lock().ok().and_then(|mut state| state.take())
-            else {
-                return StatusCode::CONFLICT.into_response();
-            };
-            let Ok((response, watch)) = attempt.upgrade(ws, kube, &verified, revocation) else {
-                return StatusCode::FORBIDDEN.into_response();
-            };
-            tokio::spawn(async move {
-                let _ = report.send(watch.wait().await);
-            });
-            response
-        }
-    };
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let mut request = format!("ws://{}/terminal", listener.local_addr()?).into_client_request()?;
-    request
-        .headers_mut()
-        .insert("sec-websocket-protocol", protocol.parse()?);
-    let stream = TcpStream::connect(listener.local_addr()?).await?;
-    let server = tokio::spawn(async move {
-        axum::serve(listener, Router::new().route("/terminal", get(handler))).await
+    tokio::spawn(async move {
+        let _ = tx.send(watch.wait().await);
     });
-    let handshake = client_async(request, stream).await;
-    server.abort();
-    let (user, upgrade) = handshake?;
-    assert_eq!(upgrade.headers()["sec-websocket-protocol"], PROTOCOL);
-    let (tcp, _) = api.accept().await?;
-    let remote = accept_hdr_async(
-        tcp,
-        VerifyExec {
-            pod,
-            container,
-            session_id,
-            dispatch_attempt_id,
-        },
-    )
-    .await?;
     Ok(TestSession {
         binding: (session_id, dispatch_attempt_id),
         identity,
@@ -133,67 +80,6 @@ async fn configured(
         result,
         cancel,
     })
-}
-
-struct VerifyExec {
-    pod: String,
-    container: String,
-    session_id: Uuid,
-    dispatch_attempt_id: Uuid,
-}
-
-impl Callback for VerifyExec {
-    fn on_request(
-        self,
-        request: &Request,
-        mut response: Response,
-    ) -> Result<Response, ErrorResponse> {
-        let Self {
-            pod,
-            container,
-            session_id,
-            dispatch_attempt_id,
-        } = self;
-        assert_eq!(
-            request.uri().path(),
-            format!("/api/v1/namespaces/sandbox-test/pods/{pod}/exec")
-        );
-        let pairs: Vec<_> =
-            url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
-                .into_owned()
-                .collect();
-        let field = |name: &str| {
-            pairs
-                .iter()
-                .find(|(k, _)| k == name)
-                .map(|(_, v)| v.as_str())
-        };
-        assert_eq!(field("container"), Some(container.as_str()));
-        assert_eq!(field("stdin"), Some("true"));
-        assert_eq!(field("stdout"), Some("true"));
-        assert_eq!(field("tty"), Some("true"));
-        assert_ne!(field("stderr"), Some("true"));
-        assert_eq!(
-            pairs
-                .iter()
-                .filter(|(k, _)| k == "command")
-                .map(|(_, v)| v.as_str())
-                .collect::<Vec<_>>(),
-            [
-                "/usr/local/bin/sandbox-runner",
-                "terminal",
-                "--session-id",
-                &session_id.to_string(),
-                "--dispatch-attempt-id",
-                &dispatch_attempt_id.to_string()
-            ]
-        );
-        response.headers_mut().insert(
-            "sec-websocket-protocol",
-            axum::http::HeaderValue::from_static("v5.channel.k8s.io"),
-        );
-        Ok(response)
-    }
 }
 
 async fn next(socket: &mut Socket) -> anyhow::Result<Message> {

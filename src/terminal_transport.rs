@@ -89,10 +89,17 @@ type Outcome = Result<TerminalExit, TerminalError>;
 /// The supervisor must keep polling until the outcome is durably reconciled.
 /// Dropping the receiver also tears down the upgraded transport.
 #[must_use]
-pub struct TerminalWatch(oneshot::Receiver<Outcome>);
+pub struct TerminalWatch {
+    result: oneshot::Receiver<Outcome>,
+    session_id: Uuid,
+    dispatch_attempt_id: Uuid,
+}
 impl TerminalWatch {
+    pub(crate) fn belongs_to(&self, session_id: Uuid, attempt_id: Uuid) -> bool {
+        (self.session_id, self.dispatch_attempt_id) == (session_id, attempt_id)
+    }
     pub async fn wait(self) -> Outcome {
-        self.0.await.unwrap_or(Err(TerminalError::Interrupted))
+        self.result.await.unwrap_or(Err(TerminalError::Interrupted))
     }
 }
 
@@ -122,6 +129,11 @@ impl TerminalAttempt {
         }
         let request = self.exec_request(client.clone(), verified)?;
         let (mut tx, rx) = oneshot::channel();
+        let watch = TerminalWatch {
+            result: rx,
+            session_id: self.session_id,
+            dispatch_attempt_id: self.dispatch_attempt_id,
+        };
         let response = ws
             .read_buffer_size(8192)
             .write_buffer_size(0)
@@ -160,7 +172,7 @@ impl TerminalAttempt {
                 };
                 let _ = tx.send(outcome);
             });
-        Ok((response, TerminalWatch(rx)))
+        Ok((response, watch))
     }
 
     fn exec_request(

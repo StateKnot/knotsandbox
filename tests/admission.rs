@@ -980,67 +980,16 @@ impl ExecutionConnectFixture {
     async fn with_certification(
         certified_until: chrono::DateTime<chrono::Utc>,
     ) -> anyhow::Result<Self> {
-        let mut f = Fixture::new(5).await?;
-        let admission_url = std::env::var("TEST_ADMISSION_DATABASE_URL")
-            .map_err(|_| anyhow::anyhow!("TEST_ADMISSION_DATABASE_URL is required"))?;
-        let gateway_url = std::env::var("TEST_GATEWAY_DATABASE_URL")
-            .map_err(|_| anyhow::anyhow!("TEST_GATEWAY_DATABASE_URL is required"))?;
-        let expected = url::Url::parse(&std::env::var("TEST_DATABASE_URL")?)?;
-        for (value, user) in [
-            (&admission_url, "sandbox_admission"),
-            (&gateway_url, "sandbox_gateway"),
-        ] {
-            let target = url::Url::parse(value)?;
-            anyhow::ensure!(
-                target.username() == user
-                    && target.host_str() == expected.host_str()
-                    && target.port_or_known_default() == expected.port_or_known_default()
-                    && target.path() == expected.path()
-                    && target.path().ends_with("_test"),
-                "CONNECT tests require dedicated roles on the same disposable database"
-            );
-        }
-        sqlx::raw_sql(include_str!("../scripts/sql/admission-role.sql"))
-            .execute(&f.owner)
-            .await?;
-        sqlx::raw_sql(include_str!("../scripts/sql/gateway-role.sql"))
-            .execute(&f.owner)
-            .await?;
-        let policy = Uuid::new_v4();
-        let mut tx = f.owner_transaction().await?;
-        sqlx::query("INSERT INTO security_policy_versions(id,tenant_id,name,version,status,rules) VALUES($1,$2,'connect-deny-all',1,'APPROVED',$3)").bind(policy).bind(f.actor.tenant_id).bind(json!({"profile":"deny-all","dns":true})).execute(&mut *tx).await?;
-        tx.commit().await?;
-        f.request.security_profile_id = policy;
-        let created = f.create("connect-runtime").await.map_err(api_failure)?;
-        let instance = created.body.resource;
-        f.seed_observed_state(instance.id, "RUNNING").await?;
-        let mut tx = f.owner_transaction().await?;
-        sqlx::query("INSERT INTO grants(tenant_id,project_id,principal_id,action) VALUES($1,$2,$3,'executions:create')").bind(f.actor.tenant_id).bind(instance.project_id).bind(f.actor.principal_id).execute(&mut *tx).await?;
-        for project in [None, Some(instance.project_id)] {
-            sqlx::query("INSERT INTO quota_accounts(tenant_id,project_id,dimension,limit_value) VALUES($1,$2,'EXECUTIONS',5)").bind(f.actor.tenant_id).bind(project).execute(&mut *tx).await?;
-        }
-        let pod_uid = Uuid::new_v4();
-        let pvc_uid = Uuid::new_v4();
-        let policy_uid = Uuid::new_v4();
-        // Owner-seeded prerequisites model a verified runtime. Actual Kubernetes
-        // transport below is controlled test data, never cloud evidence.
-        sqlx::query("UPDATE instances SET pod_uid=$2,ready_generation=runtime_generation,ready_launch_id=launch_id,ready_pod_uid=$2,ready_cluster_epoch=cluster_epoch,ready_observed_at=clock_timestamp() WHERE id=$1").bind(instance.id).bind(pod_uid).execute(&mut *tx).await?;
-        let (namespace,epoch,launch,generation):(String,Uuid,Uuid,i64)=sqlx::query_as("SELECT namespace,cluster_epoch,launch_id,runtime_generation FROM instances WHERE id=$1").bind(instance.id).fetch_one(&mut *tx).await?;
-        for (kind, uid, owner) in [
-            ("POD", pod_uid, instance.id),
-            ("PVC", pvc_uid, instance.workspace_id),
-            ("CILIUM_POLICY", policy_uid, instance.id),
-        ] {
-            sqlx::query("INSERT INTO external_resources(tenant_id,project_id,operation_id,instance_id,workspace_id,provider,kind,provider_id,generation,owner_id,status) VALUES($1,$2,$3,$4,$5,'kubernetes',$6,$7,1,$8,'ACTIVE')").bind(f.actor.tenant_id).bind(instance.project_id).bind(created.body.operation.id).bind(instance.id).bind(instance.workspace_id).bind(kind).bind(uid.to_string()).bind(owner).execute(&mut *tx).await?;
-        }
-        let (image, digest): (String, String) =
-            sqlx::query_as("SELECT image_ref,image_digest FROM template_versions WHERE id=$1")
-                .bind(f.request.template_version_id)
-                .fetch_one(&mut *tx)
-                .await?;
-        tx.commit().await?;
-        f.seed_test_launch_certification(instance.id, certified_until)
-            .await?;
+        let ConnectRuntime {
+            f,
+            service,
+            context,
+            pod_uid,
+            instance,
+            gateway_url,
+        } = connect_runtime(certified_until).await?;
+        let (generation, launch, epoch) =
+            (context.generation, context.launch_id, context.cluster_epoch);
         let command: sandbox_platform::model::CreateExecution = serde_json::from_value(
             json!({"argv":["/usr/bin/true"],"public_env":{},"cwd":"/workspace","timeout_seconds":60,"on_timeout":"HARD_STOP_INSTANCE","output_limit_bytes":1024,"client_reference":null}),
         )?;
@@ -1085,76 +1034,15 @@ impl ExecutionConnectFixture {
             .await
             .map_err(api_failure)?;
         gateway.pool.close().await;
-        let c = config();
-        let mut a = authority();
-        a.context.tenant_id = f.actor.tenant_id;
-        a.context.project_id = instance.project_id;
-        a.context.instance_id = instance.id;
-        a.context.workspace_id = instance.workspace_id;
-        a.context.launch_id = launch;
-        a.context.cluster_epoch = epoch;
-        a.context.generation = generation;
-        a.context.namespace = namespace.clone();
-        a.context.storage_class = "integration-storage".into();
-        a.context.image_ref = image;
-        a.context.image_digest = digest;
-        a.context.cpu_millis = instance.cpu_millis;
-        a.context.memory_mib = instance.memory_mib;
-        a.context.workspace_size_gib = f.request.workspace.size_gib;
-        let mut pod = manifest(&a, &c, "pods");
-        pod["metadata"]["uid"] = json!(pod_uid);
-        pod["spec"]["nodeName"] = json!("kata-ready");
-        pod["status"] = json!({"phase":"Running","conditions":[{"type":"Ready","status":"True"}],"containerStatuses":[{"name":format!("workload-{launch}"),"ready":true,"restartCount":0,"image":"test","imageID":"test","state":{"running":{}}}]});
-        let mut pvc = manifest(&a, &c, "persistentvolumeclaims");
-        pvc["metadata"]["uid"] = json!(pvc_uid);
-        pvc["status"] = json!({"phase":"Bound"});
-        let mut policy = manifest(&a, &c, "ciliumnetworkpolicies");
-        policy["metadata"]["uid"] = json!(policy_uid);
-        let namespace_value = json!({"apiVersion":"v1","kind":"Namespace","metadata":{"name":namespace,"uid":Uuid::new_v4(),"labels":{"sandbox.platform/managed":"true","sandbox.platform/tenant-id":f.actor.tenant_id,"sandbox.platform/project-id":instance.project_id,"sandbox.platform/cluster-epoch":epoch},"annotations":{"sandbox.platform/certification-id":c.certification_id}}});
-        let objects = std::collections::BTreeMap::from([
-            (format!("/api/v1/namespaces/{namespace}"), namespace_value),
-            (
-                format!(
-                    "/api/v1/namespaces/{namespace}/pods/{}",
-                    pod["metadata"]["name"].as_str().unwrap()
-                ),
-                pod,
-            ),
-            (
-                format!(
-                    "/api/v1/namespaces/{namespace}/persistentvolumeclaims/{}",
-                    pvc["metadata"]["name"].as_str().unwrap()
-                ),
-                pvc,
-            ),
-            (
-                format!(
-                    "/apis/cilium.io/v2/namespaces/{namespace}/ciliumnetworkpolicies/{}",
-                    policy["metadata"]["name"].as_str().unwrap()
-                ),
-                policy,
-            ),
-            (
-                "/api/v1/nodes/kata-ready".into(),
-                json!({"apiVersion":"v1","kind":"Node","metadata":{"name":"kata-ready","uid":Uuid::new_v4(),"labels":{"sandbox.platform/worker-pool":"kata"}},"status":{"conditions":[{"type":"Ready","status":"True"}]}}),
-            ),
-        ]);
-        let service_fn = tower::service_fn(move |request: Request<KubeBody>| {
-            let found = objects.get(request.uri().path()).cloned();
-            async move {
-                Ok::<_,Infallible>(Response::builder().status(if found.is_some(){200}else{404}).body(Body::from(serde_json::to_vec(&found.unwrap_or(json!({"apiVersion":"v1","kind":"Status","status":"Failure","reason":"NotFound","code":404}))).unwrap())).unwrap())
-            }
-        });
-        let database = Database::connect(&admission_url, 8).await?;
-        database.verify_runtime_role().await?;
-        let request = exec_request(&c, &a.context, execution, prepared.dispatch_attempt_id);
+        let request = exec_request(
+            &service.config,
+            &context,
+            execution,
+            prepared.dispatch_attempt_id,
+        );
         Ok(Self {
             f,
-            service: Arc::new(AdmissionService {
-                database,
-                kubernetes: Client::new(service_fn, "default"),
-                config: c,
-            }),
+            service,
             request,
             execution,
             attempt: prepared.dispatch_attempt_id,
@@ -1367,4 +1255,163 @@ async fn connect_requires_current_certification_covering_the_whole_lease() -> an
         );
     }
     Ok(())
+}
+
+#[path = "admission/terminal.rs"]
+mod terminal;
+#[path = "support/terminal_socket.rs"]
+mod terminal_socket;
+
+struct ConnectRuntime {
+    f: Fixture,
+    service: Arc<AdmissionService>,
+    context: RuntimeManifestContext,
+    pod_uid: Uuid,
+    instance: sandbox_platform::model::Instance,
+    gateway_url: String,
+}
+
+async fn connect_runtime(
+    certified_until: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<ConnectRuntime> {
+    let mut f = Fixture::new(5).await?;
+    let admission_url = std::env::var("TEST_ADMISSION_DATABASE_URL")
+        .map_err(|_| anyhow::anyhow!("TEST_ADMISSION_DATABASE_URL is required"))?;
+    let gateway_url = std::env::var("TEST_GATEWAY_DATABASE_URL")
+        .map_err(|_| anyhow::anyhow!("TEST_GATEWAY_DATABASE_URL is required"))?;
+    let expected = url::Url::parse(&std::env::var("TEST_DATABASE_URL")?)?;
+    for (value, user) in [
+        (&admission_url, "sandbox_admission"),
+        (&gateway_url, "sandbox_gateway"),
+    ] {
+        let target = url::Url::parse(value)?;
+        anyhow::ensure!(
+            target.username() == user
+                && target.host_str() == expected.host_str()
+                && target.port_or_known_default() == expected.port_or_known_default()
+                && target.path() == expected.path()
+                && target.path().ends_with("_test"),
+            "CONNECT tests require dedicated roles on the same disposable database"
+        );
+    }
+    sqlx::raw_sql(include_str!("../scripts/sql/admission-role.sql"))
+        .execute(&f.owner)
+        .await?;
+    sqlx::raw_sql(include_str!("../scripts/sql/gateway-role.sql"))
+        .execute(&f.owner)
+        .await?;
+    let policy = Uuid::new_v4();
+    let mut tx = f.owner_transaction().await?;
+    sqlx::query("INSERT INTO security_policy_versions(id,tenant_id,name,version,status,rules) VALUES($1,$2,'connect-deny-all',1,'APPROVED',$3)").bind(policy).bind(f.actor.tenant_id).bind(json!({"profile":"deny-all","dns":true})).execute(&mut *tx).await?;
+    tx.commit().await?;
+    f.request.security_profile_id = policy;
+    let created = f.create("connect-runtime").await.map_err(api_failure)?;
+    let instance = created.body.resource;
+    f.seed_observed_state(instance.id, "RUNNING").await?;
+    let mut tx = f.owner_transaction().await?;
+    sqlx::query("INSERT INTO grants(tenant_id,project_id,principal_id,action) VALUES($1,$2,$3,'executions:create')").bind(f.actor.tenant_id).bind(instance.project_id).bind(f.actor.principal_id).execute(&mut *tx).await?;
+    for project in [None, Some(instance.project_id)] {
+        sqlx::query("INSERT INTO quota_accounts(tenant_id,project_id,dimension,limit_value) VALUES($1,$2,'EXECUTIONS',5)").bind(f.actor.tenant_id).bind(project).execute(&mut *tx).await?;
+    }
+    let pod_uid = Uuid::new_v4();
+    let pvc_uid = Uuid::new_v4();
+    let policy_uid = Uuid::new_v4();
+    // Owner-seeded prerequisites model a verified runtime. Actual Kubernetes
+    // transport below is controlled test data, never cloud evidence.
+    sqlx::query("UPDATE instances SET pod_uid=$2,ready_generation=runtime_generation,ready_launch_id=launch_id,ready_pod_uid=$2,ready_cluster_epoch=cluster_epoch,ready_observed_at=clock_timestamp() WHERE id=$1").bind(instance.id).bind(pod_uid).execute(&mut *tx).await?;
+    let (namespace, epoch, launch, generation): (String, Uuid, Uuid, i64) = sqlx::query_as(
+        "SELECT namespace,cluster_epoch,launch_id,runtime_generation FROM instances WHERE id=$1",
+    )
+    .bind(instance.id)
+    .fetch_one(&mut *tx)
+    .await?;
+    for (kind, uid, owner) in [
+        ("POD", pod_uid, instance.id),
+        ("PVC", pvc_uid, instance.workspace_id),
+        ("CILIUM_POLICY", policy_uid, instance.id),
+    ] {
+        sqlx::query("INSERT INTO external_resources(tenant_id,project_id,operation_id,instance_id,workspace_id,provider,kind,provider_id,generation,owner_id,status) VALUES($1,$2,$3,$4,$5,'kubernetes',$6,$7,1,$8,'ACTIVE')").bind(f.actor.tenant_id).bind(instance.project_id).bind(created.body.operation.id).bind(instance.id).bind(instance.workspace_id).bind(kind).bind(uid.to_string()).bind(owner).execute(&mut *tx).await?;
+    }
+    let (image, digest): (String, String) =
+        sqlx::query_as("SELECT image_ref,image_digest FROM template_versions WHERE id=$1")
+            .bind(f.request.template_version_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    tx.commit().await?;
+    f.seed_test_launch_certification(instance.id, certified_until)
+        .await?;
+    let c = config();
+    let mut a = authority();
+    a.context.tenant_id = f.actor.tenant_id;
+    a.context.project_id = instance.project_id;
+    a.context.instance_id = instance.id;
+    a.context.workspace_id = instance.workspace_id;
+    a.context.launch_id = launch;
+    a.context.cluster_epoch = epoch;
+    a.context.generation = generation;
+    a.context.namespace = namespace.clone();
+    a.context.storage_class = "integration-storage".into();
+    a.context.image_ref = image;
+    a.context.image_digest = digest;
+    a.context.cpu_millis = instance.cpu_millis;
+    a.context.memory_mib = instance.memory_mib;
+    a.context.workspace_size_gib = f.request.workspace.size_gib;
+    let mut pod = manifest(&a, &c, "pods");
+    pod["metadata"]["uid"] = json!(pod_uid);
+    pod["spec"]["nodeName"] = json!("kata-ready");
+    pod["status"] = json!({"phase":"Running","conditions":[{"type":"Ready","status":"True"}],"containerStatuses":[{"name":format!("workload-{launch}"),"ready":true,"restartCount":0,"image":"test","imageID":"test","state":{"running":{}}}]});
+    let mut pvc = manifest(&a, &c, "persistentvolumeclaims");
+    pvc["metadata"]["uid"] = json!(pvc_uid);
+    pvc["status"] = json!({"phase":"Bound"});
+    let mut policy = manifest(&a, &c, "ciliumnetworkpolicies");
+    policy["metadata"]["uid"] = json!(policy_uid);
+    let namespace_value = json!({"apiVersion":"v1","kind":"Namespace","metadata":{"name":namespace,"uid":Uuid::new_v4(),"labels":{"sandbox.platform/managed":"true","sandbox.platform/tenant-id":f.actor.tenant_id,"sandbox.platform/project-id":instance.project_id,"sandbox.platform/cluster-epoch":epoch},"annotations":{"sandbox.platform/certification-id":c.certification_id}}});
+    let objects = std::collections::BTreeMap::from([
+        (format!("/api/v1/namespaces/{namespace}"), namespace_value),
+        (
+            format!(
+                "/api/v1/namespaces/{namespace}/pods/{}",
+                pod["metadata"]["name"].as_str().unwrap()
+            ),
+            pod,
+        ),
+        (
+            format!(
+                "/api/v1/namespaces/{namespace}/persistentvolumeclaims/{}",
+                pvc["metadata"]["name"].as_str().unwrap()
+            ),
+            pvc,
+        ),
+        (
+            format!(
+                "/apis/cilium.io/v2/namespaces/{namespace}/ciliumnetworkpolicies/{}",
+                policy["metadata"]["name"].as_str().unwrap()
+            ),
+            policy,
+        ),
+        (
+            "/api/v1/nodes/kata-ready".into(),
+            json!({"apiVersion":"v1","kind":"Node","metadata":{"name":"kata-ready","uid":Uuid::new_v4(),"labels":{"sandbox.platform/worker-pool":"kata"}},"status":{"conditions":[{"type":"Ready","status":"True"}]}}),
+        ),
+    ]);
+    let service_fn = tower::service_fn(move |request: Request<KubeBody>| {
+        let found = objects.get(request.uri().path()).cloned();
+        async move {
+            Ok::<_,Infallible>(Response::builder().status(if found.is_some(){200}else{404}).body(Body::from(serde_json::to_vec(&found.unwrap_or(json!({"apiVersion":"v1","kind":"Status","status":"Failure","reason":"NotFound","code":404}))).unwrap())).unwrap())
+        }
+    });
+    let database = Database::connect(&admission_url, 8).await?;
+    database.verify_runtime_role().await?;
+    Ok(ConnectRuntime {
+        f,
+        service: Arc::new(AdmissionService {
+            database,
+            kubernetes: Client::new(service_fn, "default"),
+            config: c,
+        }),
+        context: a.context,
+        pod_uid,
+        instance,
+        gateway_url,
+    })
 }

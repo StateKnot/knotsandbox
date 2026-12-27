@@ -68,7 +68,7 @@ GRANT SELECT,INSERT,UPDATE ON file_transfers,file_transfer_parts TO sandbox_app;
 GRANT SELECT,INSERT(tenant_id,project_id,instance_id,id,principal_id,identity_issuer,identity_subject,
     identity_client_id,principal_version,binding_generation,grant_versions,instance_version,
     runtime_generation,launch_id,pod_uid,cluster_epoch,issued_at,ticket_expires_at,expires_at,ticket_hash),
-    UPDATE(ticket_hash,redeemed_at,dispatch_attempt_id,supervisor_until,interrupted_at) ON terminal_sessions TO sandbox_app;
+    UPDATE(ticket_hash,redeemed_at,dispatch_attempt_id,supervisor_until,interrupted_at,process_exited_at,process_exit_code) ON terminal_sessions TO sandbox_app;
 COMMIT;
 
 GRANT EXECUTE ON FUNCTION sandbox_authorize_service_clients(uuid,text), sandbox_read_service_clients(uuid,uuid,timestamptz,timestamptz,uuid,integer), sandbox_mutate_service_client(uuid,text,uuid,text,text,text,text,boolean,bigint) TO sandbox_app;

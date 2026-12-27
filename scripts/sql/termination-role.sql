@@ -35,7 +35,7 @@ GRANT EXECUTE ON FUNCTION sandbox_close_never_authorized(uuid,uuid,text,bigint),
 -- Migration 0036 file-transfer component grants.
 GRANT SELECT,UPDATE ON file_transfers TO sandbox_termination;
 GRANT SELECT(tenant_id,project_id,instance_id,id,dispatch_attempt_id,runtime_generation,launch_id,
-    pod_uid,cluster_epoch,termination_proof_id),UPDATE(termination_proof_id) ON terminal_sessions TO sandbox_termination;
+    pod_uid,cluster_epoch,process_exited_at,termination_proof_id),UPDATE(termination_proof_id) ON terminal_sessions TO sandbox_termination;
 GRANT EXECUTE ON FUNCTION sandbox_lock_registration_boundary(uuid) TO sandbox_termination;
 GRANT EXECUTE ON FUNCTION sandbox_record_launch_resource_observation(uuid,uuid,text,text,uuid,text,text,bigint,bigint,bigint,bigint,bigint,bigint,bigint,bigint,bigint,bigint,bigint,bigint,bigint,bigint,bigint,bigint,timestamptz) TO sandbox_termination;
 COMMIT;
