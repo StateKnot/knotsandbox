@@ -35,3 +35,21 @@ test('retention rejection is returned once and never treated as deletion success
   const result = await client.DELETE('/v1/workspaces/{id}', { params, body });
   assert.equal(result.data, undefined); assert.equal(result.error.code, 'WORKSPACE_RETENTION_ACTIVE'); assert.equal(called, 1);
 });
+
+test('retention PATCH retries exactly the original delegation and never follows it with DELETE', async () => {
+  const requests = [];
+  const command = { action: 'AUTHORIZE_DELETE', confirm_workspace_id: workspace, authorization_expires_at: '2030-01-01T01:00:00Z' };
+  const client = createSandboxClient(opts(async request => {
+    requests.push([request.method, new URL(request.url).pathname, request.headers.get('if-match'),
+      request.headers.get('idempotency-key'), await request.json()]);
+    if (requests.length === 1) throw new TypeError('response lost');
+    return Response.json({ id: workspace, status: 'AVAILABLE', spec_version: 8, automatic_delete_expires_at: command.authorization_expires_at });
+  }));
+  const header = { ...params.header, 'Idempotency-Key': 'authorize-retention' };
+  const result = await client.PATCH('/v1/workspaces/{id}', { params: { path: params.path, header }, body: command });
+  assert.equal(result.data.automatic_delete_expires_at, command.authorization_expires_at);
+  const expected = ['PATCH', '/v1/workspaces/' + workspace, '"7"', header['Idempotency-Key'], command];
+  assert.deepEqual(requests, [expected, expected]);
+  await assert.rejects(client.PATCH('/v1/workspaces/{id}', { params: { path: params.path, header: { 'Idempotency-Key': 'missing-version' } }, body: command }));
+  assert.equal(requests.length, 2);
+});

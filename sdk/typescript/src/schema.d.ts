@@ -1143,7 +1143,21 @@ export interface paths {
         delete: operations["deleteWorkspace"];
         options?: never;
         head?: never;
-        patch?: never;
+        /**
+         * Extend protection, authorize automatic deletion, or revoke it before acceptance
+         * @description Requires workspaces:read and workspaces:manage_retention. Use the GET ETag
+         *     and a fresh key per change. Repeat the original key, version and body to
+         *     recover a receipt for seven days. Re-read the workspace after a replay.
+         *     EXTEND sets a strictly later future deadline at microsecond precision
+         *     and clears any prior delegation. A deadline alone only raises an event.
+         *     AUTHORIZE_DELETE additionally requires workspaces:delete, confirmation of
+         *     this workspace ID, an available volume with all writers closed, no holds
+         *     and grants covering the entire window. The deadline must still be in the
+         *     future. Authorization ends within 24 hours after that deadline.
+         *     REVOKE_DELETE keeps the deadline. Once deletion is accepted, all changes
+         *     conflict. Monitor the operation and workspace until cleanup is proven.
+         */
+        patch: operations["changeWorkspaceRetention"];
         trace?: never;
     };
     "/v1/instances/{id}/file-transfers": {
@@ -2401,6 +2415,11 @@ export interface components {
             active_operation_id: string | null;
             /** Format: date-time */
             retention_until: string | null;
+            /**
+             * Format: date-time
+             * @description Recorded expiry for this version. Effective authority is checked again on every dispatch.
+             */
+            automatic_delete_expires_at?: string | null;
             /** Format: date-time */
             delete_requested_at: string | null;
             /** Format: date-time */
@@ -2525,6 +2544,22 @@ export interface components {
             workspace_version: number;
             /** Format: date-time */
             idempotency_expires_at: string;
+        };
+        WorkspaceRetentionChange: {
+            /** @constant */
+            action: "EXTEND";
+            /** Format: date-time */
+            retention_until: string;
+        } | {
+            /** @constant */
+            action: "AUTHORIZE_DELETE";
+            /** Format: uuid */
+            confirm_workspace_id: string;
+            /** Format: date-time */
+            authorization_expires_at: string;
+        } | {
+            /** @constant */
+            action: "REVOKE_DELETE";
         };
         DeleteWorkspace: {
             /**
@@ -2869,7 +2904,7 @@ export interface components {
             /** Format: uuid */
             principal_id: string;
             /** @enum {string} */
-            action: "instances:create" | "instances:read" | "instances:start" | "instances:stop" | "instances:restart" | "instances:renew" | "instances:delete" | "instances:hard_stop" | "workspaces:read" | "workspaces:delete" | "operations:read" | "events:read" | "audit:read" | "capabilities:read" | "executions:create" | "executions:read" | "executions:cancel" | "executions:output:read" | "files:read" | "files:write" | "automations:read" | "automations:write" | "diagnoses:create" | "diagnoses:read" | "backups:create" | "backups:read" | "grants:read" | "grants:write";
+            action: "instances:create" | "instances:read" | "instances:start" | "instances:stop" | "instances:restart" | "instances:renew" | "instances:delete" | "instances:hard_stop" | "workspaces:read" | "workspaces:manage_retention" | "workspaces:delete" | "operations:read" | "events:read" | "audit:read" | "capabilities:read" | "executions:create" | "executions:read" | "executions:cancel" | "executions:output:read" | "files:read" | "files:write" | "automations:read" | "automations:write" | "diagnoses:create" | "diagnoses:read" | "backups:create" | "backups:read" | "grants:read" | "grants:write";
             /**
              * Format: date-time
              * @description Required: null explicitly requests no expiry. Enabled grants cannot exceed either the current grants:write or delegated-action authority expiry; a bounded caller cannot request null.
@@ -5787,6 +5822,55 @@ export interface operations {
                 };
             };
             412: components["responses"]["VersionMismatch"];
+            428: components["responses"]["PreconditionRequired"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Problem"];
+        };
+    };
+    changeWorkspaceRetention: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Tenant selection UUID; the verified principal must have current product grants. */
+                "X-Tenant-ID": components["parameters"]["TenantId"];
+                /** @description Persist and reuse the same key and body after an ambiguous submission result. */
+                "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Exactly one strong quoted positive integer ETag from the latest read of the target resource. Weak tags, lists and * are rejected. Missing header returns 428; mismatched version returns 412. Replays with the original idempotency key use the original precondition. */
+                "If-Match": components["parameters"]["IfMatch"];
+            };
+            path: {
+                id: components["parameters"]["ResourceId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WorkspaceRetentionChange"];
+            };
+        };
+        responses: {
+            /** @description Updated workspace or original authorized receipt */
+            200: {
+                headers: {
+                    ETag: components["headers"]["SpecETag"];
+                    "X-Request-ID": components["headers"]["RequestId"];
+                    "Cache-Control": components["headers"]["NoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Workspace"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Problem"];
+            410: components["responses"]["Problem"];
+            412: components["responses"]["VersionMismatch"];
+            413: components["responses"]["Problem"];
+            415: components["responses"]["Problem"];
+            422: components["responses"]["Problem"];
             428: components["responses"]["PreconditionRequired"];
             503: components["responses"]["Unavailable"];
             default: components["responses"]["Problem"];

@@ -2,13 +2,33 @@
 
 `DELETE /v1/instances/{id}` 只销毁计算实例。可信终止证明和 Kubernetes 清理完成后，实例变为 `DELETED`，计算/实例配额释放；工作区保持 `AVAILABLE`，存储配额继续计费/占用。旧版本已经写入 `WAITING_VOLUME_DELETION` 的计算操作按相同精确证明恢复，不再永久等待数据销毁。停止过的实例删除也复用不可变的当前 launch 证明，不能把 Pod 不存在当作证明。
 
-真正销毁数据必须另行调用 `DELETE /v1/workspaces/{id}`。调用方需要当前项目的 `workspaces:delete`；查看详情需要 `workspaces:read`。先 GET 取得 `ETag`，DELETE 带该 `If-Match`、`Idempotency-Key` 和 JSON `{"confirm_workspace_id":"同一工作区 UUID"}`。返回 `202`、新的工作区 ETag、操作 `Location` 与 `WorkspaceAccepted`；恢复模糊网络结果必须保持原确认 UUID、原 ETag、原幂等键。每次重放重新核验权限，撤权后不能读回旧回执。跨租户/项目无权限与不存在统一为 404。
+人工销毁数据需另行调用 `DELETE /v1/workspaces/{id}`。调用方需要当前项目的 `workspaces:delete`；查看详情需要 `workspaces:read`。先 GET 取得 `ETag`，DELETE 带该 `If-Match`、`Idempotency-Key` 和 JSON `{"confirm_workspace_id":"同一工作区 UUID"}`。返回 `202`、新的工作区 ETag、操作 `Location` 与 `WorkspaceAccepted`；恢复模糊网络结果必须保持原确认 UUID、原 ETag、原幂等键。每次重放重新核验权限，撤权后不能读回旧回执。跨租户/项目无权限与不存在统一为 404。
+
+## 通过 API 管理独立保留期
+
+升级时先执行迁移 0052，再重放 `scripts/sql/roles.sql` 和 `scripts/sql/volume-deleter-role.sql`，最后启动新版 API 和卷删除控制器。迁移不会给现有账号添加授权。新写入或更新的保留期由控制器检查。历史人工填入的期限仍阻止提前删除，升级不为它们生成任务。如需纳入提醒，先核对清单并用 EXTEND 设定更晚的期限。
+
+微服务用 `GET /v1/workspaces/{id}` 读取工作区和 ETag，向同一路径发送 `PATCH`。每次独立变更使用新的 `Idempotency-Key`、最近一次读取的 `If-Match` 和 JSON 请求体。三种动作都需要 `workspaces:read` 和 `workspaces:manage_retention`。下表中的时间和 ID 请替换为实际值。
+
+| 动作 | 请求体示例 | 效果 |
+| --- | --- | --- |
+| 延长 | `{"action":"EXTEND","retention_until":"2030-01-01T00:00:00Z"}` | 首次设置未来期限或严格延长，以微秒为准。清除旧预授权。 |
+| 预授权 | `{"action":"AUTHORIZE_DELETE","confirm_workspace_id":"工作区 UUID","authorization_expires_at":"2030-01-01T01:00:00Z"}` | 额外要求 `workspaces:delete`。仅限未来期限、卷标识确定、无活动操作、写者已关闭且无保护的可用工作区。 |
+| 撤销预授权 | `{"action":"REVOKE_DELETE"}` | 保留原期限，即使删除权限已收回也可撤销尚未受理的预授权。 |
+
+成功返回 200 和工作区新版本。结果不确定时使用原幂等键、原版本和原请求体重试，七天内可取回原回执。重放后重新 GET。版本冲突返回 412，应重新读取并让操作者确认。删除已受理后，新变更返回 409。
+
+授权截止必须晚于保留期，最多相差 24 小时。相关项目授权需覆盖整个窗口。`automatic_delete_expires_at` 只表示该版本记录的授权截止时间。控制器在受理和云端写操作前复核身份绑定、权限版本、集群代次及原卷。权限变更或锁等待都不能延长授权。禁用再启用同一权限不会恢复原授权。
+
+到期时，未获授权或受阻的工作区会产生 `workspace.retention.elapsed` 事件，同一版本只提醒一次。查看 `reason` 区分缺少授权、授权已过期、授权已失效及工作区受保护。临时受阻时控制器每 30 秒重新检查，最晚到授权截止。无有效授权时保留数据及存储占用。
+
+自动受理后按 `active_operation_id` 追踪同一个卷删除操作。受理后若权限失效，控制器阻止新的云端写操作，保留删除意图和存储占用。联系运维核查已派发操作和清理证据。恢复脚本不能续签委派，禁止修改账本跳过校验。已派发请求仍可能完成，只有原盘缺失及绑定的 PVC、PV 清理证据可以结算存储。
 
 ## 数据保留门禁
 
 受理与 BACKUP/RESTORE/LEGAL hold 插入共享工作区行锁；只有一方能先提交。只要仍有活动 hold 就拒绝删除，hold 释放必须另写只追加回执。非 LEGAL hold 必须记录关联任务 UUID、源 generation 和精确 PVC UID。删除意图提交后，工作区形成不可撤回的销毁墓碑，不能插入新 hold、改保留期或重新挂载计算。
 
-`retention_until` 在未来会阻止显式删除；为 NULL 表示没有自动到期时间，具备独立权限并明确确认的人工删除仍可受理。当前没有自动回收授权或后台 TTL 数据销毁任务。备份产品控制器尚未完整接线时，不能凭“hold 表为空”宣称备份受保护；其能力必须保持不可用，直到受理、快照不确定状态、仓库封存和恢复接管均真实写入/释放 hold。
+`retention_until` 在未来会阻止显式删除；为 NULL 表示没有自动到期时间，具备独立权限并明确确认的人工删除仍可受理。计算租约到期不能触发数据销毁。备份产品控制器尚未完整接线时，不能凭“hold 表为空”宣称备份受保护；其能力必须保持不可用，直到受理、快照不确定状态、仓库封存和恢复接管均真实写入/释放 hold。
 
 所有当前和历史 launch 都必须有精确本地宿主关闭证明及清理回执，所有实例已删除且没有活动执行槽。证明绑定 tenant/project/workspace、generation/launch、Pod/PVC/PV UID、宿主身份与当前 cluster epoch。整机云 `Stopped` 观察不足以通过此门禁。CREATE 失败且从未取得 launch permit 的场景目前保守阻塞，需后续正式的“从未允许启动”封闭协议；这仍是完整生命周期上线验收缺口，不能靠手工制造终止证明解除。
 

@@ -84,6 +84,12 @@ impl OperationEngine {
         Ok(claim)
     }
 
+    pub(crate) async fn accept_due_workspace(&self) -> Result<bool, ApiError> {
+        Ok(sqlx::query_scalar("SELECT sandbox_accept_due_workspace()")
+            .fetch_one(&self.database.pool)
+            .await?)
+    }
+
     pub async fn claim_volume_deletion(&self) -> Result<Option<Claim>, ApiError> {
         let mut tx = self.database.pool.begin().await?;
         let claim = sqlx::query_as(

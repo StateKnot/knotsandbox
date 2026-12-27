@@ -380,9 +380,9 @@ async fn snapshot(owner: &PgPool, scopes: &[Scope]) -> anyhow::Result<Snapshot> 
     .fetch_one(owner)
     .await?;
     facts.insert("platform_configuration".to_owned(), config);
-    // Exclude only additive 0042/0045/0046/0047/0049/0050 relations. Every historical relation's
+    // Exclude only additive 0042/0045/0046/0047/0049/0050/0052 relations. Every historical relation's
     // RLS flags and complete policy rows remain in the exact comparison.
-    let rls: Value = sqlx::query_scalar("SELECT coalesce(jsonb_agg(to_jsonb(r) ORDER BY r.relname),'[]'::jsonb) FROM (SELECT c.relname,c.relrowsecurity,c.relforcerowsecurity,(SELECT jsonb_agg(to_jsonb(p) ORDER BY p.polname) FROM pg_policy p WHERE p.polrelid=c.oid) AS policies FROM pg_class c WHERE c.relnamespace='public'::regnamespace AND c.relkind IN('r','p') AND c.relname NOT IN('automation_notifications','launch_resource_contracts','quota_resource_receipts','launch_quota_bindings','quota_resource_legacy_baseline','launch_pod_resource_observations','launch_registration_legacy_baseline','node_image_reader_grants','node_image_reader_audit','operation_dispatch_scan_positions','instance_idle_policies','project_idle_defaults','instance_idle_origins')) r").fetch_one(owner).await?;
+    let rls: Value = sqlx::query_scalar("SELECT coalesce(jsonb_agg(to_jsonb(r) ORDER BY r.relname),'[]'::jsonb) FROM (SELECT c.relname,c.relrowsecurity,c.relforcerowsecurity,(SELECT jsonb_agg(to_jsonb(p) ORDER BY p.polname) FROM pg_policy p WHERE p.polrelid=c.oid) AS policies FROM pg_class c WHERE c.relnamespace='public'::regnamespace AND c.relkind IN('r','p') AND c.relname NOT IN('automation_notifications','launch_resource_contracts','quota_resource_receipts','launch_quota_bindings','quota_resource_legacy_baseline','launch_pod_resource_observations','launch_registration_legacy_baseline','node_image_reader_grants','node_image_reader_audit','operation_dispatch_scan_positions','instance_idle_policies','project_idle_defaults','instance_idle_origins','workspace_delete_delegations','workspace_retention_dispatch')) r").fetch_one(owner).await?;
     facts.insert("existing_rls_policies".to_owned(), rls);
     // A trigger name alone is not its identity: append_only already protects
     // older tables. Match each new 0045/0046/0047 trigger by its exact relation and name.
@@ -417,6 +417,8 @@ async fn snapshot(owner: &PgPool, scopes: &[Scope]) -> anyhow::Result<Snapshot> 
               ('node_image_reader_grants','audit_node_image_reader'),
               ('principals','node_image_reader_principal_change'),
               ('principal_identities','node_image_reader_identity_change'),
+              ('workspace_delete_delegations','append_only'),
+              ('workspaces','workspace_retention_schedule'),
               ('platform_configuration','node_image_reader_scope_change'))) r
     "#).fetch_one(owner).await?;
     facts.insert("existing_trigger_contracts".to_owned(), triggers);
@@ -441,11 +443,70 @@ async fn snapshot(owner: &PgPool, scopes: &[Scope]) -> anyhow::Result<Snapshot> 
               'public.sandbox_node_image_access(text,text,text,bigint)',
               'public.sandbox_node_image_binding(text,text,text,bigint,uuid)',
               'public.sandbox_idle_grant_versions(uuid,uuid,uuid,timestamptz)',
-              'public.sandbox_idle_authorized(uuid,uuid)'
+              'public.sandbox_idle_authorized(uuid,uuid)',
+              'public.sandbox_reclamation_grants(uuid,uuid,uuid,timestamptz)',
+              'public.sandbox_reclamation_authorized(uuid,uuid,uuid)',
+              'public.sandbox_queue_workspace_retention()',
+              'public.sandbox_accept_due_workspace()',
+              'public.sandbox_workspace_dispatch_allowed(uuid,uuid,uuid)'
             ]::text[]) added(signature) WHERE f.oid=to_regprocedure(added.signature))) r
     "#).fetch_one(owner).await?;
     facts.insert("existing_function_security".to_owned(), functions);
     Ok(facts)
+}
+
+async fn assert_retention_upgrade(owner: &PgPool, installed: bool) -> anyhow::Result<()> {
+    let tables: bool=sqlx::query_scalar(r#"
+        SELECT count(*)=2 AND bool_and(c.relowner=current_user::regrole AND
+          CASE WHEN c.relname='workspace_delete_delegations' THEN
+            c.relrowsecurity AND c.relforcerowsecurity
+            AND (SELECT count(*) FROM pg_policy WHERE polrelid=c.oid)=1
+            AND EXISTS(SELECT 1 FROM pg_policy p WHERE p.polrelid=c.oid AND p.polpermissive
+              AND p.polname='tenant_isolation' AND p.polcmd='*' AND p.polroles=ARRAY[0::oid]
+              AND replace(replace(pg_get_expr(p.polqual,p.polrelid),'public.',''),' ','')='(tenant_id=sandbox_current_tenant_id())'
+              AND replace(replace(pg_get_expr(p.polwithcheck,p.polrelid),'public.',''),' ','')='(tenant_id=sandbox_current_tenant_id())')
+          ELSE NOT c.relrowsecurity AND NOT c.relforcerowsecurity END
+          AND NOT EXISTS (SELECT 1 FROM aclexplode(coalesce(c.relacl,acldefault('r',c.relowner))) x
+            WHERE x.grantee<>c.relowner AND NOT ($1 AND c.relname='workspace_delete_delegations'
+              AND x.grantee='sandbox_app'::regrole AND x.privilege_type IN ('INSERT','SELECT') AND NOT x.is_grantable))
+          AND NOT EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid=c.oid AND a.attacl IS NOT NULL)
+          AND has_table_privilege('sandbox_app',c.oid,'SELECT')=($1 AND c.relname='workspace_delete_delegations')
+          AND has_table_privilege('sandbox_app',c.oid,'INSERT')=($1 AND c.relname='workspace_delete_delegations'))
+        FROM pg_class c WHERE c.oid IN ('public.workspace_delete_delegations'::regclass,
+            'public.workspace_retention_dispatch'::regclass)
+    "#).bind(installed).fetch_one(owner).await?;
+    ensure!(
+        tables,
+        "Retention authority needs immutable tenant scope and owner-only scheduling"
+    );
+    let triggers:bool=sqlx::query_scalar(r#"
+        SELECT count(*)=2 AND bool_and(t.tgenabled='O' AND NOT t.tgisinternal)
+          FROM pg_trigger t WHERE (t.tgrelid,t.tgname,t.tgfoid,t.tgtype) IN (
+            ('public.workspace_delete_delegations'::regclass,'append_only','public.sandbox_prevent_audit_mutation()'::regprocedure,27),
+            ('public.workspaces'::regclass,'workspace_retention_schedule','public.sandbox_queue_workspace_retention()'::regprocedure,21))
+    "#).fetch_one(owner).await?;
+    ensure!(triggers, "Workspace retention triggers must remain active");
+    let functions:bool=sqlx::query_scalar(r#"
+        SELECT count(*)=5 AND bool_and(f.proowner=current_user::regrole AND f.prosecdef=expected.definer
+          AND f.proconfig=CASE WHEN f.proname='sandbox_accept_due_workspace'
+            THEN ARRAY['search_path=pg_catalog','lock_timeout=100ms'] ELSE ARRAY['search_path=pg_catalog'] END
+          AND NOT EXISTS(SELECT 1 FROM aclexplode(coalesce(f.proacl,acldefault('f',f.proowner))) x
+            WHERE x.grantee<>f.proowner AND NOT ($1 AND expected.executor IS NOT NULL
+              AND x.grantee=to_regrole(expected.executor) AND NOT x.is_grantable))
+          AND (expected.executor IS NULL OR has_function_privilege(to_regrole(expected.executor),f.oid,'EXECUTE')=$1))
+        FROM (VALUES ('public.sandbox_reclamation_grants(uuid,uuid,uuid,timestamptz)',false,'sandbox_app'),
+                     ('public.sandbox_reclamation_authorized(uuid,uuid,uuid)',true,'sandbox_app'),
+                     ('public.sandbox_queue_workspace_retention()',true,NULL),
+                     ('public.sandbox_accept_due_workspace()',true,'sandbox_volume_deleter'),
+                     ('public.sandbox_workspace_dispatch_allowed(uuid,uuid,uuid)',true,'sandbox_volume_deleter'))
+             expected(signature,definer,executor)
+        JOIN pg_proc f ON f.oid=to_regprocedure(expected.signature)
+    "#).bind(installed).fetch_one(owner).await?;
+    ensure!(
+        functions,
+        "Only designated roles can evaluate or dispatch workspace reclamation"
+    );
+    Ok(())
 }
 
 async fn assert_idle_policy_upgrade(owner: &PgPool, installed: bool) -> anyhow::Result<()> {
@@ -981,6 +1042,7 @@ async fn upgrade_from_v41_preserves_historical_automation_and_rejects_invalid_so
     );
     assert_dispatch_upgrade(&owner).await?;
     assert_idle_policy_upgrade(&owner, false).await?;
+    assert_retention_upgrade(&owner, false).await?;
     assert_resource_accounting_upgrade(&owner, &scopes).await?;
     assert_pod_observation_upgrade(&owner, &scopes).await?;
     let installation = assert_operator_authorization_upgrade(&owner, &app, false).await?;
@@ -1002,6 +1064,7 @@ async fn upgrade_from_v41_preserves_historical_automation_and_rejects_invalid_so
     all_roles(&owner).await?;
     assert_dispatch_upgrade(&owner).await?;
     assert_idle_policy_upgrade(&owner, true).await?;
+    assert_retention_upgrade(&owner, true).await?;
     ensure!(
         assert_operator_authorization_upgrade(&owner, &app, true).await? == installation,
         "Role installation must preserve the installation identity"
@@ -1208,6 +1271,7 @@ async fn upgrade_from_v41_preserves_historical_automation_and_rejects_invalid_so
     all.run(&owner).await?;
     all_roles(&owner).await?;
     assert_idle_policy_upgrade(&owner, true).await?;
+    assert_retention_upgrade(&owner, true).await?;
     ensure!(
         assert_operator_authorization_upgrade(&owner, &app, true).await? == installation,
         "Migration/role replay must preserve installation identity and must not preauthorize readers"

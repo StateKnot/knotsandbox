@@ -3,7 +3,7 @@
 use crate::{
     db::{Actor, Database},
     error::ApiError,
-    idle_policy::IdleMutation,
+    policy_mutation::PolicyMutation,
 };
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
@@ -118,7 +118,7 @@ impl Database {
         let tenant = actor.tenant_id;
         let mut tx = self.begin(tenant).await?;
         authorize(&mut tx, actor, project).await?;
-        let mutation = IdleMutation::new(
+        let mutation = PolicyMutation::new(
             actor,
             project,
             "projects:idle_policy",

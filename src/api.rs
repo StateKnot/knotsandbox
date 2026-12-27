@@ -155,7 +155,9 @@ pub fn router_with_automations(
         )
         .route(
             "/v1/workspaces/{id}",
-            get(get_workspace).delete(delete_workspace),
+            get(get_workspace)
+                .patch(change_retention)
+                .delete(delete_workspace),
         )
         .route(
             "/v1/workspaces/{id}/backups",
@@ -1252,6 +1254,31 @@ async fn get_workspace(
     let Path(id) = path.map_err(|_| ApiError::invalid("Resource id must be a UUID"))?;
     let actor = actor(&state, &headers).await?;
     let workspace = state.database.get_workspace(&actor, id).await?;
+    Ok((
+        [("etag", format!("\"{}\"", workspace.spec_version))],
+        Json(workspace),
+    )
+        .into_response())
+}
+async fn change_retention(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    path: Result<Path<Uuid>, PathRejection>,
+    payload: Result<Json<crate::workspace_retention::RetentionChange>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Path(id) = path.map_err(|_| ApiError::invalid("Workspace id must be a UUID"))?;
+    let body = json_body(payload)?;
+    let actor = actor(&state, &headers).await?;
+    let workspace = state
+        .database
+        .change_retention(
+            &actor,
+            id,
+            body,
+            request::idempotency_key(&headers)?,
+            request::expected_version(&headers)?,
+        )
+        .await?;
     Ok((
         [("etag", format!("\"{}\"", workspace.spec_version))],
         Json(workspace),

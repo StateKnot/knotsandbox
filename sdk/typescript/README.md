@@ -330,3 +330,17 @@ snapshot is absent on legacy instances. Enabling the captured duration needs
 a separate ENABLE_DEFAULT with the **instance** X-Instance-ETag and a fresh
 key. The project ETag only applies to the project policy. The resulting
 configuration includes `project_default_version` when it uses that duration.
+
+### Workspace retention
+
+Read `GET /v1/workspaces/{id}`. For each change, send the returned ETag
+in `If-Match` and a distinct `Idempotency-Key` to `PATCH` on that path.
+Retry an ambiguous response with the original key, ETag and body. A replay
+returns the original receipt. Fetch the latest state before the next change.
+
+- Send `{"action":"EXTEND","retention_until":"2030-01-01T00:00:00Z"}` with a future, strictly later deadline. This clears any existing delegation. Expiry alone emits an event and retains the data.
+- To opt into irreversible destruction, explicitly send `AUTHORIZE_DELETE`, the exact `confirm_workspace_id` and an `authorization_expires_at` later than the deadline by at most 24 hours. This requires a closed, available workspace and live read, retention management and delete grants through expiry. A changed grant version invalidates the original delegation.
+- Send `{"action":"REVOKE_DELETE"}` before acceptance to keep the deadline and remove the delegation. Both extension and revocation require `workspaces:read` and `workspaces:manage_retention`.
+- A workspace in `DELETING` has an immutable intent. Follow `active_operation_id`. Loss of authority before cloud dispatch blocks further destruction and retains the storage charge. Escalate a blocked intent for operator review. Never infer successful cleanup from a deadline, a stored expiry or an accepted request.
+
+For upgrades, apply migration 0052 and reapply the API and volume-deleter role scripts before starting the updated services. The volume deleter polls for due work. No existing deadline grants deletion rights.

@@ -49,7 +49,7 @@ ADDITIONAL = [
     ("execution_output_stream", "sandbox_platform", "execution_output_stream::tests::", 8, "执行输出流、启动预检后签发令牌、完整性与真实 Node SDK"),
     ("termination_ledger", "sandbox_platform", "termination_ledger::tests::", 18, "可信终止、重启撤权、凭证到期与计算资源释放"),
     ("node_fencing", "sandbox_platform", "node_fencing::tests::", 9, "节点隔离与云签名协议"),
-    ("volume_deletion", "sandbox_platform", "volume_deletion::tests::", 10, "持久卷销毁、保护与独立证据"),
+    ("volume_deletion", "sandbox_platform", "volume_deletion::tests::", 17, "工作区保留、持久卷销毁、保护与独立证据"),
     ("backup_ledger", "sandbox_platform", "backup_ledger::tests::", 4, "冷备份账本与实际 HTTP 契约"),
     ("backup_pipeline", "sandbox_platform", "backup_ledger::pipeline_tests::", 8, "备份流水线、签名清单与可信关闭"),
     ("backup_profile", "sandbox_platform", "backup_profile::integration_tests::", 2, "备份配置认证、注册与激活"),

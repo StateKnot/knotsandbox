@@ -22,6 +22,9 @@ pub struct Workspace {
     pub spec_version: i64,
     pub active_operation_id: Option<Uuid>,
     pub retention_until: Option<DateTime<Utc>>,
+    #[serde(default)]
+    #[sqlx(default)]
+    pub automatic_delete_expires_at: Option<DateTime<Utc>>,
     pub delete_requested_at: Option<DateTime<Utc>>,
     pub deleted_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
@@ -47,7 +50,10 @@ impl Database {
     pub async fn get_workspace(&self, actor: &Actor, id: Uuid) -> Result<Workspace, ApiError> {
         let mut tx = self.begin(actor.tenant_id).await?;
         let row: Workspace =
-            sqlx::query_as("SELECT * FROM workspaces WHERE tenant_id=$1 AND id=$2")
+            sqlx::query_as("SELECT w.*, d.expires_at AS automatic_delete_expires_at FROM workspaces w
+                LEFT JOIN workspace_delete_delegations d ON d.tenant_id=w.tenant_id AND d.workspace_id=w.id
+                AND d.version=w.spec_version AND w.delete_authorization_ref=d.id::text AND w.delete_requested_at IS NULL
+                WHERE w.tenant_id=$1 AND w.id=$2")
                 .bind(actor.tenant_id)
                 .bind(id)
                 .fetch_optional(&mut *tx)

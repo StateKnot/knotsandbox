@@ -6,7 +6,7 @@ import type { Context } from "./App.tsx";
 import { localDate, expiry } from "./account-expiry.ts";
 import { TenantAudit } from "./TenantAudit.tsx";
 
-// 正式 1..37 的可委派集合；关闭开发模块的动作只显示历史记录。
+// 只有管理保留期和删除权限同时存在时才能预授权回收。
 const actions: Schema["CreateProjectGrant"]["action"][] = [
   "instances:create",
   "instances:read",
@@ -17,6 +17,7 @@ const actions: Schema["CreateProjectGrant"]["action"][] = [
   "instances:delete",
   "instances:hard_stop",
   "workspaces:read",
+  "workspaces:manage_retention",
   "workspaces:delete",
   "operations:read",
   "events:read",

@@ -99,6 +99,23 @@ fn blocked(code: &'static str) -> ApiError {
         "Workspace destruction is waiting for verified authorization and storage evidence",
     )
 }
+async fn authorize_dispatch(
+    tx: &mut Transaction<'_, Postgres>,
+    state: &State,
+    claim: &Claim,
+) -> Result<(), ApiError> {
+    Database::authorize_resource(tx, &state.actor(), state.project_id, "workspaces:delete").await?;
+    let allowed: bool = sqlx::query_scalar("SELECT sandbox_workspace_dispatch_allowed($1,$2,$3)")
+        .bind(claim.tenant_id)
+        .bind(state.workspace_id)
+        .bind(claim.operation_id)
+        .fetch_one(&mut **tx)
+        .await?;
+    if !allowed {
+        return Err(blocked("WORKSPACE_RECLAMATION_AUTHORITY_LOST"));
+    }
+    Ok(())
+}
 async fn locked<'a>(
     db: &'a Database,
     engine: &OperationEngine,
@@ -140,13 +157,7 @@ async fn locked<'a>(
         return Err(blocked("WORKSPACE_WRITER_OR_HOLD_REMAINS"));
     }
     if authorize {
-        Database::authorize_resource(
-            &mut tx,
-            &state.actor(),
-            state.project_id,
-            "workspaces:delete",
-        )
-        .await?;
+        authorize_dispatch(&mut tx, &state, claim).await?;
     }
     Ok((tx, state))
 }
@@ -250,6 +261,8 @@ impl Database {
         sqlx::query("INSERT INTO audit_events(tenant_id,project_id,actor_principal_id,request_id,operation_id,resource_id,action,outcome,details) VALUES($1,$2,$3,$4,$5,$6,'workspaces:delete:dispatch','ACCEPTED',$7)")
             .bind(s.tenant_id).bind(s.project_id).bind(s.actor_principal_id).bind(s.request_id).bind(claim.operation_id).bind(s.workspace_id).bind(json!({"attempt_id":attempt,"original_disk_id":s.handle})).execute(&mut *tx).await?;
         sqlx::query("UPDATE operations SET stage='DISK_DELETE_DISPATCHING',updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2").bind(claim.tenant_id).bind(claim.operation_id).execute(&mut *tx).await?;
+        // Recheck after audit writes and before the final lease/freshness checks.
+        authorize_dispatch(&mut tx, &s, claim).await?;
         engine.assert_claim(&mut tx, claim).await?;
         if !fresh(observed.evidence().received_at()) {
             return Err(blocked("DISK_OBSERVATION_STALE"));
@@ -287,6 +300,8 @@ impl Database {
             .bind(s.tenant_id).bind(s.project_id).bind(s.actor_principal_id).bind(s.request_id).bind(claim.operation_id).bind(s.workspace_id).bind(json!({"attempt_id":attempt,"original_disk_id":s.handle,"delete_auto_snapshot":false})).execute(&mut *tx).await?;
         sqlx::query("UPDATE operations SET stage='SNAPSHOT_PRESERVATION_DISPATCHING',updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2")
             .bind(claim.tenant_id).bind(claim.operation_id).execute(&mut *tx).await?;
+        // Recheck after audit writes and before the final lease/freshness checks.
+        authorize_dispatch(&mut tx, &s, claim).await?;
         engine.assert_claim(&mut tx, claim).await?;
         if !fresh(observed.evidence().received_at()) {
             return Err(blocked("DISK_OBSERVATION_STALE"));
@@ -530,7 +545,10 @@ impl VolumeDeletionController {
     }
     pub async fn run(self, shutdown: CancellationToken) -> anyhow::Result<()> {
         self.engine.database.verify_runtime_role().await?;
-        let allowed:bool=sqlx::query_scalar("SELECT current_user='sandbox_volume_deleter' AND has_function_privilege(current_user,'public.sandbox_claim_volume_deletion(text)','EXECUTE')").fetch_one(&self.engine.database.pool).await?;
+        let allowed:bool=sqlx::query_scalar("SELECT current_user='sandbox_volume_deleter'
+            AND has_function_privilege(current_user,'public.sandbox_claim_volume_deletion(text)','EXECUTE')
+            AND has_function_privilege(current_user,'public.sandbox_accept_due_workspace()','EXECUTE')
+            AND has_function_privilege(current_user,'public.sandbox_workspace_dispatch_allowed(uuid,uuid,uuid)','EXECUTE')").fetch_one(&self.engine.database.pool).await?;
         anyhow::ensure!(
             allowed,
             "Volume deletion requires its dedicated database role"
@@ -541,6 +559,9 @@ impl VolumeDeletionController {
                 _=shutdown.cancelled()=>break,
                 Some(result)=jobs.join_next(),if !jobs.is_empty()=>{if result.is_err(){tracing::error!("volume deletion task failed");}},
                 _=tokio::time::sleep(std::time::Duration::from_millis(500)),if jobs.len()<self.concurrency=>{
+                    if let Err(e) = self.engine.accept_due_workspace().await {
+                        tracing::warn!(code=e.code,"workspace retention queue unavailable");
+                    }
                     match self.engine.claim_volume_deletion().await {Ok(Some(claim))=>{let c=self.clone();jobs.spawn(async move {
                         let heartbeat=async {loop {tokio::time::sleep(std::time::Duration::from_secs(10)).await;if !c.engine.heartbeat(&claim).await.unwrap_or(false){return Err(blocked("WORKER_LEASE_LOST"));}}};
                         let result=tokio::select!{r=c.reconcile(&claim)=>r,r=heartbeat=>r,_=tokio::time::sleep(std::time::Duration::from_secs(120))=>Err(blocked("WORKSPACE_RECONCILIATION_TIMEOUT"))};

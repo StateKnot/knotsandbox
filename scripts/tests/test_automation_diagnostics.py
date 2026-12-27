@@ -54,7 +54,7 @@ class AutomationDiagnosticsTest(unittest.TestCase):
         self.assertEqual(self.diagnostic(text, code=101)["classification"], "FORMAL_SCHEMA_MISMATCH")
 
     def test_current_and_previous_formal_contract_failures_remain_diagnosable(self):
-        for version in (47, 48, 49, 50, 51):
+        for version in (47, 48, 49, 50, 51, 52):
             with self.subTest(version=version):
                 text = self.process("test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;")
                 text += f"Error: Process test requires formal 1..37+39..{version} and no invented migration38\n"

@@ -534,14 +534,14 @@ async fn signed_http_grants_require_etags_and_reject_old_jwt_after_tenant_disabl
     assert_eq!(direct.items.len(), 2);
     // Exercise the public grant path: fixtures must not bypass the
     // supported-action check by provisioning only direct owner grants.
-    let file_ceiling = Utc::now() + Duration::hours(1);
-    for action in ["files:read", "files:write"] {
+    let grant_ceiling = Utc::now() + Duration::hours(1);
+    for action in ["files:read", "files:write", "workspaces:manage_retention"] {
         let denied = app
             .clone()
             .oneshot(request(
                 "POST",
                 &path,
-                serde_json::to_value(data.request(action, Some(file_ceiling)))?,
+                serde_json::to_value(data.request(action, Some(grant_ceiling)))?,
                 Some(&format!("{action}-without-authority")),
                 None,
             )?)
@@ -553,10 +553,10 @@ async fn signed_http_grants_require_etags_and_reject_old_jwt_after_tenant_disabl
         let mut tx = data.fixture.owner_transaction().await?;
         sqlx::query("INSERT INTO grants(tenant_id,project_id,principal_id,action,expires_at) VALUES($1,$2,$3,$4,$5)")
             .bind(data.fixture.actor.tenant_id).bind(data.project)
-            .bind(data.fixture.actor.principal_id).bind(action).bind(file_ceiling)
+            .bind(data.fixture.actor.principal_id).bind(action).bind(grant_ceiling)
             .execute(&mut *tx).await?;
         tx.commit().await?;
-        for expiry in [None, Some(file_ceiling + Duration::seconds(1))] {
+        for expiry in [None, Some(grant_ceiling + Duration::seconds(1))] {
             let denied = app
                 .clone()
                 .oneshot(request(
@@ -574,7 +574,7 @@ async fn signed_http_grants_require_etags_and_reject_old_jwt_after_tenant_disabl
             .oneshot(request(
                 "POST",
                 &path,
-                serde_json::to_value(data.request(action, Some(file_ceiling)))?,
+                serde_json::to_value(data.request(action, Some(grant_ceiling)))?,
                 Some(&format!("{action}-bounded")),
                 None,
             )?)
@@ -585,7 +585,7 @@ async fn signed_http_grants_require_etags_and_reject_old_jwt_after_tenant_disabl
         assert_eq!(accepted["resource"]["action"], action);
         let expires: DateTime<Utc> =
             serde_json::from_value(accepted["resource"]["expires_at"].clone())?;
-        assert_eq!(expires.timestamp_micros(), file_ceiling.timestamp_micros());
+        assert_eq!(expires.timestamp_micros(), grant_ceiling.timestamp_micros());
     }
     let mut tx = data.fixture.owner_transaction().await?;
     sqlx::query(

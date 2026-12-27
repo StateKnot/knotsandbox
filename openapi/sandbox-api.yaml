@@ -2631,6 +2631,53 @@ paths:
           "$ref": "#/components/responses/Unavailable"
         default:
           "$ref": "#/components/responses/Problem"
+    patch:
+      tags: [Workspaces]
+      operationId: changeWorkspaceRetention
+      summary: Extend protection, authorize automatic deletion, or revoke it before acceptance
+      description: |
+        Requires workspaces:read and workspaces:manage_retention. Use the GET ETag
+        and a fresh key per change. Repeat the original key, version and body to
+        recover a receipt for seven days. Re-read the workspace after a replay.
+        EXTEND sets a strictly later future deadline at microsecond precision
+        and clears any prior delegation. A deadline alone only raises an event.
+        AUTHORIZE_DELETE additionally requires workspaces:delete, confirmation of
+        this workspace ID, an available volume with all writers closed, no holds
+        and grants covering the entire window. The deadline must still be in the
+        future. Authorization ends within 24 hours after that deadline.
+        REVOKE_DELETE keeps the deadline. Once deletion is accepted, all changes
+        conflict. Monitor the operation and workspace until cleanup is proven.
+      parameters:
+      - "$ref": "#/components/parameters/IdempotencyKey"
+      - "$ref": "#/components/parameters/IfMatch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { "$ref": "#/components/schemas/WorkspaceRetentionChange" }
+      responses:
+        '200':
+          description: Updated workspace or original authorized receipt
+          headers:
+            ETag: { "$ref": "#/components/headers/SpecETag" }
+            X-Request-ID: { "$ref": "#/components/headers/RequestId" }
+            Cache-Control: { "$ref": "#/components/headers/NoStore" }
+          content:
+            application/json:
+              schema: { "$ref": "#/components/schemas/Workspace" }
+        '400': { "$ref": "#/components/responses/BadRequest" }
+        '401': { "$ref": "#/components/responses/Unauthenticated" }
+        '403': { "$ref": "#/components/responses/Forbidden" }
+        '404': { "$ref": "#/components/responses/NotFound" }
+        '409': { "$ref": "#/components/responses/Problem" }
+        '410': { "$ref": "#/components/responses/Problem" }
+        '412': { "$ref": "#/components/responses/VersionMismatch" }
+        '413': { "$ref": "#/components/responses/Problem" }
+        '415': { "$ref": "#/components/responses/Problem" }
+        '422': { "$ref": "#/components/responses/Problem" }
+        '428': { "$ref": "#/components/responses/PreconditionRequired" }
+        '503': { "$ref": "#/components/responses/Unavailable" }
+        default: { "$ref": "#/components/responses/Problem" }
     delete:
       tags: [Workspaces]
       operationId: deleteWorkspace
@@ -5780,6 +5827,10 @@ components:
         retention_until:
           type: [string, 'null']
           format: date-time
+        automatic_delete_expires_at:
+          description: Recorded expiry for this version. Effective authority is checked again on every dispatch.
+          type: [string, 'null']
+          format: date-time
         delete_requested_at:
           type: [string, 'null']
           format: date-time
@@ -5920,6 +5971,26 @@ components:
           "$ref": "#/components/schemas/Operation"
         workspace_version: {type: integer, format: int64, minimum: 1}
         idempotency_expires_at: {type: string, format: date-time}
+    WorkspaceRetentionChange:
+      oneOf:
+      - type: object
+        additionalProperties: false
+        required: [action, retention_until]
+        properties:
+          action: { type: string, const: EXTEND }
+          retention_until: { type: string, format: date-time }
+      - type: object
+        additionalProperties: false
+        required: [action, confirm_workspace_id, authorization_expires_at]
+        properties:
+          action: { type: string, const: AUTHORIZE_DELETE }
+          confirm_workspace_id: { type: string, format: uuid }
+          authorization_expires_at: { type: string, format: date-time }
+      - type: object
+        additionalProperties: false
+        required: [action]
+        properties:
+          action: { type: string, const: REVOKE_DELETE }
     DeleteWorkspace:
       type: object
       additionalProperties: false
@@ -6803,6 +6874,7 @@ components:
           - instances:delete
           - instances:hard_stop
           - workspaces:read
+          - workspaces:manage_retention
           - workspaces:delete
           - operations:read
           - events:read

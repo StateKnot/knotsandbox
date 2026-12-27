@@ -26,6 +26,7 @@ pub const PROJECT_ACTIONS: &[&str] = &[
     "instances:delete",
     "instances:hard_stop",
     "workspaces:read",
+    "workspaces:manage_retention",
     "workspaces:delete",
     "backups:create",
     "backups:read",

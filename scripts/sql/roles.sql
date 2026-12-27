@@ -61,6 +61,8 @@ ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE EXECUTE ON FUNCTIONS FROM PUBLI
 -- future credentials, principal directories, or security configuration tables.
 GRANT EXECUTE ON FUNCTION sandbox_workspace_writers_closed(uuid,uuid) TO sandbox_app;
 GRANT SELECT,INSERT ON workspace_delete_intents TO sandbox_app;
+GRANT SELECT,INSERT ON workspace_delete_delegations TO sandbox_app;
+GRANT EXECUTE ON FUNCTION sandbox_reclamation_grants(uuid,uuid,uuid,timestamptz),sandbox_reclamation_authorized(uuid,uuid,uuid) TO sandbox_app;
 -- Migration 0036 file-transfer component grants.
 GRANT SELECT,INSERT,UPDATE ON file_transfers,file_transfer_parts TO sandbox_app;
 COMMIT;

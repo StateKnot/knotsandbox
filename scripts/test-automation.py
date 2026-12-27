@@ -63,7 +63,8 @@ PROCESS_ASSERTIONS = (
       "Process test requires formal 1..37+39..48 and no invented migration38",
       "Process test requires formal 1..37+39..49 and no invented migration38",
       "Process test requires formal 1..37+39..50 and no invented migration38",
-      "Process test requires formal 1..37+39..51 and no invented migration38"),
+      "Process test requires formal 1..37+39..51 and no invented migration38",
+      "Process test requires formal 1..37+39..52 and no invented migration38"),
      "The strict process-test migration set differs from the normally migrated database."),
     ("STARTUP_LOCK_WINDOW", "tests/automation_process.rs",
      "Actual connected startup blocker was not observed within original window",
@@ -488,7 +489,7 @@ def run(args):
         expected_ledger = [{"version": int(path.name.split("_", 1)[0]), "success": True,
                             "checksum": hashlib.sha384(path.read_bytes()).hexdigest()}
                            for path in sorted((ROOT / "migrations").glob("*.sql"))]
-        if [row["version"] for row in expected_ledger] != [*range(1, 38), *range(39, 52)]:
+        if [row["version"] for row in expected_ledger] != [*range(1, 38), *range(39, 53)]:
             raise RuntimeError("formal automation requires the complete real migration ledger without 0038")
         for database in (DATABASE, PROCESS_DATABASE) if process_migrated else (DATABASE,):
             psql_env["PGDATABASE"] = database

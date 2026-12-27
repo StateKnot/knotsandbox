@@ -152,6 +152,21 @@ class ApiContract(unittest.TestCase):
         # Matching confirm_workspace_id to the path is an API behavior; a
         # JSON Schema validates the UUID shape, not its relation to the URL.
 
+    def test_workspace_retention_has_three_disjoint_commands(self):
+        validator = schema_validator("WorkspaceRetentionChange")
+        expiry = "2026-12-29T10:00:00Z"
+        extend = {"action": "EXTEND", "retention_until": expiry}
+        confirm = {"action": "AUTHORIZE_DELETE", "authorization_expires_at": expiry,
+                   "confirm_workspace_id": "00000000-0000-4000-8000-000000000001"}
+        revoke = {"action": "REVOKE_DELETE"}
+        for valid in (extend, confirm, revoke):
+            validator.validate(valid)
+            for key in valid:
+                self.assertTrue(list(validator.iter_errors({k: v for k, v in valid.items() if k != key})))
+            self.assertTrue(list(validator.iter_errors({**valid, "force": True})))
+        for invalid in ({**confirm, **extend}, {**extend, **revoke}, {**confirm, "confirm_workspace_id": "other"}):
+            self.assertTrue(list(validator.iter_errors(invalid)))
+
     def test_automation_start_default_ttl_preserves_null_and_integer_limits(self):
         validator = schema_validator("AutomationAction")
         validator.validate({"kind": "START"})

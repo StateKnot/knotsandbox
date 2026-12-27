@@ -89,6 +89,8 @@ pub mod cloud_fencing;
 
 pub mod node_fencing;
 
+mod policy_mutation;
+mod workspace_retention;
 pub mod workspaces;
 
 pub mod volume_deletion;

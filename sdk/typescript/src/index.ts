@@ -21,6 +21,8 @@ export function createSandboxClient(options: TransportOptions) {
 
 export type SandboxClient = ReturnType<typeof createSandboxClient>;
 export type Operation = components["schemas"]["Operation"];
+export type Workspace = components["schemas"]["Workspace"];
+export type WorkspaceRetentionChange = components["schemas"]["WorkspaceRetentionChange"];
 export type Execution = components["schemas"]["Execution"];
 export type InstanceSecurity = components["schemas"]["InstanceSecurity"];
 export type IdlePolicySnapshot = components["schemas"]["IdlePolicySnapshot"];

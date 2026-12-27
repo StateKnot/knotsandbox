@@ -20,4 +20,5 @@ GRANT SELECT,UPDATE ON workspaces,operations,quota_reservations,external_resourc
 GRANT SELECT ON quota_accounts TO sandbox_volume_deleter;
 GRANT UPDATE(pending,allocated,version,updated_at) ON quota_accounts TO sandbox_volume_deleter;
 GRANT SELECT,INSERT ON workspace_delete_bindings,workspace_delete_attempts,workspace_delete_results,workspace_snapshot_preserve_attempts,workspace_snapshot_preserve_results,workspace_disk_absences,workspace_delete_cleanups,audit_events,domain_events TO sandbox_volume_deleter;
+GRANT EXECUTE ON FUNCTION sandbox_accept_due_workspace(),sandbox_workspace_dispatch_allowed(uuid,uuid,uuid) TO sandbox_volume_deleter;
 COMMIT;
