@@ -136,6 +136,41 @@ pub struct FileContentSnapshot {
     pub content_id: Uuid,
 }
 
+async fn authorize_transfer(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: &Actor,
+    project: Uuid,
+    action: &str,
+) -> Result<(), ApiError> {
+    Database::authorize_resource_actions(
+        tx,
+        actor,
+        project,
+        &["instances:read", action, "instances:hard_stop"],
+    )
+    .await
+}
+
+async fn replay_transfer(
+    tx: &mut Transaction<'_, Postgres>,
+    project: Uuid,
+    action: &str,
+    idem: &Idempotency,
+) -> Result<Option<FileTransferMutationResult>, ApiError> {
+    let Some((status, value)) = idem
+        .replay_resource_json(
+            tx,
+            project,
+            &["instances:read", action, "instances:hard_stop"],
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    let body = serde_json::from_value(value).map_err(|_| blocked("INVALID_RECEIPT"))?;
+    Ok(Some(FileTransferMutationResult { status, body }))
+}
+
 impl Database {
     pub async fn get_file_transfer(
         &self,
@@ -144,7 +179,13 @@ impl Database {
     ) -> Result<FileTransfer, ApiError> {
         let mut tx = self.begin(actor.tenant_id).await?;
         let r = load(&mut tx, actor.tenant_id, id, false).await?;
-        Self::authorize_resource(&mut tx, actor, r.project_id, r.action()).await?;
+        Self::authorize_resource_actions(
+            &mut tx,
+            actor,
+            r.project_id,
+            &["instances:read", r.action()],
+        )
+        .await?;
         let result = r.public()?;
         tx.commit().await?;
         Ok(result)
@@ -170,20 +211,16 @@ impl Database {
         };
         let mut tx = self.begin(actor.tenant_id).await?;
         let initial = load_instance(&mut tx, actor.tenant_id, instance_id, false).await?;
-        Self::authorize_resource(&mut tx, actor, initial.project_id, action).await?;
-        Self::authorize_resource(&mut tx, actor, initial.project_id, "instances:hard_stop").await?;
+        authorize_transfer(&mut tx, actor, initial.project_id, action).await?;
         let digest = request_digest(request, Some(expected))?;
         let idem = Idempotency::new(actor, instance_id, "files:create", key, &digest);
-        if let Some((status, value)) = idem.replay_json(&mut tx).await? {
-            let body = serde_json::from_value(value).map_err(|_| blocked("INVALID_RECEIPT"))?;
+        if let Some(replay) = replay_transfer(&mut tx, initial.project_id, action, &idem).await? {
             tx.commit().await?;
-            return Ok(FileTransferMutationResult { status, body });
+            return Ok(replay);
         }
         lock_workspace(&mut tx, actor.tenant_id, initial.workspace_id).await?;
         let instance = load_instance(&mut tx, actor.tenant_id, instance_id, true).await?;
-        Self::authorize_resource(&mut tx, actor, instance.project_id, action).await?;
-        Self::authorize_resource(&mut tx, actor, instance.project_id, "instances:hard_stop")
-            .await?;
+        authorize_transfer(&mut tx, actor, instance.project_id, action).await?;
         check_version(instance.spec_version, expected)?;
         let now = db_now(&mut tx).await?;
         let epoch = runnable_epoch(&mut tx).await?;
@@ -263,6 +300,7 @@ impl Database {
         if commit_now >= deadline {
             return Err(blocked("FILE_TRANSFER_DEADLINE_EXPIRED"));
         }
+        authorize_transfer(&mut tx, actor, current.project_id, action).await?;
         tx.commit().await?;
         Ok(FileTransferMutationResult { status: 202, body })
     }
@@ -382,16 +420,27 @@ impl Database {
         reader: &OssFileReader,
         verified_identity: &crate::auth::VerifiedIdentity,
     ) -> Result<FileTransferMutationResult, ApiError> {
+        // Retain the verified identity for every live check, including callers
+        // that supplied a separate identity for this two-transaction operation.
+        if actor
+            .authorization
+            .as_ref()
+            .is_some_and(|auth| auth != verified_identity)
+        {
+            return Err(ApiError::forbidden());
+        }
+        let actor = &Actor {
+            authorization: Some(verified_identity.clone()),
+            ..actor.clone()
+        };
         let mut tx = self.begin(actor.tenant_id).await?;
         let r = load(&mut tx, actor.tenant_id, id, false).await?;
-        Self::authorize_resource(&mut tx, actor, r.project_id, "files:write").await?;
-        Self::authorize_resource(&mut tx, actor, r.project_id, "instances:hard_stop").await?;
+        authorize_transfer(&mut tx, actor, r.project_id, "files:write").await?;
         let digest = request_digest(&json!({"commit":true}), Some(expected))?;
         let idem = Idempotency::new(actor, id, "files:commit", key, &digest);
-        if let Some((status, v)) = idem.replay_json(&mut tx).await? {
-            let body = serde_json::from_value(v).map_err(|_| blocked("INVALID_RECEIPT"))?;
+        if let Some(replay) = replay_transfer(&mut tx, r.project_id, "files:write", &idem).await? {
             tx.commit().await?;
-            return Ok(FileTransferMutationResult { status, body });
+            return Ok(replay);
         }
         check_version(r.version, expected)?;
         if r.direction != "UPLOAD" || r.status != "WAITING_UPLOAD" || r.content_status != "STAGING"
@@ -415,27 +464,21 @@ impl Database {
         if length != r.byte_limit as u64 || r.expected_sha256.as_deref() != Some(sha.as_str()) {
             return Err(blocked("FILE_CONTENT_CHECKSUM_MISMATCH"));
         }
-        let current_actor = self
-            .resolve_actor(verified_identity, actor.tenant_id, actor.request_id)
-            .await?;
-        if current_actor.principal_id != actor.principal_id
-            || chrono::Utc::now().timestamp() >= verified_identity.expires_at
-        {
-            return Err(ApiError::forbidden());
-        }
         let (mut tx, current, instance) = lock_transfer(self, actor.tenant_id, id).await?;
+        // Another replica may have frozen the same upload while we were reading.
+        // Check the receipt before inspecting mutable status or the current ETag.
+        // Replay still requires live authority after both row and advisory waits.
+        if let Some(replay) =
+            replay_transfer(&mut tx, current.project_id, "files:write", &idem).await?
+        {
+            tx.commit().await?;
+            return Ok(replay);
+        }
         authorize_upload(&mut tx, actor, &current, &instance).await?;
         check_version(current.version, expected)?;
         let current_parts = stored_parts(&mut tx, &current).await?;
         if current_parts != parts {
             return Err(blocked("FILE_CONTENT_CHANGED"));
-        }
-        // Serialize the final receipt only after the external reads; never hold the
-        // idempotency advisory lock across cloud I/O.
-        if let Some((status, v)) = idem.replay_json(&mut tx).await? {
-            let body = serde_json::from_value(v).map_err(|_| blocked("INVALID_RECEIPT"))?;
-            tx.commit().await?;
-            return Ok(FileTransferMutationResult { status, body });
         }
         sqlx::query("UPDATE file_transfers SET content_status='FROZEN',observed_bytes=$3,observed_sha256=$4,status='QUEUED' WHERE tenant_id=$1 AND id=$2").bind(actor.tenant_id).bind(id).bind(length as i64).bind(&sha).execute(&mut *tx).await?;
         sqlx::query("UPDATE operations SET next_attempt_at=clock_timestamp(),updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2").bind(actor.tenant_id).bind(current.operation_id).execute(&mut *tx).await?;
@@ -466,11 +509,8 @@ impl Database {
             body.idempotency_expires_at,
         )
         .await?;
-        authorize_upload_frozen(&mut tx, actor, &frozen, &instance).await?;
-        let identity_enabled:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sandbox_resolve_identity($1,$2,$5) x WHERE x.principal_id=$3 AND x.enabled) AND clock_timestamp()<to_timestamp($4::double precision)").bind(&verified_identity.issuer).bind(&verified_identity.subject).bind(actor.principal_id).bind(verified_identity.expires_at).bind(&verified_identity.client_id).fetch_one(&mut *tx).await?;
-        if !identity_enabled {
-            return Err(ApiError::forbidden());
-        }
+        check_upload_runtime(&mut tx, &frozen, &instance).await?;
+        authorize_transfer(&mut tx, actor, frozen.project_id, "files:write").await?;
         tx.commit().await?;
         Ok(FileTransferMutationResult { status: 202, body })
     }
@@ -481,7 +521,13 @@ impl Database {
     ) -> Result<FileContentSnapshot, ApiError> {
         let mut tx = self.begin(actor.tenant_id).await?;
         let r = load(&mut tx, actor.tenant_id, id, false).await?;
-        Self::authorize_resource(&mut tx, actor, r.project_id, "files:read").await?;
+        Self::authorize_resource_actions(
+            &mut tx,
+            actor,
+            r.project_id,
+            &["instances:read", "files:read"],
+        )
+        .await?;
         if r.direction != "DOWNLOAD"
             || r.status != "SUCCEEDED"
             || r.content_status != "FROZEN"
@@ -540,8 +586,7 @@ impl Database {
             principal_id: operation.try_get("actor_principal_id")?,
             request_id: operation.try_get("request_id")?,
         };
-        Self::authorize_resource(&mut tx, &actor, r.project_id, r.action()).await?;
-        Self::authorize_resource(&mut tx, &actor, r.project_id, "instances:hard_stop").await?;
+        authorize_transfer(&mut tx, &actor, r.project_id, r.action()).await?;
         let stored: Value = operation.try_get("request")?;
         if operation.try_get::<String, _>("kind")? != "FILE_TRANSFER"
             || operation.try_get::<bool, _>("cancel_requested")?
@@ -673,19 +718,17 @@ async fn authorize_upload(
     r: &TransferRow,
     i: &Instance,
 ) -> Result<(), ApiError> {
+    authorize_transfer(tx, actor, r.project_id, "files:write").await?;
     if r.direction != "UPLOAD" || r.status != "WAITING_UPLOAD" || r.content_status != "STAGING" {
         return Err(blocked("FILE_CONTENT_CLOSED"));
     }
-    authorize_upload_frozen(tx, actor, r, i).await
+    check_upload_runtime(tx, r, i).await
 }
-async fn authorize_upload_frozen(
+async fn check_upload_runtime(
     tx: &mut Transaction<'_, Postgres>,
-    actor: &Actor,
     r: &TransferRow,
     i: &Instance,
 ) -> Result<(), ApiError> {
-    Database::authorize_resource(tx, actor, r.project_id, "files:write").await?;
-    Database::authorize_resource(tx, actor, r.project_id, "instances:hard_stop").await?;
     let now = db_now(tx).await?;
     let epoch = runnable_epoch(tx).await?;
     if now >= r.deadline
@@ -1113,8 +1156,7 @@ pub(crate) async fn assert_gateway(
         assert_write_activity(tx, r).await?;
     }
     let actor = operation_actor(tx, r).await?;
-    Database::authorize_resource(tx, &actor, r.project_id, r.action()).await?;
-    Database::authorize_resource(tx, &actor, r.project_id, "instances:hard_stop").await?;
+    authorize_transfer(tx, &actor, r.project_id, r.action()).await?;
     Ok(())
 }
 pub(crate) async fn release_dimension(

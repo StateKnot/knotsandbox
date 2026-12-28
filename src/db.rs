@@ -204,11 +204,33 @@ impl Database {
         project: Uuid,
         action: &str,
     ) -> Result<(), ApiError> {
+        Self::authorize_actions(tx, actor, project, &[action]).await
+    }
+
+    async fn authorize_actions(
+        tx: &mut Transaction<'_, Postgres>,
+        actor: &Actor,
+        project: Uuid,
+        actions: &[&str],
+    ) -> Result<(), ApiError> {
         if actor.authorization.is_some() {
-            return Self::authorize_http(tx, actor, project, &[action]).await;
+            return Self::authorize_http(tx, actor, project, actions).await;
         }
-        let allowed: bool = sqlx::query_scalar("SELECT sandbox_principal_enabled($2) AND EXISTS (SELECT 1 FROM grants g JOIN projects p ON p.tenant_id=g.tenant_id AND p.id=$3 JOIN tenants t ON t.id=g.tenant_id WHERE g.tenant_id=$1 AND g.principal_id=$2 AND (g.project_id=$3 OR g.project_id IS NULL) AND (g.action=$4 OR g.action='*') AND g.enabled AND g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at>clock_timestamp()) AND p.enabled AND t.enabled)")
-            .bind(actor.tenant_id).bind(actor.principal_id).bind(project).bind(action).fetch_one(&mut **tx).await?;
+        // Controllers also need all permissions in the same database snapshot.
+        let allowed: bool = sqlx::query_scalar(r#"
+            SELECT sandbox_principal_enabled($2) AND cardinality($4::text[])>0 AND NOT EXISTS (
+                SELECT 1 FROM unnest($4::text[]) required(action)
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM grants g
+                    JOIN projects p ON p.tenant_id=g.tenant_id AND p.id=$3 AND p.enabled
+                    JOIN tenants t ON t.id=g.tenant_id AND t.enabled
+                    WHERE g.tenant_id=$1 AND g.principal_id=$2 AND (g.project_id=$3 OR g.project_id IS NULL)
+                      AND (g.action=required.action OR g.action='*') AND g.enabled AND g.revoked_at IS NULL
+                      AND (g.expires_at IS NULL OR g.expires_at>clock_timestamp())
+                )
+            )"#)
+            .bind(actor.tenant_id).bind(actor.principal_id).bind(project).bind(actions)
+            .fetch_one(&mut **tx).await?;
         if !allowed {
             return Err(ApiError::forbidden());
         }
@@ -331,7 +353,16 @@ impl Database {
         project: Uuid,
         action: &str,
     ) -> Result<(), ApiError> {
-        Self::authorize(tx, actor, project, action)
+        Self::authorize_resource_actions(tx, actor, project, &[action]).await
+    }
+
+    pub(crate) async fn authorize_resource_actions(
+        tx: &mut Transaction<'_, Postgres>,
+        actor: &Actor,
+        project: Uuid,
+        actions: &[&str],
+    ) -> Result<(), ApiError> {
+        Self::authorize_actions(tx, actor, project, actions)
             .await
             .map_err(|error| {
                 if error.status == StatusCode::FORBIDDEN {
@@ -356,7 +387,10 @@ impl Database {
         let digest = request_digest(request, None)?;
         let idempotency =
             Idempotency::new(actor, request.project_id, "instances:create", key, &digest);
-        if let Some(previous) = idempotency.replay(&mut tx).await? {
+        if let Some(previous) = idempotency
+            .replay_instance(&mut tx, ReplayAccess::Create(request.project_id))
+            .await?
+        {
             tx.commit().await?;
             return Ok(previous);
         }
@@ -441,6 +475,7 @@ impl Database {
         };
         idempotency.persist(&mut tx, &body, 202, now).await?;
         require_runtime_approval(&mut tx, &body.resource).await?;
+        Self::authorize(&mut tx, actor, request.project_id, "instances:create").await?;
         tx.commit().await?;
         Ok(MutationResult { status: 202, body })
     }
@@ -635,6 +670,12 @@ pub struct Idempotency {
     request_hash: String,
 }
 
+/// Creation is project-scoped. Existing resources hide a missing grant as 404.
+pub(crate) enum ReplayAccess<'a> {
+    Create(Uuid),
+    Resource(Uuid, &'a [&'a str]),
+}
+
 impl Idempotency {
     pub fn new(actor: &Actor, target: Uuid, operation: &str, key: &str, digest: &[u8]) -> Self {
         Self {
@@ -646,11 +687,12 @@ impl Idempotency {
         }
     }
 
-    pub async fn replay(
+    pub(crate) async fn replay_instance(
         &self,
         tx: &mut Transaction<'_, Postgres>,
+        access: ReplayAccess<'_>,
     ) -> Result<Option<MutationResult>, ApiError> {
-        let Some((status, value)) = self.replay_json(tx).await? else {
+        let Some((status, value)) = self.read_receipt(tx, Some(access)).await? else {
             return Ok(None);
         };
         let body = serde_json::from_value(value).map_err(|_| {
@@ -666,6 +708,24 @@ impl Idempotency {
     pub async fn replay_json(
         &self,
         tx: &mut Transaction<'_, Postgres>,
+    ) -> Result<Option<(u16, Value)>, ApiError> {
+        self.read_receipt(tx, None).await
+    }
+
+    pub(crate) async fn replay_resource_json(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        project: Uuid,
+        actions: &[&str],
+    ) -> Result<Option<(u16, Value)>, ApiError> {
+        self.read_receipt(tx, Some(ReplayAccess::Resource(project, actions)))
+            .await
+    }
+
+    async fn read_receipt(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        access: Option<ReplayAccess<'_>>,
     ) -> Result<Option<(u16, Value)>, ApiError> {
         let lock_hash = Sha256::digest(
             format!(
@@ -687,6 +747,17 @@ impl Idempotency {
             .await?;
         let previous = sqlx::query("SELECT k.request_hash,k.response_status,k.response_body,k.expires_at>clock_timestamp() AS fresh,o.status IN ('QUEUED','RUNNING','WAITING') AS active FROM idempotency_keys k JOIN operations o ON o.tenant_id=k.tenant_id AND o.id=k.operation_id WHERE k.tenant_id=$1 AND k.principal_id=$2 AND k.operation_name=$3 AND k.target_id=$4 AND k.key_hash=$5")
             .bind(self.actor.tenant_id).bind(self.actor.principal_id).bind(&self.operation).bind(self.target).bind(&self.key_hash).fetch_optional(&mut **tx).await?;
+        // Both the advisory lock and the receipt SELECT can wait. Recheck using
+        // a fresh statement before exposing a receipt, conflict or tombstone.
+        match access {
+            Some(ReplayAccess::Create(project)) => {
+                Database::authorize(tx, &self.actor, project, "instances:create").await?
+            }
+            Some(ReplayAccess::Resource(project, actions)) => {
+                Database::authorize_resource_actions(tx, &self.actor, project, actions).await?
+            }
+            None => {}
+        }
         let Some(row) = previous else {
             return Ok(None);
         };

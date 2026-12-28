@@ -200,19 +200,17 @@ impl Database {
             fence.bind(&mut tx).await?;
         }
         let initial = load_instance(&mut tx, actor.tenant_id, instance_id, false).await?;
-        Self::authorize_resource(&mut tx, actor, initial.project_id, "executions:create").await?;
-        Self::authorize_resource(&mut tx, actor, initial.project_id, "instances:hard_stop").await?;
+        let actions = &["executions:create", "instances:hard_stop"];
+        Self::authorize_resource_actions(&mut tx, actor, initial.project_id, actions).await?;
         let digest = request_digest(request, Some(expected))?;
         let idem = Idempotency::new(actor, instance_id, "executions:create", key, &digest);
-        if let Some(result) = replay(&idem, &mut tx).await? {
+        if let Some(result) = replay(&idem, &mut tx, initial.project_id, actions).await? {
             tx.commit().await?;
             return Ok(result);
         }
         lock_workspace(&mut tx, actor.tenant_id, initial.workspace_id).await?;
         let instance = load_instance(&mut tx, actor.tenant_id, instance_id, true).await?;
-        Self::authorize_resource(&mut tx, actor, instance.project_id, "executions:create").await?;
-        Self::authorize_resource(&mut tx, actor, instance.project_id, "instances:hard_stop")
-            .await?;
+        Self::authorize_resource_actions(&mut tx, actor, instance.project_id, actions).await?;
         check_version(instance.spec_version, expected)?;
         let now = now(&mut tx).await?;
         let epoch = runnable_epoch(&mut tx).await?;
@@ -272,6 +270,7 @@ impl Database {
         // Audit and outbox inserts may have waited for a concurrent change.
         // A failed check rolls back the receipt, quota, operation and slot.
         crate::db::require_runtime_approval(&mut tx, &instance).await?;
+        Self::authorize_resource_actions(&mut tx, actor, instance.project_id, actions).await?;
         tx.commit().await?;
         Ok(result)
     }
@@ -291,23 +290,12 @@ impl Database {
         }
         let mut tx = self.begin(actor.tenant_id).await?;
         let initial = load_execution(&mut tx, actor.tenant_id, id, false).await?;
-        Self::authorize_resource(
-            &mut tx,
-            actor,
-            initial.resource.project_id,
-            "executions:cancel",
-        )
-        .await?;
-        Self::authorize_resource(
-            &mut tx,
-            actor,
-            initial.resource.project_id,
-            "instances:hard_stop",
-        )
-        .await?;
+        let actions = &["executions:cancel", "instances:hard_stop"];
+        Self::authorize_resource_actions(&mut tx, actor, initial.resource.project_id, actions)
+            .await?;
         let digest = request_digest(request, Some(expected))?;
         let idem = Idempotency::new(actor, id, "executions:cancel", key, &digest);
-        if let Some(result) = replay(&idem, &mut tx).await? {
+        if let Some(result) = replay(&idem, &mut tx, initial.resource.project_id, actions).await? {
             tx.commit().await?;
             return Ok(result);
         }
@@ -322,9 +310,7 @@ impl Database {
         let instance =
             load_instance(&mut tx, actor.tenant_id, initial.resource.instance_id, true).await?;
         let execution = load_execution(&mut tx, actor.tenant_id, id, true).await?;
-        Self::authorize_resource(&mut tx, actor, instance.project_id, "executions:cancel").await?;
-        Self::authorize_resource(&mut tx, actor, instance.project_id, "instances:hard_stop")
-            .await?;
+        Self::authorize_resource_actions(&mut tx, actor, instance.project_id, actions).await?;
         check_version(execution.resource.version, expected)?;
         if !execution.resource.slot_held || execution.resource.termination_status == "CONFIRMED" {
             return Err(ApiError::conflict(
@@ -343,6 +329,7 @@ impl Database {
         )
         .await?;
         let result = finish(&mut tx, actor, &idem, id, stop_id, "executions:cancel", now).await?;
+        Self::authorize_resource_actions(&mut tx, actor, instance.project_id, actions).await?;
         tx.commit().await?;
         Ok(result)
     }
@@ -502,9 +489,13 @@ impl Database {
             principal_id: operation.try_get("actor_principal_id")?,
             request_id: operation.try_get("request_id")?,
         };
-        Self::authorize_resource(&mut tx, &actor, instance.project_id, "executions:create").await?;
-        Self::authorize_resource(&mut tx, &actor, instance.project_id, "instances:hard_stop")
-            .await?;
+        Self::authorize_resource_actions(
+            &mut tx,
+            &actor,
+            instance.project_id,
+            &["executions:create", "instances:hard_stop"],
+        )
+        .await?;
         let stored: Value = operation.try_get("request")?;
         let mut request: ExecRequest = serde_json::from_value(
             stored.get("runner").cloned().unwrap_or(Value::Null),
@@ -870,8 +861,10 @@ pub(crate) fn check_version(actual: i64, expected: i64) -> Result<(), ApiError> 
 async fn replay(
     idem: &Idempotency,
     tx: &mut Transaction<'_, Postgres>,
+    project: Uuid,
+    actions: &[&str],
 ) -> Result<Option<ExecutionMutationResult>, ApiError> {
-    let Some((status, value)) = idem.replay_json(tx).await? else {
+    let Some((status, value)) = idem.replay_resource_json(tx, project, actions).await? else {
         return Ok(None);
     };
     let body = serde_json::from_value(value).map_err(|_| {

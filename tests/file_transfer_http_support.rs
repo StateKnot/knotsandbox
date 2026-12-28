@@ -20,6 +20,7 @@ use tokio::sync::Mutex;
 pub struct Wire {
     pub objects: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     pub methods: Arc<Mutex<Vec<String>>>,
+    pub synchronize_reads: Arc<Mutex<Option<Arc<tokio::sync::Barrier>>>>,
     pub revoke_on_get: Arc<Mutex<Option<(sqlx::PgPool, uuid::Uuid)>>>,
 }
 async fn object(
@@ -48,6 +49,12 @@ async fn object(
         "last-modified",
         "Thu, 08 Oct 2026 00:00:00 GMT".parse().unwrap(),
     );
+    if method == Method::GET {
+        let barrier = w.synchronize_reads.lock().await.clone();
+        if let Some(barrier) = barrier {
+            barrier.wait().await;
+        }
+    }
     if method == Method::GET
         && let Some((db, principal)) = w.revoke_on_get.lock().await.take()
     {

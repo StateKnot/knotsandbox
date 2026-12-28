@@ -22,7 +22,10 @@ use axum::{
 use futures_util::{FutureExt, TryStreamExt};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::sync::{Arc, LazyLock};
+use std::{
+    collections::HashMap,
+    sync::{Arc, LazyLock, Mutex, Weak},
+};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
@@ -319,31 +322,49 @@ async fn upload_part(
     )
         .into_response())
 }
+// Queue duplicate commits before reserving a data channel. The request boundary
+// bounds waiters and their lifetime. No receipt, token or access decision is shared.
+// Dropping a cancelled waiter/holder releases its reference even on timeout.
+async fn commit_turn(actor: &crate::db::Actor, transfer: Uuid) -> tokio::sync::OwnedMutexGuard<()> {
+    type Queues = HashMap<(Uuid, Uuid, Uuid), Weak<tokio::sync::Mutex<()>>>;
+    static QUEUES: LazyLock<Mutex<Queues>> = LazyLock::new(Mutex::default);
+    let queue = {
+        let mut queues = QUEUES.lock().unwrap_or_else(|e| e.into_inner());
+        queues.retain(|_, queue| queue.strong_count() > 0);
+        let entry = queues
+            .entry((actor.tenant_id, actor.principal_id, transfer))
+            .or_default();
+        entry.upgrade().unwrap_or_else(|| {
+            let queue = Arc::new(tokio::sync::Mutex::new(()));
+            *entry = Arc::downgrade(&queue);
+            queue
+        })
+    };
+    queue.lock_owned().await
+}
+
 async fn commit(
     State(runtime): State<Arc<FileApiRuntime>>,
     headers: HeaderMap,
     path: Result<Path<Uuid>, PathRejection>,
     payload: Result<Json<serde_json::Value>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let _permit = channel()?;
     if json(payload)? != serde_json::json!({}) {
         return Err(ApiError::invalid(
             "Content commit body must be an empty object",
         ));
     }
     let (actor, identity) = authenticate(&runtime.app, &headers).await?;
+    let transfer = id(path)?;
+    let expected = request::expected_version(&headers)?;
+    let key = request::idempotency_key(&headers)?;
+    let _turn = commit_turn(&actor, transfer).await;
+    let _permit = channel()?;
     accepted(
         runtime
             .app
             .database
-            .commit_file_upload(
-                &actor,
-                id(path)?,
-                request::expected_version(&headers)?,
-                request::idempotency_key(&headers)?,
-                &runtime.reader,
-                &identity,
-            )
+            .commit_file_upload(&actor, transfer, expected, key, &runtime.reader, &identity)
             .await?,
     )
 }

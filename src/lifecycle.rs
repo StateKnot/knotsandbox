@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::{
     db::{
-        Actor, Database, Idempotency, MutationResult, domain_error, insert_operation,
+        Actor, Database, Idempotency, MutationResult, ReplayAccess, domain_error, insert_operation,
         load_instance, load_operation, record_acceptance, reserve_quota, runnable_epoch,
     },
     domain::{ComputeLease, InstanceAction, LifecycleState, OperationKind},
@@ -69,7 +69,13 @@ impl Database {
         Self::authorize_resource(&mut tx, actor, initial.project_id, "instances:renew").await?;
         let digest = request_digest(request, Some(expected))?;
         let idem = Idempotency::new(actor, id, "instances:renew", key, &digest);
-        if let Some(previous) = idem.replay(&mut tx).await? {
+        if let Some(previous) = idem
+            .replay_instance(
+                &mut tx,
+                ReplayAccess::Resource(initial.project_id, &["instances:renew"]),
+            )
+            .await?
+        {
             tx.commit().await?;
             return Ok(previous);
         }
@@ -158,6 +164,7 @@ impl Database {
             200,
         )
         .await?;
+        Self::authorize_resource(&mut tx, actor, instance.project_id, "instances:renew").await?;
         tx.commit().await?;
         Ok(result)
     }
@@ -248,16 +255,19 @@ impl Database {
             fence.bind(&mut tx).await?;
         }
         let initial = load_instance(&mut tx, actor.tenant_id, id, false).await?;
-        Self::authorize_resource(&mut tx, actor, initial.project_id, permission).await?;
-        // This implementation terminates the entire VM. An empty activity slot
-        // does not prove there are no guest background processes.
-        if action != InstanceAction::Start {
-            Self::authorize_resource(&mut tx, actor, initial.project_id, "instances:hard_stop")
-                .await?;
-        }
+        // Even a VM with a free activity slot can have background processes.
+        let actions: &[&str] = if action == InstanceAction::Start {
+            &[permission]
+        } else {
+            &[permission, "instances:hard_stop"]
+        };
+        Self::authorize_resource_actions(&mut tx, actor, initial.project_id, actions).await?;
         let digest = request_digest(request, Some(expected))?;
         let idem = Idempotency::new(actor, id, permission, key, &digest);
-        if let Some(previous) = idem.replay(&mut tx).await? {
+        if let Some(previous) = idem
+            .replay_instance(&mut tx, ReplayAccess::Resource(initial.project_id, actions))
+            .await?
+        {
             tx.commit().await?;
             return Ok(previous);
         }
@@ -267,11 +277,7 @@ impl Database {
         let workspace = sqlx::query("SELECT status,active_operation_id,delete_requested_at FROM workspaces WHERE tenant_id=$1 AND project_id=$2 AND id=$3 FOR UPDATE")
             .bind(actor.tenant_id).bind(initial.project_id).bind(initial.workspace_id).fetch_one(&mut *tx).await?;
         let instance = load_instance(&mut tx, actor.tenant_id, id, true).await?;
-        Self::authorize_resource(&mut tx, actor, instance.project_id, permission).await?;
-        if action != InstanceAction::Start {
-            Self::authorize_resource(&mut tx, actor, instance.project_id, "instances:hard_stop")
-                .await?;
-        }
+        Self::authorize_resource_actions(&mut tx, actor, instance.project_id, actions).await?;
         let now = database_now(&mut tx).await?;
         check_version(&instance, expected)?;
         let lifecycle = state(&instance)?;
@@ -468,6 +474,7 @@ impl Database {
         if matches!(action, InstanceAction::Start | InstanceAction::Restart) {
             crate::db::require_runtime_approval(&mut tx, &result.body.resource).await?;
         }
+        Self::authorize_resource_actions(&mut tx, actor, instance.project_id, actions).await?;
         tx.commit().await?;
         Ok(result)
     }

@@ -1042,6 +1042,8 @@ async fn dispatch_after_event_head_wait_rechecks_deadline_before_committing_atte
 
 #[path = "file_transfers/checksum_worker.rs"]
 mod checksum_worker;
+#[path = "file_transfers/replay.rs"]
+mod replay;
 
 struct SignedApi {
     origin: String,
