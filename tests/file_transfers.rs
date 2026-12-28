@@ -1040,10 +1040,30 @@ async fn dispatch_after_event_head_wait_rechecks_deadline_before_committing_atte
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires real PostgreSQL plus local JWT/JWKS/API/OSS TCP"]
-async fn signed_microservice_api_upload_commit_and_verified_download_use_real_tcp()
--> anyhow::Result<()> {
+#[path = "file_transfers/checksum_worker.rs"]
+mod checksum_worker;
+
+struct SignedApi {
+    origin: String,
+    token: String,
+    shutdown: tokio_util::sync::CancellationToken,
+    api: tokio::task::JoinHandle<std::io::Result<()>>,
+    jwks_task: tokio::task::JoinHandle<std::io::Result<()>>,
+}
+
+impl Drop for SignedApi {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+        self.api.abort();
+        self.jwks_task.abort();
+    }
+}
+
+async fn signed_api(
+    r: &Ready,
+    cloud: &cloud_support::Cloud,
+    output_reader: Option<Arc<sandbox_platform::output_store::OssOutputReader>>,
+) -> anyhow::Result<SignedApi> {
     use axum::{Router, routing::get};
     use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
     use sandbox_platform::{
@@ -1051,13 +1071,10 @@ async fn signed_microservice_api_upload_commit_and_verified_download_use_real_tc
         auth::{AuthConfig, JwtAuthenticator},
         file_api::FileApiRuntime,
     };
-    let _serial = support::serial().await;
-    let r = Ready::new(4, 4096).await?;
     let mut tx = r.f.owner_transaction().await?;
     sqlx::query("INSERT INTO grants(tenant_id,project_id,principal_id,action) VALUES($1,$2,$3,'capabilities:read')")
         .bind(r.f.actor.tenant_id).bind(r.f.request.project_id).bind(r.f.actor.principal_id).execute(&mut *tx).await?;
     tx.commit().await?;
-    let cloud = cloud_support::Cloud::new().await?;
     let jwk: serde_json::Value = serde_json::from_str(include_str!("fixtures/auth/jwk-a.json"))?;
     let kid = jwk["kid"].as_str().context("kid")?.to_owned();
     let keys = serde_json::json!({"keys":[jwk]});
@@ -1088,7 +1105,7 @@ async fn signed_microservice_api_upload_commit_and_verified_download_use_real_tc
         max_token_lifetime_seconds: 300,
     })?;
     let app = Arc::new(AppState {
-        output_reader: None,
+        output_reader,
         metrics: None,
         cursor_signer: sandbox_platform::history::CursorSigner::from_json(include_str!(
             "fixtures/history/cursor-keys.json"
@@ -1119,6 +1136,25 @@ async fn signed_microservice_api_upload_commit_and_verified_download_use_real_tc
         &serde_json::json!({"iss":"https://issuer.example.test","sub":r.f.actor.principal_id.to_string(),"aud":"sandbox-api","client_id":"file-transfer-fixture","jti":Uuid::new_v4(),"iat":now,"exp":now+300,"scope":"sandbox:access"}),
         &EncodingKey::from_rsa_der(include_bytes!("fixtures/auth/rsa-a.der")),
     )?;
+    Ok(SignedApi {
+        origin,
+        token,
+        api,
+        jwks_task,
+        shutdown,
+    })
+}
+
+#[tokio::test]
+#[ignore = "requires real PostgreSQL plus local JWT/JWKS/API/OSS TCP"]
+async fn signed_microservice_api_upload_commit_and_verified_download_use_real_tcp()
+-> anyhow::Result<()> {
+    let _serial = support::serial().await;
+    let r = Ready::new(4, 4096).await?;
+    let cloud = cloud_support::Cloud::new().await?;
+    let server = signed_api(&r, &cloud, None).await?;
+    let origin = &server.origin;
+    let token = server.token.as_str();
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -1127,7 +1163,7 @@ async fn signed_microservice_api_upload_commit_and_verified_download_use_real_tc
     let auth_request = |method: reqwest::Method, path: String| {
         client
             .request(method, format!("{origin}{path}"))
-            .bearer_auth(&token)
+            .bearer_auth(token)
             .header("x-tenant-id", r.f.actor.tenant_id.to_string())
     };
     let capabilities = auth_request(
@@ -1267,7 +1303,7 @@ async fn signed_microservice_api_upload_commit_and_verified_download_use_real_tc
     assert_eq!(response.bytes().await?.as_ref(), b"xyz");
     let wrong = client
         .get(format!("{origin}/v1/file-transfers/{}", a.body.resource.id))
-        .bearer_auth(&token)
+        .bearer_auth(token)
         .header("x-tenant-id", Uuid::new_v4().to_string())
         .send()
         .await?;
@@ -1282,9 +1318,6 @@ async fn signed_microservice_api_upload_commit_and_verified_download_use_real_tc
     .send()
     .await?;
     assert_eq!(denied.status().as_u16(), 404);
-    shutdown.cancel();
-    api.abort();
-    jwks_task.abort();
     Ok(())
 }
 

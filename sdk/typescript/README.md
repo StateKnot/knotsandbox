@@ -536,3 +536,73 @@ async function exportProject(
 ```
 
 Have `persist` durably store `part.bytes` and `part.contentDigest` before recording the checkpoint. Preserve microseconds when resuming. The helper makes one bounded download at a time. It surfaces HTTP failures as `AuditExportError`, a missing or incorrect checksum as `AUDIT_DIGEST_MISMATCH`, and inconsistent records as `INVALID_AUDIT_SEGMENT`. Stop on these errors and keep the previous checkpoint. Use the transport's default response budget unless you have measured a tighter safe bound. For late commits and retention limits see the [audit download contract](../../docs/history.md#audit-downloads).
+
+## Recoverable checksum worker
+
+[checksum-worker.mjs](examples/checksum-worker.mjs) is a queue consumer for a single host with durable local storage.
+Run it from this checkout after building the SDK on Node 24.19 (Linux or macOS).
+Each invocation handles one delivery and exits. Your scheduler owns retries, token acquisition, rate limits
+and alerting. Use a dedicated service identity and an isolated project. This job creates a **dedicated**
+`cpu1-mem2` instance (1800 second lease, 20 GiB workspace). Both upload and execution timeouts authorize
+stopping the whole instance. Removing compute **retains** the workspace and its contents. Plan retention,
+quota and deletion separately before enabling the queue.
+
+Grant the project actions `capabilities:read`, `instances:create`, `instances:read`, `operations:read`,
+`files:write`, `executions:create`, `executions:read`, `executions:output:read`, `instances:hard_stop`,
+`instances:stop` and `instances:delete`. Configure the listener for file transfers and verified output SSE.
+Pin an approved image containing `/usr/bin/sha256sum` and a compatible security profile. Use only a certified
+runtime. Capabilities alone cannot establish that a host is ready or isolated.
+
+```sh
+# Once, as the worker's own OS user, on a persistent private volume
+mkdir -m 700 "$HOME/checksum-jobs"
+
+# One delivery from the scheduler, with a protected stdin pipe
+node examples/checksum-worker.mjs "$HOME/checksum-jobs" https://sandbox.example.com
+```
+
+Supply one UTF-8 JSON object on stdin (2 MiB maximum, end with EOF). Keep origin, directory, tenant, project,
+identity, image and policy under trusted service configuration. Never put a token in argv or queue logs.
+The optional final argument `--loopback` permits HTTP to literal loopback addresses for local testing only.
+
+```json
+{
+  "jobId": "10000000-0000-4000-8000-000000000001",
+  "tenantId": "10000000-0000-4000-8000-000000000002",
+  "projectId": "10000000-0000-4000-8000-000000000003",
+  "token": "<short-lived access JWT>",
+  "template": { "name": "runner", "version": "1", "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+  "profile": { "name": "isolated", "version": "1" },
+  "inputBase64": "YWJj"
+}
+```
+
+Replace the example IDs and pins. Input must be 1 byte to 1 MiB, in standard padded base64. Retain the
+original bytes securely in the business system. Use a stable lower-case job UUID throughout, including after
+process crashes. Each delivery needs a fresh valid token for the same issuer, subject and client. The API
+authenticates the token. Local claim comparison only detects accidental changes. For in-process use, call
+`advanceChecksumJob(transport, { directory, jobId, projectId, template, profile, input })` with the same SDK
+transport and a Uint8Array. Catch SDK errors without logging raw objects or idempotency keys.
+
+Read the JSON receipt on stdout. It includes the current phase, retained operation IDs, and resource IDs as
+they become known. A zero exit code means a receipt is available. **Only** `phase=DONE` with
+`result=VERIFIED` means both the checksum and compute cleanup succeeded.
+
+- Redeliver intermediate phases with bounded backoff and jitter. Allow time for the 120 second transfer and
+  60 second execution deadlines, including queueing. On `CONCURRENT_DELIVERY` reload on the next delivery.
+  On a transient transport or credential error redeliver the same job. Alert on persistent errors and
+  configuration or identity conflicts. Never create a replacement job automatically.
+- The worker saves mutation bodies, preconditions and keys before dispatch, then the original operation IDs.
+  The part PUT is sent once. An interrupted sender enters `CHECK_PUT` and queries transfer state after its
+  in-flight window. A missing receipt needs reconciliation. Output segments are compared to the expected
+  digest line and checkpointed with the byte offset. Verified completion requires the final manifest.
+- A known failed command or file transfer with a released activity slot proceeds to cleanup. `DONE` with
+  `EXECUTION_FAILED` or `TRANSFER_FAILED` remains a business failure. `WAIT_DELETE` still needs polling.
+  For `RECONCILE`, park the job, use the retained IDs, operation history and audit records to inspect the
+  instance and resource ledger. Do not automatically resend bytes, change keys, force a write or delete data.
+  This also applies to an uncertain mutation older than the worker's one-hour replay window.
+- Keep `jobs.sqlite` (0600) and its parent (0700) on one trusted local filesystem with working SQLite locks.
+  The ledger contains metadata, cursors and request digests. It never needs to store tokens or raw input or output.
+  Keep completed rows through the entire redelivery horizon. Loss, rollback or copying of this ledger across
+  replicas breaks deduplication. Pause consumption and reconcile before recovery. For multiple hosts implement
+  the same atomic revision checks and unique job identity in a shared transactional store.

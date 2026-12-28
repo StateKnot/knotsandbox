@@ -13,6 +13,7 @@ use opendal_http_transport_reqwest::ReqwestTransport;
 use sandbox_platform::file_store::{
     FILE_PART_BYTES, OssFileCleaner, OssFileConfig, OssFileReader, OssFileWriter,
 };
+use sandbox_platform::output_store::{OssOutputConfig, OssOutputReader, OssOutputStore};
 use std::{collections::BTreeMap, sync::Arc};
 use tokio::sync::Mutex;
 #[derive(Clone, Default)]
@@ -164,6 +165,18 @@ impl Cloud {
             _dir: dir,
             task,
         })
+    }
+    pub fn outputs(&self) -> anyhow::Result<(OssOutputStore, OssOutputReader)> {
+        let config = OssOutputConfig {
+            endpoint: self.config.endpoint.clone(),
+            bucket: self.config.bucket.clone(),
+            kms_key_id: self.config.kms_key_id.clone(),
+            sts_credentials_file: self.config.sts_credentials_file.clone(),
+        };
+        Ok((
+            OssOutputStore::from_transport(config.clone(), self.transport.clone())?,
+            OssOutputReader::from_transport(config, self.transport.clone())?,
+        ))
     }
     pub fn writer(&self) -> OssFileWriter {
         OssFileWriter::from_transport(self.config.clone(), self.transport.clone()).unwrap()
