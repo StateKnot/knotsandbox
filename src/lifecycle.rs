@@ -165,6 +165,7 @@ impl Database {
         )
         .await?;
         Self::authorize_resource(&mut tx, actor, instance.project_id, "instances:renew").await?;
+        recheck_original_lease(&mut tx, &instance).await?;
         tx.commit().await?;
         Ok(result)
     }
@@ -475,9 +476,24 @@ impl Database {
             crate::db::require_runtime_approval(&mut tx, &result.body.resource).await?;
         }
         Self::authorize_resource_actions(&mut tx, actor, instance.project_id, actions).await?;
+        if action == InstanceAction::Restart {
+            recheck_original_lease(&mut tx, &instance).await?;
+        }
         tx.commit().await?;
         Ok(result)
     }
+}
+
+// RENEW and RESTART depend on an unbroken lease. Event and receipt writes
+// can wait, so compare a fresh database clock with the locked pre-write
+// snapshot. The new RENEW deadline would mask expiry during that wait.
+async fn recheck_original_lease(
+    tx: &mut Transaction<'_, Postgres>,
+    original: &Instance,
+) -> Result<(), ApiError> {
+    lease(original)
+        .validate_admission(database_now(tx).await?, original.stop_accepted_at.is_some())
+        .map_err(domain_error)
 }
 
 fn state(instance: &Instance) -> Result<LifecycleState, ApiError> {

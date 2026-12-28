@@ -90,10 +90,16 @@ insufficient. The workspace must be in use without another operation or deletion
 Tenant and project EXECUTIONS quota are both reserved in the same transaction as
 the execution, operation, slot, audit event and idempotency receipt.
 
-Timeout includes queue time and starts at acceptance. Its deadline must fit the
-current compute lease. The dispatcher reduces the Runner timeout to the remaining
-budget. An elapsed deadline prevents dispatch; it does not by itself prove that
-a previously dispatched workload has terminated.
+The timeout starts when the service sets the execution deadline during admission.
+The deadline must fit the current compute lease. Time spent recording the event
+and waiting in the queue counts against this budget. If the deadline has passed
+at the final admission check, the API returns `409 EXECUTION_DEADLINE_EXPIRED`
+and rolls back the operation, activity slot, quota and receipt. A lost response
+still requires a retry with the original body, key and ETag.
+
+After acceptance, the dispatcher reduces the Runner timeout to the remaining
+budget. An elapsed deadline prevents dispatch. A previously dispatched workload
+still needs independent evidence of termination.
 
 Admission, idempotent replay and dispatch all check the current hard-stop grant.
 Accepted timeout safety work subsequently uses the system identity, so later

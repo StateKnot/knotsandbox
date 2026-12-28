@@ -212,16 +212,16 @@ impl Database {
         let instance = load_instance(&mut tx, actor.tenant_id, instance_id, true).await?;
         Self::authorize_resource_actions(&mut tx, actor, instance.project_id, actions).await?;
         check_version(instance.spec_version, expected)?;
-        let now = now(&mut tx).await?;
+        let requested_at = now(&mut tx).await?;
         let epoch = runnable_epoch(&mut tx).await?;
-        let identity = ready_identity(&mut tx, &instance, epoch, now).await?;
+        let identity = ready_identity(&mut tx, &instance, epoch, requested_at).await?;
         if instance.slot_held {
             return Err(ApiError::conflict(
                 "INSTANCE_BUSY",
                 "The instance already has an active execution, terminal or file operation",
             ));
         }
-        let deadline = now + Duration::seconds(command.timeout_seconds as i64);
+        let deadline = requested_at + Duration::seconds(command.timeout_seconds as i64);
         if deadline > instance.compute_lease_expires_at {
             return Err(ApiError::conflict(
                 "EXECUTION_EXCEEDS_LEASE",
@@ -256,7 +256,7 @@ impl Database {
         )
         .await?;
         sqlx::query("UPDATE instances SET slot_held=true,activity_kind='EXECUTION',activity_id=$3,activity_generation=runtime_generation,idle_since=NULL,last_activity_at=$4,spec_version=spec_version+1,updated_at=$4 WHERE tenant_id=$1 AND id=$2")
-            .bind(actor.tenant_id).bind(instance.id).bind(execution_id).bind(now).execute(&mut *tx).await?;
+            .bind(actor.tenant_id).bind(instance.id).bind(execution_id).bind(requested_at).execute(&mut *tx).await?;
         let result = finish(
             &mut tx,
             actor,
@@ -264,13 +264,21 @@ impl Database {
             execution_id,
             operation_id,
             "executions:create",
-            now,
+            requested_at,
         )
         .await?;
         // Audit and outbox inserts may have waited for a concurrent change.
         // A failed check rolls back the receipt, quota, operation and slot.
         crate::db::require_runtime_approval(&mut tx, &instance).await?;
         Self::authorize_resource_actions(&mut tx, actor, instance.project_id, actions).await?;
+        // The deadline is bounded by the locked compute lease. Never publish
+        // expired work after an event or authorization wait.
+        if now(&mut tx).await? >= deadline {
+            return Err(ApiError::conflict(
+                "EXECUTION_DEADLINE_EXPIRED",
+                "Execution deadline elapsed before acceptance",
+            ));
+        }
         tx.commit().await?;
         Ok(result)
     }

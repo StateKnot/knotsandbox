@@ -283,30 +283,21 @@ async fn revoke_during(
     point: WaitAt,
 ) -> anyhow::Result<u16> {
     let f = &service.ready.f;
-    let mut head = f.owner_transaction().await?;
-    match point {
+    let (mut head, pid) = match point {
+        WaitAt::Event => hold_events(service).await?,
         WaitAt::Receipt => {
+            let mut head = f.owner_transaction().await?;
             sqlx::query("LOCK TABLE idempotency_keys IN ACCESS EXCLUSIVE MODE")
                 .execute(&mut *head)
                 .await?;
+            let pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *head)
+                .await?;
+            (head, pid)
         }
-        WaitAt::Event => {
-            sqlx::query("SELECT last_sequence FROM event_stream_heads WHERE tenant_id=$1 AND project_id=$2 FOR UPDATE")
-                .bind(f.actor.tenant_id).bind(f.request.project_id).fetch_one(&mut *head).await?;
-        }
-    }
-    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(&mut *head)
-        .await?;
+    };
     let withdraw = async {
-        tokio::time::timeout(Duration::from_secs(2),async {
-            loop {
-                let waiting:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))")
-                    .bind(pid).fetch_one(&f.owner).await?;
-                if waiting {return Ok::<_,anyhow::Error>(());}
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        }).await.context("request did not wait on controlled lock")??;
+        wait_for_writer(service, pid).await?;
         let revoked = sqlx::query(
             "UPDATE grants SET enabled=false WHERE tenant_id=$1 AND principal_id=$2 AND action=$3",
         )
@@ -390,11 +381,7 @@ async fn hundred_signed_instance_creates_allocate_once() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires isolated PostgreSQL and signed HTTP"]
-async fn hundred_signed_executions_reserve_one_activity_slot() -> anyhow::Result<()> {
-    let _serial = support::serial().await;
-    let service = Service::new().await?;
+async fn allow_execution(service: &Service) -> anyhow::Result<()> {
     let f = &service.ready.f;
     let mut tx = f.owner_transaction().await?;
     sqlx::query("INSERT INTO grants(tenant_id,project_id,principal_id,action) VALUES($1,$2,$3,'executions:create')")
@@ -404,13 +391,27 @@ async fn hundred_signed_executions_reserve_one_activity_slot() -> anyhow::Result
             .bind(f.actor.tenant_id).bind(project).execute(&mut *tx).await?;
     }
     tx.commit().await?;
-    let instance = &service.ready.instance;
-    let exec = |version: i64| {
-        service.request(Method::POST,&format!("/v1/instances/{}/executions",instance.id))
-        .header("idempotency-key","one-execution").header("if-match",format!("\"{version}\""))
-        .json(&json!({"argv":["/usr/bin/true"],"public_env":{},"cwd":"/workspace","timeout_seconds":60,
+    Ok(())
+}
+
+fn execute(service: &Service, version: i64, timeout: i64) -> RequestBuilder {
+    let id = service.ready.instance.id;
+    service.request(Method::POST, &format!("/v1/instances/{id}/executions"))
+        .header("idempotency-key","one-execution")
+        .header("if-match",format!("\"{version}\""))
+        .json(&json!({"argv":["/usr/bin/true"],"public_env":{},"cwd":"/workspace","timeout_seconds":timeout,
             "output_limit_bytes":4096,"on_timeout":"HARD_STOP_INSTANCE"}))
-    };
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and signed HTTP"]
+async fn hundred_signed_executions_reserve_one_activity_slot() -> anyhow::Result<()> {
+    let _serial = support::serial().await;
+    let service = Service::new().await?;
+    allow_execution(&service).await?;
+    let f = &service.ready.f;
+    let instance = &service.ready.instance;
+    let exec = |version: i64| execute(&service, version, 60);
     let accepted = hundred(exec(instance.spec_version)).await?;
     assert_eq!(accepted["operation"]["kind"], "EXECUTE");
     assert_eq!(exec(instance.spec_version + 1).send().await?.status(), 409);
@@ -484,3 +485,41 @@ async fn blocked_renewal_replay_requires_a_live_grant() -> anyhow::Result<()> {
     assert_eq!(service.ready.f.count("operations").await?, 2);
     Ok(())
 }
+
+async fn hold_events(
+    service: &Service,
+) -> anyhow::Result<(sqlx::Transaction<'_, sqlx::Postgres>, i32)> {
+    let f = &service.ready.f;
+    let mut head = f.owner_transaction().await?;
+    let pid: i32 = sqlx::query_scalar(
+        "SELECT pg_backend_pid() FROM event_stream_heads
+         WHERE tenant_id=$1 AND project_id=$2 FOR UPDATE",
+    )
+    .bind(f.actor.tenant_id)
+    .bind(f.request.project_id)
+    .fetch_one(&mut *head)
+    .await?;
+    Ok((head, pid))
+}
+
+async fn wait_for_writer(service: &Service, pid: i32) -> anyhow::Result<()> {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(pid)
+            .fetch_one(&service.ready.f.owner)
+            .await?;
+            if waiting {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("request did not wait on controlled lock")?
+}
+
+#[path = "deadlines.rs"]
+mod deadlines;
