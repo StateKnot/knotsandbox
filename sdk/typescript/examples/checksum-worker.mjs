@@ -1,68 +1,9 @@
 // A scheduler calls advanceChecksumJob once per delivery. Only this service owns its instances.
-import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, constants, fstatSync, lstatSync, openSync } from 'node:fs';
-import { join, isAbsolute } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { randomUUID } from 'node:crypto';
+import { JobError, caller, ledger, load, read, requireThat, sha, stdinJob, uuid, version } from './job-ledger.mjs';
 import {
   abortable, createSandboxClient, EventStreamError, subscribeExecutionOutput, uploadFilePart, validatedBaseUrl,
 } from '../dist/index.js';
-
-const sha = bytes => createHash('sha256').update(bytes).digest('hex');
-const uuid = value => typeof value === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(value);
-const version = value => Number.isSafeInteger(value) && value > 0;
-class JobError extends Error {}
-
-function requireThat(condition, code = 'UNEXPECTED_RECEIPT') {
-  if (!condition) throw new JobError(code);
-}
-
-// The API verifies the JWT. This local fingerprint only prevents accidental cross-principal retries.
-function caller(token) {
-  const claims = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString());
-  const fields = [claims.iss, claims.sub, claims.client_id ?? claims.azp];
-  requireThat(fields.every(s => typeof s === 'string' && s.length), 'INVALID_CALLER');
-  return sha(JSON.stringify(fields));
-}
-
-function ledger(directory) {
-  const owned = (stat, mode) => stat.uid === process.getuid() && (stat.mode & 0o777) === mode;
-  const dir = lstatSync(directory);
-  requireThat(isAbsolute(directory) && dir.isDirectory() && owned(dir, 0o700), 'PRIVATE_DIRECTORY_REQUIRED');
-  const path = join(directory, 'jobs.sqlite');
-  const fd = openSync(path, constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
-  try {
-    const file = fstatSync(fd);
-    requireThat(file.isFile() && file.nlink === 1 && owned(file, 0o600), 'PRIVATE_FILE_REQUIRED');
-  } finally { closeSync(fd); }
-  return new DatabaseSync(path, { timeout: 2000 });
-}
-
-function load(db, jobId, fingerprint) {
-  db.exec(`PRAGMA synchronous=FULL;
-    CREATE TABLE IF NOT EXISTS jobs (
-      job TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, revision INTEGER NOT NULL, state TEXT NOT NULL
-    ) STRICT`);
-  db.prepare('INSERT INTO jobs VALUES (?, ?, 0, ?) ON CONFLICT(job) DO NOTHING')
-    .run(jobId, fingerprint, JSON.stringify({ phase: 'PREFLIGHT', operations: {} }));
-  const row = db.prepare('SELECT * FROM jobs WHERE job=?').get(jobId);
-  requireThat(row.fingerprint === fingerprint, 'JOB_CONFLICT');
-  const state = JSON.parse(row.state);
-  // Never hold a transaction across network IO. Only one worker can arm the single PUT.
-  function save(phase, changes = {}) {
-    Object.assign(state, { phase }, changes);
-    const result = db.prepare('UPDATE jobs SET state=?, revision=revision+1 WHERE job=? AND revision=?')
-      .run(JSON.stringify(state), jobId, row.revision);
-    requireThat(result.changes === 1, 'CONCURRENT_DELIVERY');
-    row.revision++;
-  }
-  return { state, save };
-}
-
-async function read(request, expected = 200) {
-  const result = await request;
-  requireThat(result.response.status === expected && result.data, 'HTTP_' + result.response.status);
-  return result;
-}
 
 async function preflight(ctx) {
   const { client, projectId, template, profile, scope, jobId } = ctx;
@@ -93,8 +34,13 @@ const routes = {
   COMMIT: '/v1/file-transfers/{id}/content/commit',
   EXECUTE: '/v1/instances/{id}/executions',
   STOP: '/v1/instances/{id}/actions/stop',
+  START: '/v1/instances/{id}/actions/start',
   DELETE: '/v1/instances/{id}',
 };
+
+function operationKey(state, kind) {
+  return state.operations.START && (kind === 'EXECUTE' || kind === 'STOP') ? kind + '_AFTER_START' : kind;
+}
 
 function checkOperation(ctx, op, kind, instanceId) {
   requireThat(ctx.scope(op) && op.kind === kind && op.instance_id === instanceId && uuid(op.id));
@@ -115,8 +61,13 @@ async function dispatch(ctx) {
   const { resource: r, operation: op } = data;
   requireThat(scope(r) && uuid(r.id) && Date.parse(data.idempotency_expires_at) > Date.now());
   checkOperation(ctx, op, kind === 'COMMIT' ? 'FILE_TRANSFER' : kind, kind === 'CREATE' ? r.id : s.instanceId);
-  const accepted = { pending: null, operations: { ...s.operations, [kind]: op.id } };
+  if (kind !== 'COMMIT') requireThat(!Object.values(s.operations).includes(op.id));
+  const accepted = { pending: null, operations: { ...s.operations, [operationKey(s, kind)]: op.id } };
   if (kind === 'CREATE') {
+    if (ctx.verifyAfterStart) {
+      requireThat(uuid(r.compute_lease_id));
+      accepted.leaseId = r.compute_lease_id;
+    }
     requireThat(r.name === body.name && r.template_version_id === body.template_version_id &&
       r.security_policy_version_id === body.security_profile_id && uuid(r.workspace_id) && version(r.runtime_generation));
     return save('WAIT_CREATE', { ...accepted, instanceId: r.id, workspaceId: r.workspace_id, generation: r.runtime_generation });
@@ -134,12 +85,25 @@ function checkFile(ctx, file) {
 
 function acceptAction(ctx, kind, r, op, accepted) {
   const { state: s, save } = ctx;
+  if (kind === 'START') {
+    requireThat(ctx.verifyAfterStart && s.resumePending && !s.operations.START &&
+      r.id === s.instanceId && r.workspace_id === s.workspaceId &&
+      version(r.runtime_generation) && r.runtime_generation === s.generation + 1 &&
+      uuid(r.compute_lease_id) && r.compute_lease_id !== s.leaseId);
+    return save('WAIT_START', { ...accepted, generation: r.runtime_generation,
+      leaseId: r.compute_lease_id, resumePending: false });
+  }
   if (kind === 'STOP' || kind === 'DELETE') {
+    if (ctx.verifyAfterStart) requireThat(r.compute_lease_id === s.leaseId);
     requireThat(r.id === s.instanceId && r.workspace_id === s.workspaceId && r.runtime_generation === s.generation);
     return save('WAIT_' + kind, accepted);
   }
   requireThat(r.operation_id === op.id && r.instance_id === s.instanceId && r.runtime_generation === s.generation);
-  if (kind === 'EXECUTE') return save('WAIT_EXECUTE', { ...accepted, executionId: r.id });
+  if (kind === 'EXECUTE') {
+    if (s.operations.START) requireThat(r.id !== s.executionId);
+    const field = s.operations.START ? 'resumedExecutionId' : 'executionId';
+    return save('WAIT_EXECUTE', { ...accepted, [field]: r.id });
+  }
   checkFile(ctx, r);
   if (kind === 'COMMIT') {
     requireThat(r.content_status === 'FROZEN');
@@ -155,6 +119,7 @@ async function instance(ctx) {
     params: { path: { id: s.instanceId } },
   }));
   const etag = response.headers.get('etag');
+  if (ctx.verifyAfterStart) requireThat(data.compute_lease_id === s.leaseId && data.slot_held === false);
   requireThat(ctx.scope(data) && data.id === s.instanceId && data.workspace_id === s.workspaceId &&
     data.runtime_generation === s.generation && version(data.spec_version) && etag === '"' + data.spec_version + '"');
   return { data, etag };
@@ -163,7 +128,7 @@ async function instance(ctx) {
 async function plan(ctx, kind) {
   const { data: row, etag } = await instance(ctx);
   const { save, prepare } = ctx;
-  const expected = kind === 'DELETE' ? 'STOPPED' : 'RUNNING';
+  const expected = kind === 'DELETE' || kind === 'START' ? 'STOPPED' : 'RUNNING';
   if (row.active_operation_id !== null || row.observed_state !== expected || row.desired_state !== expected) {
     return save('RECONCILE', { reason: 'INSTANCE_CHANGED' });
   }
@@ -175,21 +140,46 @@ async function plan(ctx, kind) {
     argv: ['/usr/bin/sha256sum', '--', 'input.bin'], public_env: {}, cwd: '/workspace',
     timeout_seconds: 60, output_limit_bytes: 4096, on_timeout: 'HARD_STOP_INSTANCE',
   }, etag);
+  else if (kind === 'START') prepare(kind, { ttl_seconds: 1800 }, etag);
   else prepare(kind, kind === 'DELETE' ? undefined : {}, etag);
   return dispatch(ctx);
 }
 
 async function operation(ctx, kind) {
   const { state: s, save } = ctx;
-  const id = s.operations[kind];
+  const id = s.operations[operationKey(s, kind)];
   const { data: op } = await read(ctx.client.GET('/v1/operations/{id}', { params: { path: { id } } }));
   checkOperation(ctx, op, kind, s.instanceId);
   requireThat(op.id === id);
   if (op.stage === 'OUTCOME_UNKNOWN' || op.error?.code === 'OUTCOME_UNKNOWN') return save('RECONCILE', { reason: kind });
+  if (op.stage === 'WAITING_OPERATOR_REVIEW' || (op.status === 'WAITING' && op.error?.retryable === false)) {
+    return save('RECONCILE', { reason: 'WAITING_OPERATOR_REVIEW' });
+  }
   if (['QUEUED', 'RUNNING', 'WAITING'].includes(op.status)) return;
   if (op.status !== 'SUCCEEDED') return save('RECONCILE', { reason: kind });
-  if (kind === 'DELETE') return save('DONE');
-  return plan(ctx, kind === 'CREATE' ? 'FILE_TRANSFER' : 'DELETE');
+  if (ctx.verifyAfterStart && (kind === 'STOP' || kind === 'DELETE')) {
+    const { data: volume } = await read(ctx.client.GET('/v1/workspaces/{id}', {
+      params: { path: { id: s.workspaceId } },
+    }));
+    if (!ctx.scope(volume) || volume.id !== s.workspaceId || volume.size_gib !== 20 ||
+        volume.status !== 'AVAILABLE' || volume.active_operation_id !== null ||
+        volume.delete_requested_at !== null || volume.deleted_at !== null ||
+        volume.automatic_delete_expires_at !== null) {
+      return save('RECONCILE', { reason: 'WORKSPACE_CHANGED' });
+    }
+  }
+  if (kind === 'DELETE') {
+    if (ctx.verifyAfterStart) {
+      const { data: row } = await instance(ctx);
+      if (row.active_operation_id !== null || row.desired_state !== 'DELETED' || row.observed_state !== 'DELETED') {
+        return save('RECONCILE', { reason: 'INSTANCE_CHANGED' });
+      }
+    }
+    return save('DONE');
+  }
+  if (kind === 'CREATE') return plan(ctx, 'FILE_TRANSFER');
+  if (kind === 'START') return plan(ctx, 'EXECUTE');
+  return plan(ctx, s.resumePending && !s.operations.START ? 'START' : 'DELETE');
 }
 
 async function put(ctx) {
@@ -230,11 +220,12 @@ async function observeFile(ctx) {
 
 async function observeExecution(ctx) {
   const { state: s, save } = ctx;
+  const id = s.resumedExecutionId ?? s.executionId;
   const { data: run } = await read(ctx.client.GET('/v1/executions/{id}', {
-    params: { path: { id: s.executionId } },
+    params: { path: { id } },
   }));
-  requireThat(ctx.scope(run) && run.id === s.executionId && run.instance_id === s.instanceId &&
-    run.runtime_generation === s.generation && run.operation_id === s.operations.EXECUTE);
+  requireThat(ctx.scope(run) && run.id === id && run.instance_id === s.instanceId &&
+    run.runtime_generation === s.generation && run.operation_id === s.operations[operationKey(s, 'EXECUTE')]);
   if (['QUEUED', 'DISPATCHING', 'RUNNING'].includes(run.status)) return;
   if (run.status === 'FAILED' && run.slot_held === false) return save('CLEANUP', { result: 'EXECUTION_FAILED' });
   if (run.status !== 'SUCCEEDED' || run.slot_held !== false || run.exit_code !== 0) {
@@ -242,14 +233,14 @@ async function observeExecution(ctx) {
   }
   if (run.output_status === 'PENDING') return;
   requireThat(run.output_status === 'COMPLETE');
-  save('OUTPUT', { offset: 0, segment: -1, sequence: -1 });
+  save('OUTPUT', { offset: 0, segment: -1, sequence: -1, cursor: undefined });
 }
 
 async function verifyOutput(ctx) {
   const { state: s, save } = ctx;
   const expected = Buffer.from(ctx.digest + '  input.bin\n');
   for await (const event of subscribeExecutionOutput(ctx.options, {
-    executionId: s.executionId, lastEventId: s.cursor, maxReconnects: 0, totalTimeoutMs: 10000,
+    executionId: s.resumedExecutionId ?? s.executionId, lastEventId: s.cursor, maxReconnects: 0, totalTimeoutMs: 10000,
   })) {
     if (event.type === 'output.segment') {
       requireThat(event.segment.sequence === s.segment + 1);
@@ -268,6 +259,7 @@ async function verifyOutput(ctx) {
     if (event.type === 'output.end') {
       requireThat(event.manifestVerified && event.outputStatus === 'COMPLETE' &&
         event.finalSegmentSequence === s.segment && s.offset === expected.length);
+      if (ctx.verifyAfterStart && !s.operations.START) return save('CLEANUP', { resumePending: true });
       return save('CLEANUP', { result: 'VERIFIED' });
     }
   }
@@ -283,6 +275,7 @@ async function observe(ctx) {
     case 'OUTPUT': return verifyOutput(ctx);
     case 'CLEANUP': return plan(ctx, 'STOP');
     case 'WAIT_STOP': return operation(ctx, 'STOP');
+    case 'WAIT_START': return operation(ctx, 'START');
     case 'WAIT_DELETE': return operation(ctx, 'DELETE');
     case 'DONE':
     case 'RECONCILE': return;
@@ -298,10 +291,10 @@ async function step(ctx) {
 }
 
 export async function advanceChecksumJob(transport, job) {
-  const { directory, jobId, projectId } = job;
+  const { directory, jobId, projectId, verifyAfterStart = false } = job;
   const template = { ...job.template }, profile = { ...job.profile };
   transport = { ...transport };
-  requireThat(uuid(jobId) && uuid(projectId) && job.input instanceof Uint8Array &&
+  requireThat(typeof verifyAfterStart === 'boolean' && uuid(jobId) && uuid(projectId) && job.input instanceof Uint8Array &&
     job.input.length > 0 && job.input.length <= 1048576 &&
     /^sha256:[a-f0-9]{64}$/.test(template.digest) &&
     [template, profile].every(p => typeof p.name === 'string' && p.name.length &&
@@ -314,8 +307,11 @@ export async function advanceChecksumJob(transport, job) {
   const token = await abortable(tokenProvider.getToken({ forceRefresh: false, signal }), signal);
   const principal = caller(token);
   const options = { ...transport, maxAttempts: 1, tokenProvider: { async getToken() { return token; } } };
-  const fingerprint = sha(JSON.stringify([base, tenantId, principal, projectId, template.name, template.version,
-    template.digest, profile.name, profile.version, digest, input.length]));
+  // Keep the original fingerprint for existing jobs. A retry cannot opt a job into another billed launch.
+  const fields = [base, tenantId, principal, projectId, template.name, template.version,
+    template.digest, profile.name, profile.version, digest, input.length];
+  if (verifyAfterStart) fields.push('verifyAfterStart');
+  const fingerprint = sha(JSON.stringify(fields));
   const db = ledger(directory);
   try {
     const { state, save } = load(db, jobId, fingerprint);
@@ -325,7 +321,7 @@ export async function advanceChecksumJob(transport, job) {
     });
     try {
       await step({ state, save, scope, prepare, client: createSandboxClient(options), options,
-        jobId, projectId, template, profile, input, digest });
+        jobId, projectId, template, profile, input, digest, verifyAfterStart });
     } catch (error) {
       if (error instanceof JobError && /^(UNEXPECTED_RECEIPT|HTTP_(409|410|412))$/.test(error.message)) {
         save('RECONCILE', { reason: error.message });
@@ -334,7 +330,8 @@ export async function advanceChecksumJob(transport, job) {
       } else throw error;
     }
     const { phase, reason, operations, instanceId, workspaceId, transferId, executionId, result } = state;
-    return { jobId, phase, reason, operations, instanceId, workspaceId, transferId, executionId, result };
+    return { jobId, phase, reason, operations, instanceId, workspaceId, transferId, executionId, result,
+      ...(state.resumedExecutionId ? { resumedExecutionId: state.resumedExecutionId } : {}) };
   } finally { db.close(); }
 }
 
@@ -342,22 +339,15 @@ async function main() {
   const [directory, baseUrl, local] = process.argv.slice(2);
   requireThat(directory && baseUrl && (local === undefined || local === '--loopback') &&
     process.argv.length <= 5, 'INVALID_INPUT');
-  const chunks = [];
-  let length = 0;
-  for await (const chunk of process.stdin) {
-    length += chunk.length;
-    requireThat(length <= 2 * 1024 * 1024, 'INVALID_INPUT');
-    chunks.push(chunk);
-  }
-  const { token, tenantId, jobId, projectId, template, profile, inputBase64 } =
-    JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)));
+  const { token, tenantId, jobId, projectId, template, profile, inputBase64, verifyAfterStart } =
+    await stdinJob();
   requireThat(typeof inputBase64 === 'string' && typeof token === 'string', 'INVALID_INPUT');
   const input = Buffer.from(inputBase64, 'base64');
   requireThat(input.toString('base64') === inputBase64, 'INVALID_INPUT');
   const receipt = await advanceChecksumJob({
     baseUrl, tenantId, allowLoopbackHttp: local === '--loopback',
     tokenProvider: { async getToken() { return token; } },
-  }, { directory, jobId, projectId, template, profile, input });
+  }, { directory, jobId, projectId, template, profile, input, verifyAfterStart });
   process.stdout.write(JSON.stringify(receipt) + '\n');
 }
 

@@ -257,3 +257,53 @@ test('a sink can transfer ownership of output buffers without retaining used cap
   assert.equal(await ac.closed, 'client_closed');
   assert.equal(received, 4);
 });
+
+const portOptions = { ...request, approvalId: 'e239dd16-6af7-4b80-96e2-3cbde7992f37', port: 8080, onOutput() {} };
+const portTicket = 'ksp1.' + 'b'.repeat(43);
+
+test('approved port writes binary, ends input once and reads the remaining output', { timeout: 4000 }, async t => {
+  const received = [], output = [];
+  const { transport, calls } = await gateway(t, {
+    issue(_req, res) {
+      res.writeHead(201, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      res.end(JSON.stringify({ ...receipt(), ticket: portTicket }));
+    },
+    connected(ws) {
+      ws.on('message', (data, binary) => {
+        received.push(binary ? [...data] : JSON.parse(data));
+        if (!binary) {
+          ws.send(Buffer.from([0, 255]));
+          ws.close(1000);
+        }
+      });
+    },
+  });
+  const session = await sdk.openPortSession(transport, { ...portOptions, onOutput: b => { output.push([...b]); } });
+  assert.equal(session.resize, undefined);
+  assert.equal(session.sessionId, sessionId);
+  await session.write(Uint8Array.of(1, 0, 2));
+  const ending = session.end();
+  await assert.rejects(session.write(Uint8Array.of(3)), { code: 'TERMINAL_CLOSED' });
+  await assert.rejects(session.end(), { code: 'TERMINAL_CLOSED' });
+  await ending;
+  assert.equal(await session.closed, 'peer_closed');
+  assert.deepEqual(received, [[1, 0, 2], { type: 'end' }]);
+  assert.deepEqual(output, [[0, 255]]);
+  const endpoint = route.replace('terminal-sessions', 'port-sessions');
+  assert.deepEqual(calls.map(c => c.url), [endpoint, endpoint + '/' + sessionId + '/connect']);
+  assert.deepEqual(JSON.parse(calls[0].body), { approval_id: portOptions.approvalId, port: 8080, duration_seconds: 45 });
+  assert.equal(calls[1].headers['sec-websocket-protocol'], 'knotsandbox.port.v1');
+  assert.equal(calls[1].headers['x-port-ticket'], portTicket);
+  assert.equal(calls[1].headers['x-terminal-ticket'], undefined);
+});
+
+test('port SDK refuses invalid approval or port before I/O and stops on a ticket for another session type', async t => {
+  const { transport, calls } = await gateway(t);
+  for (const patch of [{ approvalId: undefined }, { approvalId: 'unknown' }, { port: '8080' },
+    { port: 1023 }, { port: 65536 }, { port: 1.5 }, { port: NaN }, { port: undefined }]) {
+    await assert.rejects(sdk.openPortSession(transport, { ...portOptions, ...patch }), { code: 'INVALID_TERMINAL_REQUEST' });
+  }
+  assert.equal(calls.length, 0);
+  await assert.rejects(sdk.openPortSession(transport, portOptions), { code: 'INVALID_TERMINAL_TICKET' });
+  assert.equal(calls.length, 1);
+});

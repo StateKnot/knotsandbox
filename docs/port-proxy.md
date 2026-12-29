@@ -51,6 +51,8 @@ RETURNING id, revoked_at;
 
 ## 验收范围
 
+Node 服务可用 [openPortSession](../sdk/typescript/README.md#approved-port-session)。等待每次写入完成，调用一次 `end()` 后继续读取。按应用协议判断响应完整性，断开时核对事件与实例状态。
+
 本地使用签名 HTTPS/WSS、PostgreSQL 和 Kubernetes 协议测试端验证准入及回收。Linux Runner 单独在离线非特权容器中运行 `python3 scripts/test-port-runner.py /usr/local/bin/sandbox-runner`，要求 UID/GID 1000、空工作区及可用的本机回环。上线前仍需在目标 Kata 集群检查真实 v5 半关闭、镜像常驻服务、节点替换、停机证明和并发容量。浏览器终端仅使用 PTY 协议。
 
 ## 审计与排错

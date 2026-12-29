@@ -685,4 +685,4 @@ impl Database {
 
 #[cfg(test)]
 #[path = "volume_deletion_tests.rs"]
-mod tests;
+pub(crate) mod tests;

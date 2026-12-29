@@ -475,6 +475,36 @@ An opening or write failure exposes a sanitized `TerminalError` with a code,
 optional HTTP status and `outcomeUnknown` for the failed step. An earlier step
 may already have issued a ticket. Never replay input or reconnect automatically.
 
+### Approved port session
+
+Use the same gateway, token provider, ETag, deadline and error handling as the terminal.
+Obtain an [approval](../../docs/port-proxy.md) for the exact principal, instance, launch and
+guest service. The service must already be listening on guest IPv4 loopback.
+
+```ts
+import { openPortSession } from "@sandbox-platform/client";
+
+const stream = await openPortSession(
+  { baseUrl: terminalGatewayUrl, tenantId, tokenProvider },
+  { instanceId, ifMatch, idempotencyKey, approvalId, port: 8080, durationSeconds: 45,
+    onOutput: consumeResponseBytes, signal },
+);
+try {
+  await stream.write(requestBytes);
+  await stream.end();
+  const outcome = await stream.closed;
+  if (outcome !== "peer_closed") throw new Error("Reconcile service session");
+} finally {
+  stream.close();
+}
+```
+
+Use port 1024–65535 and a fresh intent key. Await each write of 1–32768 bytes.
+`end()` closes the input once. Further writes are rejected locally. Keep consuming
+the response and validate application framing across chunks. Neither the caller nor
+the payload chooses a host. This single attempt uses a separate ticket and protocol,
+with the same `TerminalError` and whole-instance stop implications as a terminal.
+
 ### Ticket only
 
 Use this lower-level API when your service owns its WebSocket implementation.
@@ -548,7 +578,7 @@ stopping the whole instance. Removing compute **retains** the workspace and its 
 quota and deletion separately before enabling the queue.
 
 Grant the project actions `capabilities:read`, `instances:create`, `instances:read`, `operations:read`,
-`files:write`, `executions:create`, `executions:read`, `executions:output:read`, `instances:hard_stop`,
+`files:read`, `files:write`, `executions:create`, `executions:read`, `executions:output:read`, `instances:hard_stop`,
 `instances:stop` and `instances:delete`. Configure the listener for file transfers and verified output SSE.
 Pin an approved image containing `/usr/bin/sha256sum` and a compatible security profile. Use only a certified
 runtime. Capabilities alone cannot establish that a host is ready or isolated.
@@ -606,3 +636,56 @@ they become known. A zero exit code means a receipt is available. **Only** `phas
   Keep completed rows through the entire redelivery horizon. Loss, rollback or copying of this ledger across
   replicas breaks deduplication. Pause consumption and reconcile before recovery. For multiple hosts implement
   the same atomic revision checks and unique job identity in a shared transactional store.
+
+### Reopen a retained workspace
+
+Set `verifyAfterStart: true` on the first delivery and grant `instances:start` and
+`workspaces:read`. This authorizes a second billed launch. The worker stops the first
+generation, checks the retained workspace and starts the same instance with a new
+lease. It reads the original file again without uploading it, verifies a second
+execution stream, stops, deletes compute and checks the instance and workspace.
+The ordinary worker always retains the volume. Default jobs use one launch.
+Changing this option on redelivery conflicts with the saved job.
+
+### Disposable lifecycle acceptance
+
+[The test runner](examples/lifecycle-acceptance.mjs) **deletes the workspaces it creates**.
+Use a dedicated empty test project, a new private directory per run and a separate
+identity with the above permissions plus `workspaces:delete`. Keep all other writers out
+of this project. Disable automatic volume deletion for this test. Arrange a volume
+controller, credential refresh, spending limit and an operator for interrupted jobs.
+The confirmation string guards against configuration mistakes. It cannot establish
+that the project is disposable.
+
+```js
+import { runLifecycle } from "./examples/lifecycle-acceptance.mjs";
+
+const receipt = await runLifecycle(transport, {
+  directory, projectId, template, profile, runId, cycles, confirmDeleteTestVolumes,
+}, { signal, onProgress: saveProgress });
+```
+
+Use a stable lowercase UUID for `runId` and an integer `cycles` from 1 to 10000.
+Supply the approved string `<projectId>:<runId>:<cycles>` from trusted configuration.
+Each cycle creates a unique job, instance and 20 GiB volume. It uploads the job UUID,
+runs both generations and checks the quota transitions, launch contracts and distinct
+Pod observations. Deletion requires the original available workspace, no retention
+deadline and its exact ETag. Only a completed deletion with a matching tombstone and
+both storage releases advances the counter. The SQLite `cycles` table records identifiers,
+the evidence digest, observations and upload-byte status in the same commit.
+
+Set an AbortSignal deadline and bound the progress callback. Cancellation stops future
+deliveries after the current step. To resume after an error use the same identity, pins,
+run parameters and directory. For external scheduling call `advanceLifecycleRun(transport, run)`
+or pipe one JSON request into `node examples/lifecycle-acceptance.mjs DIRECTORY HTTPS_ORIGIN`
+per step. Include token, tenantId, projectId, template, profile, runId, cycles and
+confirmDeleteTestVolumes. The runner generates its own input. Never replace a lost ledger
+or increment a count by hand. Park `RECONCILE` and inspect the retained IDs and audit trail.
+
+Check `phase=DONE` and `completed === cycles`. Only 10000 recorded cycles can set
+`thresholdMet`. This count alone cannot certify a deployment. Independently verify guest
+execution, physical volumes, orphan inventory and the separate 24-hour upload cleanup.
+`uploadBytes=PENDING` still consumes both byte budgets. Budget at least 36 bytes per
+retained job in each scope. Historical launches whose old worker allocated upload
+bytes during startup require reconciliation. The new worker leaves that reservation
+to [file cleanup](../../docs/file-transfers.md) and never rewrites old receipts.

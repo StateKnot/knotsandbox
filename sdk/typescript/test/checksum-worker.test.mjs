@@ -28,7 +28,7 @@ function fixture(t) {
     ...scope, id: randomUUID(), workspace_id: randomUUID(), runtime_generation: 1,
     name: 'checksum-' + job.jobId, template_version_id: randomUUID(),
     security_policy_version_id: randomUUID(), spec_version: 1, active_operation_id: null,
-    desired_state: 'RUNNING', observed_state: 'RUNNING',
+    desired_state: 'RUNNING', observed_state: 'RUNNING', slot_held: false, compute_lease_id: randomUUID(),
   };
   const seen = [];
   const transport = {
@@ -88,29 +88,43 @@ test('a lost create response replays the original request only for the same job,
 function lifecycle(t, opt = {}) {
   const f = fixture(t);
   const { job, instance, scope } = f;
+  if (opt.verifyAfterStart) job.verifyAfterStart = true;
   const bind = { ...scope, instance_id: instance.id, runtime_generation: 1 };
   const digest = sha(job.input);
   const ops = {};
   for (const kind of ['CREATE', 'FILE_TRANSFER', 'EXECUTE', 'STOP', 'DELETE']) {
     ops[kind] = { ...scope, kind, id: randomUUID(), instance_id: instance.id, status: 'SUCCEEDED' };
   }
+  for (const kind of ['START', 'EXECUTE', 'STOP']) {
+    ops[kind === 'START' ? kind : kind + '_AFTER_START'] = {
+      ...scope, kind, id: randomUUID(), instance_id: instance.id, status: 'SUCCEEDED',
+    };
+  }
   const file = {
     ...bind, id: randomUUID(), workspace_id: instance.workspace_id, operation_id: ops.FILE_TRANSFER.id,
     direction: 'UPLOAD', path: 'input.bin', version: 1, status: 'WAITING_UPLOAD', byte_limit: job.input.length,
     expected_sha256: digest, replace: false, storage_writer_status: 'ACKNOWLEDGED',
   };
-  const execution = { ...bind, id: randomUUID(), operation_id: ops.EXECUTE.id, status: 'QUEUED' };
+  let execution = { ...bind, id: randomUUID(), operation_id: ops.EXECUTE.id, status: 'QUEUED' };
   const accepted = (resource, operation) => json({
     resource, operation, idempotency_expires_at: new Date(Date.now() + 86400000),
   }, 202);
   const url = '/v1/instances/' + instance.id;
+  f.workspace = {
+    ...scope, id: instance.workspace_id, status: 'AVAILABLE', size_gib: 20, active_operation_id: null,
+    delete_requested_at: null, deleted_at: null, automatic_delete_expires_at: null,
+  };
   const fileUrl = '/v1/file-transfers/' + file.id;
-  const execUrl = '/v1/executions/' + execution.id;
+  let execUrl = '/v1/executions/' + execution.id;
   const frame = (name, id, data) => 'event: output.' + name + '\nid: ' + id + '\ndata: ' +
     JSON.stringify({ execution_id: execution.id, ...data }) + '\n\n';
   f.respond = async (request, path) => {
     const match = request.headers.get('if-match');
     if (path === '/v1/instances') return accepted(instance, ops.CREATE);
+    if (path === '/v1/workspaces/' + instance.workspace_id) {
+      assert.equal(request.method, 'GET');
+      return json(f.workspace);
+    }
     if (path.startsWith('/v1/operations/')) return json(Object.values(ops).find(op => path.endsWith(op.id)));
     if (path === url && request.method === 'GET') {
       return json(instance, 200, { etag: '"' + instance.spec_version + '"' });
@@ -136,10 +150,25 @@ function lifecycle(t, opt = {}) {
     if (path === fileUrl) return json(opt.lostPut ? file : {
       ...file, observed_bytes: job.input.length, observed_sha256: digest, slot_held: false, status: 'SUCCEEDED',
     });
+    if (path === url + '/actions/start') {
+      assert.equal(match, '"4"');
+      assert.deepEqual(await request.json(), { ttl_seconds: 1800 });
+      instance.spec_version++;
+      instance.runtime_generation++;
+      instance.compute_lease_id = randomUUID();
+      instance.observed_state = instance.desired_state = 'RUNNING';
+      return accepted(instance, ops.START);
+    }
+    const resumed = instance.runtime_generation === 2;
     if (path === url + '/executions') {
-      assert.equal(match, '"2"');
+      assert.equal(match, resumed ? '"5"' : '"2"');
       assert.deepEqual((await request.json()).argv, ['/usr/bin/sha256sum', '--', 'input.bin']);
       instance.spec_version++;
+      if (resumed) {
+        execution = { ...execution, runtime_generation: 2, operation_id: ops.EXECUTE_AFTER_START.id, id: randomUUID() };
+        execUrl = '/v1/executions/' + execution.id;
+        return accepted(execution, ops.EXECUTE_AFTER_START);
+      }
       return accepted(execution, ops.EXECUTE);
     }
     if (path === execUrl) return json({
@@ -159,14 +188,16 @@ function lifecycle(t, opt = {}) {
       return new Response(text, { headers: { 'content-type': 'text/event-stream' } });
     }
     if (path === url + '/actions/stop') {
-      assert.equal(match, '"3"');
+      assert.equal(match, resumed ? '"6"' : '"3"');
       instance.spec_version++;
       instance.observed_state = instance.desired_state = 'STOPPED';
-      return accepted(instance, ops.STOP);
+      return accepted(instance, resumed ? ops.STOP_AFTER_START : ops.STOP);
     }
     assert.equal(path, url);
     assert.equal(request.method, 'DELETE');
-    assert.equal(match, '"4"');
+    assert.equal(match, resumed ? '"7"' : '"4"');
+    instance.spec_version++;
+    instance.observed_state = instance.desired_state = 'DELETED';
     return accepted(instance, ops.DELETE);
   };
   f.until = async phase => {
@@ -308,4 +339,173 @@ test('the CLI fails closed without echoing untrusted input or credentials', asyn
   assert.doesNotMatch(result.stderr + result.stdout, /sensitive-test-input/);
   assert.equal(result.stdout, '');
   assert.match(result.stderr, /INVALID_INPUT/);
+});
+
+test('opt-in verification checks the retained workspace again after start without uploading twice', async t => {
+  const f = lifecycle(t, { verifyAfterStart: true });
+  const saved = await f.until('DONE');
+  assert.equal(saved.result, 'VERIFIED');
+  assert.deepEqual(Object.keys(saved.operations), [
+    'CREATE', 'FILE_TRANSFER', 'COMMIT', 'EXECUTE', 'STOP', 'START', 'EXECUTE_AFTER_START', 'STOP_AFTER_START', 'DELETE',
+  ]);
+  assert.equal(new Set(Object.values(saved.operations)).size, 8);
+  assert.ok(saved.executionId && saved.resumedExecutionId && saved.executionId !== saved.resumedExecutionId);
+  assert.equal(saved.workspaceId, f.instance.workspace_id);
+  const streams = f.seen.filter(r => r.url.endsWith('/output/stream'));
+  assert.deepEqual(streams.map(r => r.headers.get('last-event-id')), [null, 's0', null, 's0']);
+  assert.equal(f.seen.filter(r => r.method === 'PUT').length, 1);
+  assert.equal(f.seen.filter(r => r.method === 'DELETE').length, 1);
+  const calls = f.seen.length;
+  assert.deepEqual(await f.run(), saved);
+  assert.equal(f.seen.length, calls);
+});
+
+test('an unchanged lease, a swapped workspace or a stale generation cannot trigger another command', async t => {
+  for (const change of ['lease', 'workspace', 'generation', 'readback', 'slot', 'operation', 'execution']) {
+    const f = lifecycle(t, { verifyAfterStart: true });
+    const lease = f.instance.compute_lease_id;
+    const first = await f.until('WAIT_STOP');
+    const respond = f.respond;
+    f.respond = async (request, path) => {
+      const response = await respond(request, path);
+      if (path.endsWith('/actions/start')) {
+        const data = await response.json();
+        if (change === 'lease') data.resource.compute_lease_id = lease;
+        if (change === 'workspace') data.resource.workspace_id = randomUUID();
+        if (change === 'generation') data.resource.runtime_generation = 1;
+        if (change === 'operation') data.operation.id = first.operations.STOP;
+        if (change === 'readback') f.instance.compute_lease_id = randomUUID();
+        if (change === 'slot') f.instance.slot_held = true;
+        return json(data, 202);
+      }
+      if (change === 'execution' && path.endsWith('/executions')) {
+        const data = await response.json();
+        data.resource.id = first.executionId;
+        return json(data, 202);
+      }
+      return response;
+    };
+    const held = await f.until('RECONCILE');
+    assert.equal(held.reason, 'UNEXPECTED_RECEIPT', change);
+    assert.equal(f.seen.filter(r => r.url.endsWith('/executions')).length, change === 'execution' ? 2 : 1);
+    assert.equal(f.seen.filter(r => r.url.endsWith('/output/stream')).length, 2);
+    assert.ok(!f.seen.some(r => r.method === 'DELETE'));
+  }
+});
+
+test('the persisted launch option cannot change on redelivery or accept non-booleans', async t => {
+  for (const enabled of [false, true]) {
+    const f = lifecycle(t, { verifyAfterStart: enabled });
+    const receipt = await f.until('WAIT_CREATE');
+    const calls = f.seen.length;
+    await assert.rejects(advanceChecksumJob(f.transport, { ...f.job, verifyAfterStart: !enabled }), /JOB_CONFLICT/);
+    await assert.rejects(advanceChecksumJob(f.transport, { ...f.job, verifyAfterStart: 'false' }), /INVALID_JOB/);
+    assert.equal(f.seen.length, calls);
+    assert.equal(receipt.phase, 'WAIT_CREATE');
+  }
+});
+
+test('failed first work never starts a second lease and failed second work cannot report verification', async t => {
+  for (const phase of [1, 2]) {
+    const f = lifecycle(t, { verifyAfterStart: true });
+    const respond = f.respond;
+    f.respond = async (r, path) => {
+      const response = await respond(r, path);
+      if (f.instance.runtime_generation === phase && /\/executions\/[^/]+$/.test(path)) {
+        return json({ ...await response.json(), status: 'FAILED' });
+      }
+      return response;
+    };
+    const receipt = await f.until('DONE');
+    assert.equal(receipt.result, 'EXECUTION_FAILED');
+    assert.equal(f.seen.filter(r => r.url.endsWith('/actions/start')).length, phase - 1);
+    assert.equal(f.seen.filter(r => r.url.endsWith('/actions/stop')).length, phase);
+  }
+});
+
+test('an opt-in job checks the deleted instance before reporting DONE', async t => {
+  const f = lifecycle(t, { verifyAfterStart: true });
+  await f.until('WAIT_DELETE');
+  f.instance.observed_state = 'RUNNING';
+  const held = await f.run();
+  assert.equal(held.phase, 'RECONCILE');
+  assert.equal(held.reason, 'INSTANCE_CHANGED');
+  assert.equal(f.seen.filter(r => r.method === 'DELETE').length, 1);
+});
+
+test('retained volume identity and availability are checked before a new lease and after deletion', async t => {
+  for (const phase of ['WAIT_STOP', 'WAIT_DELETE']) {
+    for (const patch of [
+      { id: randomUUID() }, { tenant_id: randomUUID() }, { project_id: randomUUID() },
+      { status: 'IN_USE' }, { active_operation_id: randomUUID() }, { size_gib: 1 },
+      { delete_requested_at: new Date() }, { deleted_at: new Date() },
+      { automatic_delete_expires_at: new Date(Date.now() + 3600000) },
+    ]) {
+      const f = lifecycle(t, { verifyAfterStart: true });
+      await f.until(phase);
+      Object.assign(f.workspace, patch);
+      const held = await f.run();
+      assert.equal(held.phase, 'RECONCILE');
+      assert.equal(held.reason, 'WORKSPACE_CHANGED');
+      assert.equal(f.seen.filter(r => r.url.endsWith('/actions/start')).length, phase === 'WAIT_STOP' ? 0 : 1);
+      assert.deepEqual(await f.run(), held);
+    }
+  }
+});
+
+test('a test run refuses ambiguous destruction consent and cannot change its budget or identity', async t => {
+  const { advanceLifecycleRun } = await import('../examples/lifecycle-acceptance.mjs');
+  const f = fixture(t);
+  const { directory, template, profile, projectId } = f.job;
+  const runId = randomUUID();
+  const ticket = cycles => ({
+    directory, projectId, runId, cycles, template, profile,
+    confirmDeleteTestVolumes: [projectId, runId, cycles].join(':'),
+  });
+  for (const bad of [ticket(0), ticket(10001), ticket(1.2), ticket('1'),
+    { ...ticket(1), confirmDeleteTestVolumes: true }, { ...ticket(1), projectId: randomUUID() }]) {
+    await assert.rejects(advanceLifecycleRun(f.transport, bad), /DISPOSABLE_PROJECT_REQUIRED/);
+  }
+  assert.equal(f.seen.length, 0);
+  const keys = [];
+  f.respond = async request => {
+    keys.push(request.headers.get('idempotency-key'));
+    throw new Error('connection lost');
+  };
+  await assert.rejects(advanceLifecycleRun(f.transport, ticket(10000)), /TRANSPORT_INTERRUPTED/);
+  await assert.rejects(advanceLifecycleRun(f.transport, ticket(2)), /JOB_CONFLICT/);
+  const other = { ...f.transport, tokenProvider: { async getToken() { return jwt('other'); } } };
+  await assert.rejects(advanceLifecycleRun(other, ticket(10000)), /JOB_CONFLICT/);
+  await assert.rejects(advanceLifecycleRun(f.transport, ticket(10000)), /TRANSPORT_INTERRUPTED/);
+  assert.equal(keys.length, 2);
+  assert.ok(keys[0] && keys[0] === keys[1]);
+});
+
+test('continuous acceptance stops between deliveries and resumes the same accepted create', async t => {
+  const { runLifecycle } = await import('../examples/lifecycle-acceptance.mjs');
+  const f = fixture(t);
+  const { directory, template, profile, projectId } = f.job;
+  const runId = randomUUID();
+  const run = { directory, projectId, runId, cycles: 2, template, profile,
+    confirmDeleteTestVolumes: [projectId, runId, 2].join(':') };
+  const operation = { ...f.scope, id: randomUUID(), instance_id: f.instance.id, kind: 'CREATE', status: 'QUEUED' };
+  f.respond = async r => {
+    if (r.method === 'POST') {
+      f.instance.name = (await r.json()).name;
+      return json({ operation, resource: f.instance, idempotency_expires_at: new Date(Date.now() + 86400000) }, 202);
+    }
+    return json({ ...operation, status: 'WAITING', stage: 'WAITING_OPERATOR_REVIEW', error: { retryable: false } });
+  };
+  const stop = new AbortController();
+  const deliveries = [];
+  const observe = receipt => { deliveries.push(receipt); stop.abort(); };
+  await assert.rejects(runLifecycle(f.transport, run, { signal: stop.signal, onProgress: observe }), { name: 'AbortError' });
+  assert.equal(deliveries.length, 1);
+  assert.equal(deliveries[0].phase, 'WAIT_CREATE');
+  const held = await runLifecycle(f.transport, run, { signal: AbortSignal.timeout(2000) });
+  assert.equal(held.phase, 'RECONCILE');
+  assert.equal(held.reason, 'WAITING_OPERATOR_REVIEW');
+  assert.equal(held.operations.CREATE, operation.id);
+  assert.equal(held.completed, 0);
+  assert.equal(f.seen.filter(r => r.method !== 'GET').length, 1);
 });

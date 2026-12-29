@@ -2,7 +2,10 @@ import WebSocket from "ws";
 import { abortable, createSandboxFetch, SandboxTransportError, validatedBaseUrl } from "./transport.js";
 import type { TransportOptions } from "./transport.js";
 
-const PROTOCOL = "knotsandbox.terminal.v1";
+const PTY = { path: "terminal-sessions", protocol: "knotsandbox.terminal.v1",
+  header: "X-Terminal-Ticket", ticket: /^kst1\.[A-Za-z0-9_-]{43}$/ };
+const PORT = { path: "port-sessions", protocol: "knotsandbox.port.v1",
+  header: "X-Port-Ticket", ticket: /^ksp1\.[A-Za-z0-9_-]{43}$/ };
 const IO_TIMEOUT_MS = 5000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const timestamp = (v: unknown) => typeof v === "string" &&
@@ -29,6 +32,16 @@ export interface TerminalSession {
   close(): void;
 }
 
+export interface PortSessionOptions extends TerminalOptions {
+  approvalId: string;
+  port: number;
+}
+
+export interface PortSession extends Omit<TerminalSession, "resize"> {
+  /** Finish writing once. Output continues until the peer closes. */
+  end(): Promise<void>;
+}
+
 export class TerminalError extends Error {
   constructor(public readonly code: string, public readonly outcomeUnknown: boolean,
               public readonly status?: number) {
@@ -37,7 +50,7 @@ export class TerminalError extends Error {
   }
 }
 
-async function readTicket(response: Response, durationSeconds: number) {
+async function readTicket(response: Response, durationSeconds: number, pattern: RegExp) {
   const invalid = () => new TerminalError("INVALID_TERMINAL_TICKET", true);
   if (response.status !== 201) {
     throw new TerminalError("TERMINAL_TICKET_REJECTED", response.status < 400 || response.status >= 500, response.status);
@@ -49,7 +62,7 @@ async function readTicket(response: Response, durationSeconds: number) {
   const data: unknown = await response.json().catch(() => { throw invalid(); });
   if (typeof data !== "object" || data === null ||
       !("session_id" in data) || typeof data.session_id !== "string" || !UUID.test(data.session_id) ||
-      !("ticket" in data) || typeof data.ticket !== "string" || !/^kst1\.[A-Za-z0-9_-]{43}$/.test(data.ticket) ||
+      !("ticket" in data) || typeof data.ticket !== "string" || !pattern.test(data.ticket) ||
       !("ticket_expires_at" in data) || !("expires_at" in data)) throw invalid();
   const ticketUntil = timestamp(data.ticket_expires_at), until = timestamp(data.expires_at);
   const now = Date.now();
@@ -60,6 +73,25 @@ async function readTicket(response: Response, durationSeconds: number) {
 
 /** Ticket, bearer and WebSocket are private to this single attempt. */
 export async function openTerminal(transport: TransportOptions, options: TerminalOptions): Promise<TerminalSession> {
+  const { control, ...stream } = await connect(transport, options);
+  return { ...stream, async resize(cols, rows) {
+    if (!between(cols, 4096) || !between(rows, 4096)) throw new TerminalError("INVALID_TERMINAL_INPUT", false);
+    return control(JSON.stringify({ type: "resize", cols, rows }));
+  } };
+}
+
+/** One approved guest loopback port. The gateway binds it to this instance and launch. */
+export async function openPortSession(transport: TransportOptions, options: PortSessionOptions): Promise<PortSession> {
+  const { approvalId, port } = options;
+  if (typeof approvalId !== "string" || !UUID.test(approvalId) || !between(port, 65535) || port < 1024) {
+    throw new TerminalError("INVALID_TERMINAL_REQUEST", false);
+  }
+  const { control, ...stream } = await connect(transport, options, { approval_id: approvalId, port });
+  return { ...stream, end: () => control(JSON.stringify({ type: "end" }), true) };
+}
+
+async function connect(transport: TransportOptions, options: TerminalOptions, target?: { approval_id: string; port: number }) {
+  const mode = target ? PORT : PTY;
   const settings = { ...transport, maxAttempts: 1, maxResponseBytes: Math.min(transport.maxResponseBytes ?? 16384, 16384) };
   let base: URL;
   try { base = validatedBaseUrl(settings); }
@@ -72,19 +104,19 @@ export async function openTerminal(transport: TransportOptions, options: Termina
       typeof onOutput !== "function" || !between(durationSeconds, 3600)) {
     throw new TerminalError("INVALID_TERMINAL_REQUEST", false);
   }
-  const url = new URL(base.href.replace(/\/$/, "") + "/v1/instances/" + instanceId + "/terminal-sessions");
+  const url = new URL(base.href.replace(/\/$/, "") + "/v1/instances/" + instanceId + "/" + mode.path);
   const send = createSandboxFetch(settings);
   if (signal?.aborted) throw new TerminalError("TERMINAL_CANCELLED", false);
   const deadline = performance.now() + (settings.totalTimeoutMs ?? 20000);
   const response = await send(new Request(url, {
     method: "POST", headers: { "Content-Type": "application/json", "If-Match": ifMatch,
       "Idempotency-Key": idempotencyKey },
-    body: JSON.stringify({ duration_seconds: durationSeconds }), signal: signal ?? null,
+    body: JSON.stringify({ ...target, duration_seconds: durationSeconds }), signal: signal ?? null,
   })).catch(error => {
     const unknown = !(error instanceof SandboxTransportError) || error.outcomeUnknown || error.code === "BODY_LIMIT_EXCEEDED";
     throw new TerminalError(signal?.aborted ? "TERMINAL_CANCELLED" : "TERMINAL_TICKET_FAILED", unknown);
   });
-  const { sessionId, ticket, ticketUntil, until } = await readTicket(response, durationSeconds);
+  const { sessionId, ticket, ticketUntil, until } = await readTicket(response, durationSeconds, mode.ticket);
   url.protocol = base.protocol === "https:" ? "wss:" : "ws:";
   url.pathname += "/" + sessionId + "/connect";
   const budget = Math.min(settings.requestTimeoutMs ?? 5000, deadline - performance.now(), ticketUntil - Date.now());
@@ -110,13 +142,13 @@ export async function openTerminal(transport: TransportOptions, options: Termina
     }
     let socket: WebSocket;
     try {
-      socket = new WebSocket(url, PROTOCOL, {
+      socket = new WebSocket(url, mode.protocol, {
         followRedirects: false, perMessageDeflate: false, rejectUnauthorized: true,
         maxPayload: 65536, maxFragments: 1024, maxBufferedChunks: 1024,
-        headers: { Authorization: "Bearer " + token, "X-Tenant-ID": tenantId, "X-Terminal-Ticket": ticket },
+        headers: { Authorization: "Bearer " + token, "X-Tenant-ID": tenantId, [mode.header]: ticket },
       });
     } catch { throw new TerminalError("TERMINAL_CONNECT_FAILED", true); }
-    return await new Promise<TerminalSession>((resolve, reject) => {
+    return await new Promise<ReturnType<typeof session>>((resolve, reject) => {
       const fail = (error: TerminalError) => {
         reject(error);
         socket.terminate();
@@ -133,7 +165,7 @@ export async function openTerminal(transport: TransportOptions, options: Termina
       });
       socket.once("open", () => {
         if (opening.aborted || Date.now() >= until || performance.now() >= connectBy) return abort();
-        if (socket.protocol !== PROTOCOL) return failed();
+        if (socket.protocol !== mode.protocol) return failed();
         opening.removeEventListener("abort", abort);
         socket.off("error", failed).off("close", failed);
         resolve(session(socket, sessionId, until, onOutput, signal));
@@ -146,7 +178,7 @@ export async function openTerminal(transport: TransportOptions, options: Termina
 }
 
 function session(socket: WebSocket, sessionId: string, until: number,
-                 onOutput: TerminalOptions["onOutput"], signal?: AbortSignal): TerminalSession {
+                 onOutput: TerminalOptions["onOutput"], signal?: AbortSignal) {
   let complete!: (result: TerminalClosure) => void;
   const closed = new Promise<TerminalClosure>(done => { complete = done; });
   const abort = () => finish("aborted");
@@ -205,9 +237,11 @@ function session(socket: WebSocket, sessionId: string, until: number,
     pending.push(new Uint8Array(data));
     if (!consuming) void drain();
   });
-  async function send(data: Uint8Array | string) {
-    if (ended || socket.readyState !== WebSocket.OPEN) throw new TerminalError("TERMINAL_CLOSED", false);
+  let inputEnded = false;
+  async function send(data: Uint8Array | string, last = false) {
+    if (inputEnded || ended || socket.readyState !== WebSocket.OPEN) throw new TerminalError("TERMINAL_CLOSED", false);
     if (failWrite) throw new TerminalError("TERMINAL_WRITE_BUSY", false);
+    if (last) inputEnded = true;
     return new Promise<void>((done, fail) => {
       const timeout = setTimeout(() => finish("interrupted"), IO_TIMEOUT_MS);
       const failed = () => {
@@ -229,16 +263,13 @@ function session(socket: WebSocket, sessionId: string, until: number,
   }
   return {
     sessionId, closed,
-    async write(input) {
+    async write(input: Uint8Array) {
       if (!(input instanceof Uint8Array) || !between(input.byteLength, 32768)) {
         throw new TerminalError("INVALID_TERMINAL_INPUT", false);
       }
       return send(new Uint8Array(input));
     },
-    async resize(cols, rows) {
-      if (!between(cols, 4096) || !between(rows, 4096)) throw new TerminalError("INVALID_TERMINAL_INPUT", false);
-      return send(JSON.stringify({ type: "resize", cols, rows }));
-    },
+    control: send,
     close() { finish("client_closed"); },
   };
 }

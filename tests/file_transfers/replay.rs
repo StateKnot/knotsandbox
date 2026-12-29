@@ -21,7 +21,7 @@ impl Service {
     async fn new() -> anyhow::Result<Self> {
         let ready = Ready::new(4, 4096).await?;
         let cloud = cloud_support::Cloud::new().await?;
-        let server = signed_api(&ready, &cloud, None).await?;
+        let server = signed_api(&ready.f, &cloud, None).await?;
         let client = Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())

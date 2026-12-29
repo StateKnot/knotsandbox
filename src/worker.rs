@@ -857,10 +857,24 @@ impl Worker {
             return Err(blocked("POD_LEDGER_MISMATCH"));
         }
         s.check_ready(&mut tx).await?;
-        // Stable lock ordering agrees with API quota reservations. Allocating is
-        // only accounting movement; no capacity is released during reconciliation.
-        let reservations:Vec<(Uuid,Uuid,i64)>=sqlx::query_as("SELECT r.id,r.quota_account_id,r.amount FROM quota_reservations r WHERE r.tenant_id=$1 AND r.resource_id IN ($2,$3) AND r.status='PENDING' ORDER BY r.quota_account_id,r.id")
-            .bind(s.tenant_id).bind(s.instance_id).bind(s.workspace_id).fetch_all(&mut *tx).await?;
+        // First readiness can follow a stop before CREATE finished. Keep the
+        // lifetime reservations, but only allocate compute for this operation.
+        // Upload bytes and other independent reservations have their own clocks.
+        let reservations: Vec<(Uuid, Uuid, i64)> = sqlx::query_as(
+            "SELECT r.id,r.quota_account_id,r.amount FROM quota_reservations r
+             JOIN quota_accounts q ON q.tenant_id=r.tenant_id AND q.id=r.quota_account_id
+             WHERE r.tenant_id=$1 AND r.status='PENDING' AND (
+                 (r.resource_id=$2 AND r.operation_id=$4 AND q.dimension IN ('CPU_MILLIS','MEMORY_MIB'))
+                 OR (r.resource_id=$2 AND q.dimension='INSTANCES')
+                 OR (r.resource_id=$3 AND q.dimension='WORKSPACE_GIB'))
+             ORDER BY r.quota_account_id,r.id",
+        )
+        .bind(s.tenant_id)
+        .bind(s.instance_id)
+        .bind(s.workspace_id)
+        .bind(claim.operation_id)
+        .fetch_all(&mut *tx)
+        .await?;
         for (_, account, _) in &reservations {
             sqlx::query("SELECT id FROM quota_accounts WHERE tenant_id=$1 AND id=$2 FOR UPDATE")
                 .bind(s.tenant_id)

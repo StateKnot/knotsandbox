@@ -56,6 +56,10 @@ impl Fixture {
             .await?;
         }
         tx.commit().await?;
+        Self::after_compute_deletion(base).await
+    }
+
+    async fn after_compute_deletion(base: FixtureRuntime) -> anyhow::Result<Self> {
         sqlx::raw_sql(include_str!("../scripts/sql/volume-deleter-role.sql"))
             .execute(&base.f.owner)
             .await?;
@@ -226,14 +230,17 @@ impl Fixture {
     }
 }
 
-#[tokio::test]
-#[ignore = "Requires real PostgreSQL, dedicated volume role, real loopback STS/ECS and mTLS"]
-async fn authorized_disk_destruction_recovers_after_dispatch_and_releases_storage_once()
--> anyhow::Result<()> {
-    let _serial = test_support_db::serial().await;
-    let f = Fixture::new().await?;
-    let accepted = f.accept("delete-data").await?;
-    let op = accepted.body.operation.id;
+pub(crate) async fn finish_test_volume(
+    base: FixtureRuntime,
+    op: Uuid,
+) -> anyhow::Result<test_support_db::Fixture> {
+    let f = Fixture::after_compute_deletion(base).await?;
+    complete_with_cloud_fixture(&f, op).await?;
+    f.base.guard.shutdown().await?;
+    Ok(f.base.f)
+}
+
+async fn complete_with_cloud_fixture(f: &Fixture, op: Uuid) -> anyhow::Result<()> {
     let claim = f.claim(op).await?;
     f.seed_cloud(&claim).await?;
     f.controller.reconcile(&claim).await.map_err(api_failure)?;
@@ -250,6 +257,18 @@ async fn authorized_disk_destruction_recovers_after_dispatch_and_releases_storag
     assert_eq!(f.cloud.count("DeleteDisk"), 1);
     assert_eq!(f.base.pending_dimension("WORKSPACE_GIB").await?, 0);
     assert_eq!(f.kube.lock().expect("Kube").deleted, vec!["PVC", "PV"]);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires real PostgreSQL, dedicated volume role, real loopback STS/ECS and mTLS"]
+async fn authorized_disk_destruction_recovers_after_dispatch_and_releases_storage_once()
+-> anyhow::Result<()> {
+    let _serial = test_support_db::serial().await;
+    let f = Fixture::new().await?;
+    let accepted = f.accept("delete-data").await?;
+    let op = accepted.body.operation.id;
+    complete_with_cloud_fixture(&f, op).await?;
     let ws = f
         .base
         .f

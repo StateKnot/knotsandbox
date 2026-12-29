@@ -88,6 +88,12 @@ extern crate self as sandbox_platform;
 #[allow(dead_code)]
 pub(crate) mod test_support_db;
 
+#[cfg(test)]
+use test_support_db as support;
+#[cfg(test)]
+#[path = "../tests/file_transfers/checksum_worker.rs"]
+mod checksum_worker;
+
 pub mod cloud_fencing;
 
 pub mod node_fencing;

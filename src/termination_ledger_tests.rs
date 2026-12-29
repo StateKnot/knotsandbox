@@ -25,6 +25,26 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+pub(crate) async fn enroll_node(
+    tx: &mut Transaction<'_, Postgres>,
+    node: &NodeBinding,
+    expiry: Option<DateTime<Utc>>,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "UPDATE runtime_nodes SET enabled=false WHERE cluster_epoch=$1 AND node_uid=$2 AND enabled",
+    )
+    .bind(node.cluster_epoch)
+    .bind(node.node_uid)
+    .execute(&mut **tx)
+    .await?;
+    let node_id: Uuid = sqlx::query_scalar("INSERT INTO runtime_nodes(cluster_epoch,node_uid,node_name,cloud_provider,cloud_account_id,region,cloud_instance_id,private_ip,guard_port,profile_sha256,boot_id,enabled) VALUES($1,$2,$3,'alicloud','1234567890123456','cn-hangzhou',$4,'10.2.3.4',9444,$5,$6,true) RETURNING id")
+            .bind(node.cluster_epoch).bind(node.node_uid).bind(&node.node_name).bind(format!("i-{}",Uuid::new_v4())).bind(&node.profile_sha256).bind(node.boot_id).fetch_one(&mut **tx).await?;
+    if let Some(expiry) = expiry {
+        test_support_db::seed_test_node_certification(tx, node_id, expiry).await?;
+    }
+    Ok(())
+}
+
 pub(crate) struct FixtureRuntime {
     pub(crate) f: Fixture,
     pub(crate) engine: OperationEngine,
@@ -219,12 +239,7 @@ impl FixtureRuntime {
             csi_volume_handle: format!("d-{}", Uuid::new_v4().simple()),
         };
         let mut tx = f.owner_transaction().await?;
-        sqlx::query("UPDATE runtime_nodes SET enabled=false WHERE cluster_epoch=$1 AND node_uid=$2 AND enabled").bind(node.cluster_epoch).bind(node.node_uid).execute(&mut *tx).await?;
-        let node_id: Uuid = sqlx::query_scalar("INSERT INTO runtime_nodes(cluster_epoch,node_uid,node_name,cloud_provider,cloud_account_id,region,cloud_instance_id,private_ip,guard_port,profile_sha256,boot_id,enabled) VALUES($1,$2,$3,'alicloud','1234567890123456','cn-hangzhou',$4,'10.2.3.4',9444,$5,$6,true) RETURNING id")
-            .bind(node.cluster_epoch).bind(node.node_uid).bind(&node.node_name).bind(format!("i-{}",Uuid::new_v4())).bind(&node.profile_sha256).bind(node.boot_id).fetch_one(&mut *tx).await?;
-        if let Some(expiry) = expiry {
-            test_support_db::seed_test_node_certification(&mut tx, node_id, expiry).await?;
-        }
+        enroll_node(&mut tx, &node, expiry).await?;
         sqlx::query("UPDATE instances SET pod_uid=$3 WHERE tenant_id=$1 AND id=$2")
             .bind(f.actor.tenant_id)
             .bind(instance.id)
@@ -255,26 +270,29 @@ impl FixtureRuntime {
             guard,
         };
         if register {
-            let permit = result
-                .engine
-                .database
-                .prepare_launch_permit(
-                    result.f.actor.tenant_id,
-                    result.create_op,
-                    &result.node,
-                    &result.launch,
-                )
-                .await
-                .map_err(api_failure)?;
-            let ack = result.guard.client.register(&permit.request).await?;
-            result
-                .engine
-                .database
-                .record_launch_registration(&permit, &ack, &result.observe_resources().await?)
-                .await
-                .map_err(api_failure)?;
+            result.register().await?;
         }
         Ok(result)
+    }
+    pub(crate) async fn register(&self) -> anyhow::Result<()> {
+        let permit = self
+            .engine
+            .database
+            .prepare_launch_permit(
+                self.f.actor.tenant_id,
+                self.create_op,
+                &self.node,
+                &self.launch,
+            )
+            .await
+            .map_err(api_failure)?;
+        let ack = self.guard.client.register(&permit.request).await?;
+        self.engine
+            .database
+            .record_launch_registration(&permit, &ack, &self.observe_resources().await?)
+            .await
+            .map_err(api_failure)?;
+        Ok(())
     }
     pub(crate) async fn running(&self) -> anyhow::Result<()> {
         self.f
@@ -305,7 +323,7 @@ impl FixtureRuntime {
             .map_err(api_failure)?;
         self.claim_stop(accepted.body.operation.id).await
     }
-    async fn claim_stop(&self, operation: Uuid) -> anyhow::Result<Claim> {
+    pub(crate) async fn claim_stop(&self, operation: Uuid) -> anyhow::Result<Claim> {
         let mut tx = self.f.owner_transaction().await?;
         sqlx::query("UPDATE operations SET next_attempt_at=(SELECT COALESCE(min(eligible_at),clock_timestamp())-interval '1 day' FROM operation_dispatch WHERE queue_role='TERMINATION') WHERE tenant_id=$1 AND id=$2").bind(self.f.actor.tenant_id).bind(operation).execute(&mut *tx).await?;
         tx.commit().await?;

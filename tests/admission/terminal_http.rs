@@ -455,13 +455,25 @@ async fn verify_slot_returned(server: &mut Server) -> anyhow::Result<()> {
 async fn terminal_sdk_exchanges_binary_and_resize_before_verified_slot_return() -> anyhow::Result<()>
 {
     let _serial = support::serial().await;
-    tokio::time::timeout(Duration::from_secs(12), Box::pin(sdk_round_trip())).await?
+    tokio::time::timeout(Duration::from_secs(12), Box::pin(sdk_round_trip(false))).await?
 }
 
-async fn sdk_round_trip() -> anyhow::Result<()> {
+#[tokio::test]
+#[ignore = "actual Node port SDK, approved instance port and signed TLS gateway"]
+async fn port_sdk_reads_tail_after_half_close_and_returns_slot() -> anyhow::Result<()> {
+    let _serial = support::serial().await;
+    tokio::time::timeout(Duration::from_secs(12), Box::pin(sdk_round_trip(true))).await?
+}
+
+async fn sdk_round_trip(port: bool) -> anyhow::Result<()> {
     use tokio::io::AsyncWriteExt;
     let mut server = Box::pin(Server::start()).await?;
+    let approval = port.then(Uuid::new_v4);
+    if let Some(id) = approval {
+        server.approve(id, 0).await?;
+    }
     let input = json!({
+        "approvalId": approval,
         "baseUrl": url::Url::parse(&server.base)?.origin().ascii_serialization(),
         "tenantId": server.runtime.f.actor.tenant_id,
         "instanceId": server.runtime.instance.id,
