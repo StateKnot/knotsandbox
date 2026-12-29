@@ -38,11 +38,11 @@ npm --prefix sdk/typescript test
   --node /absolute/path/to/node --openssl /absolute/path/to/openssl3
 ```
 
-新入口串行运行 34 组，其中 14 组继承必跑 review 矩阵，20 组补充已实现 Interface。各组使用本次自有 TLS 数据库和十个独立组件角色；正常组由 `sandboxd --role migrate` 安装当前 schema，bootstrap 只共享已通过的初始化前置库。
+入口串行运行 [review 矩阵](../scripts/test-review-fixes.py)和[补充接口组](../scripts/test-local-acceptance.py)，实际分组和选取条件见本次 `acceptance.json` 的 `plan`。各组使用本次自有 TLS 测试库和独立组件登录身份。正常组由 `sandboxd --role migrate` 安装当前 schema。全新库测试从空库调用正式初始化入口，bootstrap 只共享其专属的初始化前置库。
 
-只有精确 `automation_upgrade` 用例从本次新建空库安装真实版本≤41的schema前缀及冻结ACL，再按41→42→43正常迁移。runner禁止预装当前schema，确认前置用户关系数为零，必须发现并通过一个指定ignored用例，同时输出基础升级、非空历史/ACK、双状态通知三个完成marker，名称及记录字段见[数据库升级](database-upgrade.md)。该用例覆盖非空账务/typed回执/LEGAL、42已阅、同run UNKNOWN→FAILED独立通知、跨目标相同文本key回执与当前撤权、分页/租户隔离、终态重复源整事务回滚、旧writer及旧Migrator合同。账务/42已阅为合法owner夹具，后续来源转换使用当前coordinator独立LOGIN；未运行完整controller恢复、非空备份、完整worker生命周期、旧发行包或滚动发布。
+只有精确 `automation_upgrade` 用例从本次新建空库安装真实版本≤41的schema前缀及冻结ACL，再从 41 正常迁移到当前版本。runner禁止预装当前schema，确认前置用户关系数为零，必须发现并通过一个指定ignored用例，同时输出基础升级、非空历史/ACK、双状态通知三个完成marker，名称及记录字段见[数据库升级](database-upgrade.md)。该用例覆盖非空账务/typed回执/LEGAL、42已阅、同run UNKNOWN→FAILED独立通知、跨目标相同文本key回执与当前撤权、分页/租户隔离、终态重复源整事务回滚、旧writer及旧Migrator合同。账务/42已阅为合法owner夹具，后续来源转换使用当前coordinator独立LOGIN；未运行完整controller恢复、非空备份、完整worker生命周期、旧发行包或滚动发布。
 
-当前正常账本为1..37、39..43，共42条；0038仍永久未发布，旧 checksum 必须逐项保持。每组最终均保存并核对正式迁移 SHA384；另绑定源码、普通产物、SDK 和工具 SHA256，保存实际测试数及清理事实。完整执行、绑定不变且清理确认才通过。不选恢复私有草案、硬编码开发管理员的用例或全部 ignored 库测试。实际自动化执行另用 `scripts/test-automation.py` 正式数据库入口。完整历史升级／回退、旧发行包、滚动发布及实云验收仍为未完成项，不能由这一个 schema 回归推导生产门通过。
+各组最终均按[正式迁移目录](../migrations)核对版本和 SHA384。0038 永久未发布，既有校验值必须保持。另绑定源码、普通产物、SDK 和工具 SHA256，保存实际测试数及清理事实。完整执行、绑定不变且清理确认才通过。不选恢复私有草案、硬编码开发管理员的用例或全部 ignored 库测试。实际自动化执行另用 `scripts/test-automation.py` 正式数据库入口。完整历史升级／回退、旧发行包、滚动发布及实云验收仍为未完成项，不能由这一个 schema 回归推导生产门通过。
 
 ## 浏览器验收和手工演示
 
