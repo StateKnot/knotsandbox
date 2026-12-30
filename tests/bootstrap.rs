@@ -15,6 +15,8 @@ use sqlx::{Postgres, Transaction};
 use url::Url;
 use uuid::Uuid;
 
+#[path = "bootstrap/member.rs"]
+mod member;
 #[path = "bootstrap/template_approval.rs"]
 mod template_approval;
 

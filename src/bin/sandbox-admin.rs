@@ -17,6 +17,8 @@ mod backup_cli;
 mod image_artifact_cli;
 #[path = "../admin_node_image_cli.rs"]
 mod node_image_cli;
+#[path = "../admin_user_cli.rs"]
+mod user_cli;
 
 #[derive(Parser)]
 #[command(
@@ -55,6 +57,8 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Register an independently verified USER in one tenant, granting no access.
+    RegisterUser(user_cli::Args),
     /// Bind or rotate a reviewed SERVICE OAuth client with exact previous value.
     BindServiceIdentity(FenceArgs),
     /// Explicit installation-wide node image read authority; never a tenant grant.
@@ -307,6 +311,7 @@ async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     if let Some(command) = args.command {
         return match command {
+            Command::RegisterUser(request) => user_cli::run(request).await,
             Command::BindServiceIdentity(binding) => bind_service_identity(binding).await,
             Command::NodeImageReader(request) => node_image_reader(request).await,
             Command::NodeImageStatus(request) => node_image_cli::run(request).await,

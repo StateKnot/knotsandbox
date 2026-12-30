@@ -79,7 +79,7 @@ BASE_FEATURES = {
     "output_identity": "输出读取后重查身份与有效期",
     "action_scope": "OAuth 动作范围对变更、流与委托的限制",
     "bootstrap_prerequisite": "真实数据库 RLS 与事务租户上下文初始化前置",
-    "bootstrap": "初始管理员与重复初始化保护",
+    "bootstrap": "初始管理员、租户用户登记与重复初始化保护",
     "grants": "授权创建、版本控制、终端授权 SDK 与实时撤回",
     "capabilities": "实际已实现能力与项目额度查询",
     "executions": "命令执行接受、幂等与状态机",

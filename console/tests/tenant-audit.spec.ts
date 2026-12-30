@@ -63,6 +63,10 @@ test("tenant account audit works without a project, pages with the same limit an
       });
     }
   });
+  await expect(
+    page.getByText("sandbox-admin register-user", { exact: true }),
+  ).toBeVisible();
+  await expect(page.getByText("principal_id", { exact: true })).toBeVisible();
   const audit = page.getByRole("region", { name: "租户账户审计", exact: true });
   await expect(
     audit.getByRole("button", { name: "读取租户账户审计" }),

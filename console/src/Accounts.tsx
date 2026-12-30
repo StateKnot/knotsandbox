@@ -314,6 +314,12 @@ export function Accounts({
         主体，不创建凭据或自动授予项目权限。启用状态只影响本租户；全局身份目录状态另列。项目授权仍由服务端逐次校验当前权限和到期上限。
       </p>
       <p className="fine">
+        人员账户由安装管理员核对身份后使用{" "}
+        <code>sandbox-admin register-user</code>
+        登记。登记不会授予项目权限。选择项目后，使用登记回执中的
+        <code>principal_id</code> 授权。
+      </p>
+      <p className="fine">
         未核对请求的原参数（包含名称、签发方和主体标识）保存在当前浏览器同源请求记录中；请勿填写令牌、密钥或客户端密码。
       </p>
       <Failure error={error} />
@@ -711,7 +717,8 @@ export function Accounts({
                 autoComplete="off"
               />
               <small id="account-principal-help">
-                须已登记在本租户，可使用上方机器身份的主体 UUID。
+                填写本租户人员登记回执或机器身份中的主体
+                UUID。请勿填写邮箱、登录名或登记编号。
               </small>
             </label>
             <label className="field">
