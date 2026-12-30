@@ -931,11 +931,13 @@ fn parallel_claim_and_lost_lease_cannot_borrow_a_new_workers_fence() -> anyhow::
 fn missed_cron_records_one_skipped_span_and_advances_to_future_db_time() -> anyhow::Result<()> {
     automation_test_runtime().block_on(async {
     let _serial = test_support_db::serial().await;
+    for trigger in [
+        AutomationTrigger::CronUtc { expression: "0 * * * * * *".into() },
+        AutomationTrigger::CronLocal { expression: "0 * * * * * *".into(), time_zone: "America/New_York".into() },
+    ] {
     let r = Ready::new().await?;
     let mut request = r.request();
-    request.trigger = AutomationTrigger::CronUtc {
-        expression: "0 * * * * * *".into(),
-    };
+    request.trigger = trigger;
     request.run_budget = 10;
     request.grace_seconds = 1;
     let receipt = r.create(&request).await?;
@@ -962,6 +964,7 @@ fn missed_cron_records_one_skipped_span_and_advances_to_future_db_time() -> anyh
     ensure!(future);
     let (status,span):(String,bool)=sqlx::query_as("SELECT status,skipped_through>=scheduled_for+interval '5 hours' FROM automation_runs WHERE tenant_id=$1 AND automation_id=$2").bind(r.f.actor.tenant_id).bind(a.id).fetch_one(&mut *tx).await?;
     ensure!(status == "SKIPPED" && span);
+    }
     Ok(())
     })
 }

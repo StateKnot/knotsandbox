@@ -98,10 +98,10 @@ fn signed_microservice_http_receipts_history_and_control_actions_use_real_databa
         let caps:Value=caps.json().await?;
         ensure!(caps["api_features"]["scheduled_tasks"]==true && caps["api_features"]["event_automation"]==true);
         ensure!(caps["api_features"]["automation_notifications"]==true);
-        ensure!(caps["api_features"]["backup_restore"]==false && caps["runtime_certification"]=="NOT_ASSERTED");
-        ensure!(caps["automation"]["schema_version"]==1);
+        ensure!(caps["api_features"]["cold_backups"]==true && caps["api_features"]["backup_restore"]==false && caps["runtime_certification"]=="NOT_ASSERTED");
+        ensure!(caps["automation"]["schema_version"]==2);
         ensure!(caps["automation"]["supported_actions"]==json!(["START","STOP","RESTART","DELETE","RENEW","EXECUTE","BACKUP"]));
-        ensure!(caps["automation"]["supported_triggers"]==json!(["ONCE","CRON_UTC","EVENT"]));
+        ensure!(caps["automation"]["supported_triggers"]==json!(["ONCE","CRON_UTC","CRON_LOCAL","EVENT"]));
         ensure!(caps["automation"]["clock"]=="POSTGRESQL" && caps["automation"]["time_zone"]=="UTC");
         ensure!(caps["automation"]["cron"]==json!({"field_count":7,"seconds_field":"0","year_field":"*","day_of_month_and_week":"INTERSECTION"}));
         ensure!(caps["automation"]["limits"]["run_budget"]==json!({"minimum":1,"maximum":10000}));
@@ -137,7 +137,7 @@ fn signed_microservice_http_receipts_history_and_control_actions_use_real_databa
             .body(axum::body::Body::empty())?).await?;
         ensure!(closed_response.status()==StatusCode::NOT_FOUND);
         let mut request=r.request();request.trigger=AutomationTrigger::Once{at:Utc::now()+Duration::seconds(2)};
-        let body=json!(request);
+        let mut body=json!(request);
         let endpoint=format!("{origin}/v1/instances/{}/automations",r.instance.id);
         let post=|url:&str,key:&str,etag:Option<&str>,body:&Value| {
             let mut req=client.post(url).bearer_auth(&token).header("x-tenant-id",r.f.actor.tenant_id.to_string()).header("idempotency-key",key).json(body);
@@ -164,6 +164,24 @@ fn signed_microservice_http_receipts_history_and_control_actions_use_real_databa
             let mut invalid=body.clone(); invalid[field]=value;
             ensure!(post(&endpoint,&Uuid::new_v4().to_string(),Some("\"1\""),&invalid).send().await?.status()==StatusCode::BAD_REQUEST,"advertised {field} boundary must be enforced");
         }
+        let mut zoned=body.clone();
+        zoned["trigger"]=json!({"kind":"CRON_LOCAL","time_zone":"Bad/Zone","expression":"0 * * * * * *"});
+        ensure!(post(&endpoint,"http-invalid-zone",Some("\"1\""),&zoned).send().await?.status()==StatusCode::BAD_REQUEST);
+        zoned["trigger"]["time_zone"]=json!("Asia/Shanghai");
+        let local=post(&endpoint,"http-local",Some("\"1\""),&zoned).send().await?;
+        ensure!(local.status()==StatusCode::CREATED,"zoned automation creation returned {}", local.status());
+        let local:AutomationReceipt=local.json().await?;
+        ensure!(local.resource.trigger_kind=="CRON_LOCAL"&&local.resource.cron_expression.as_deref()==Some("TZ=Asia/Shanghai 0 * * * * * *")&&local.resource.next_due_at.is_some());
+        let mut tx=r.f.owner_transaction().await?;
+        // Advance by one at a time so that the immutable-policy trigger
+        // permits both transitions and the table budget constraint is tested.
+        sqlx::query("UPDATE automations SET emitted_runs=1 WHERE tenant_id=$1 AND id=$2")
+            .bind(r.f.actor.tenant_id).bind(local.resource.id).execute(&mut *tx).await?;
+        let invalid_budget=sqlx::query("UPDATE automations SET emitted_runs=run_budget+1 WHERE tenant_id=$1 AND id=$2")
+            .bind(r.f.actor.tenant_id).bind(local.resource.id).execute(&mut *tx).await.unwrap_err();
+        ensure!(invalid_budget.as_database_error().and_then(|e|e.constraint())==Some("automations_check"),"local schedule migration must preserve the original run budget check");
+        tx.rollback().await?;
+        ensure!(post(&format!("{origin}/v1/automations/{}/actions/revoke",local.resource.id),"http-local-revoke",Some("\"1\""),&json!({})).send().await?.status()==StatusCode::OK);
         let mut bounded=body.clone();
         bounded["name"]=json!("x".repeat(128));
         bounded["run_budget"]=json!(10000);
@@ -179,6 +197,7 @@ fn signed_microservice_http_receipts_history_and_control_actions_use_real_databa
         ensure!(post(&endpoint,"missing-ifmatch",None,&body).send().await?.status()==StatusCode::PRECONDITION_REQUIRED);
         ensure!(post(&endpoint,"weak-ifmatch",Some("W/\"1\""),&body).send().await?.status()==StatusCode::BAD_REQUEST);
         ensure!(post(&endpoint,"stale-ifmatch",Some("\"999\""),&body).send().await?.status()==StatusCode::PRECONDITION_FAILED);
+        body["trigger"]["at"]=json!(Utc::now()+Duration::seconds(2));
         let created=post(&endpoint,"http-create",Some("\"1\""),&body).send().await?;
         ensure!(created.status()==StatusCode::CREATED);ensure!(created.headers()["etag"]=="\"1\"");
         ensure!(created.headers()["cache-control"]=="no-store" && created.headers().get("x-request-id").is_some());

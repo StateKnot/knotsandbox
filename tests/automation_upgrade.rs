@@ -382,7 +382,7 @@ async fn snapshot(owner: &PgPool, scopes: &[Scope]) -> anyhow::Result<Snapshot> 
     facts.insert("platform_configuration".to_owned(), config);
     // Exclude only additive 0042/0045/0046/0047/0049/0050/0052/0053 relations. Every historical relation's
     // RLS flags and complete policy rows remain in the exact comparison.
-    let rls: Value = sqlx::query_scalar("SELECT coalesce(jsonb_agg(to_jsonb(r) ORDER BY r.relname),'[]'::jsonb) FROM (SELECT c.relname,c.relrowsecurity,c.relforcerowsecurity,(SELECT jsonb_agg(to_jsonb(p) ORDER BY p.polname) FROM pg_policy p WHERE p.polrelid=c.oid) AS policies FROM pg_class c WHERE c.relnamespace='public'::regnamespace AND c.relkind IN('r','p') AND c.relname NOT IN('automation_notifications','launch_resource_contracts','quota_resource_receipts','launch_quota_bindings','quota_resource_legacy_baseline','launch_pod_resource_observations','launch_registration_legacy_baseline','node_image_reader_grants','node_image_reader_audit','operation_dispatch_scan_positions','instance_idle_policies','project_idle_defaults','instance_idle_origins','workspace_delete_delegations','workspace_retention_dispatch','terminal_sessions','instance_port_approvals')) r").fetch_one(owner).await?;
+    let rls: Value = sqlx::query_scalar("SELECT coalesce(jsonb_agg(to_jsonb(r) ORDER BY r.relname),'[]'::jsonb) FROM (SELECT c.relname,c.relrowsecurity,c.relforcerowsecurity,(SELECT jsonb_agg(to_jsonb(p) ORDER BY p.polname) FROM pg_policy p WHERE p.polrelid=c.oid) AS policies FROM pg_class c WHERE c.relnamespace='public'::regnamespace AND c.relkind IN('r','p') AND c.relname NOT IN('automation_notifications','launch_resource_contracts','quota_resource_receipts','launch_quota_bindings','quota_resource_legacy_baseline','launch_pod_resource_observations','launch_registration_legacy_baseline','node_image_reader_grants','node_image_reader_audit','operation_dispatch_scan_positions','instance_idle_policies','project_idle_defaults','instance_idle_origins','workspace_delete_delegations','workspace_retention_dispatch','terminal_sessions','instance_port_approvals','instance_tags')) r").fetch_one(owner).await?;
     facts.insert("existing_rls_policies".to_owned(), rls);
     // A trigger name alone is not its identity: append_only already protects
     // older tables. Match each new 0045/0046/0047 trigger by its exact relation and name.
@@ -568,7 +568,7 @@ async fn assert_idle_policy_upgrade(owner: &PgPool, installed: bool) -> anyhow::
     // Check the additive objects separately. The existing timer function and
     // trigger remain in the historical security comparison.
     let isolated: bool=sqlx::query_scalar(r#"
-        SELECT count(*)=3 AND bool_and(
+        SELECT count(*)=4 AND bool_and(
           c.relowner=current_user::regrole AND c.relrowsecurity AND c.relforcerowsecurity
           AND (SELECT count(*) FROM pg_policy WHERE polrelid=c.oid)=
             CASE WHEN c.relname='instance_idle_policies' THEN 2 ELSE 1 END
@@ -588,7 +588,7 @@ async fn assert_idle_policy_upgrade(owner: &PgPool, installed: bool) -> anyhow::
             AND (has_table_privilege(r.oid,c.oid,'DELETE,TRUNCATE,TRIGGER,REFERENCES')
               OR has_column_privilege(r.oid,c.oid,a.attnum,'INSERT')<>($1 AND r.rolname='sandbox_app')
               OR has_column_privilege(r.oid,c.oid,a.attnum,'UPDATE')<>($1 AND r.rolname='sandbox_app' AND (
-                c.relname='instance_idle_policies' OR (c.relname='project_idle_defaults' AND a.attname IN ('version','timeout_seconds'))))
+                c.relname='instance_idle_policies' OR (c.relname='instance_tags' AND a.attname IN ('version','tags')) OR (c.relname='project_idle_defaults' AND a.attname IN ('version','timeout_seconds'))))
               OR has_column_privilege(r.oid,c.oid,a.attnum,'SELECT')<>($1 AND
                 (r.rolname='sandbox_app' OR (r.rolname='sandbox_worker' AND
                   (c.relname='instance_idle_origins' OR (c.relname='instance_idle_policies' AND a.attname IN
@@ -596,7 +596,7 @@ async fn assert_idle_policy_upgrade(owner: &PgPool, installed: bool) -> anyhow::
                      'enabled_at','delegation_expires_at','protected_until','project_default_version')))))))
           ))
         FROM pg_class c WHERE c.oid IN ('public.instance_idle_policies'::regclass,
-            'public.project_idle_defaults'::regclass,'public.instance_idle_origins'::regclass)
+            'public.project_idle_defaults'::regclass,'public.instance_idle_origins'::regclass,'public.instance_tags'::regclass)
     "#).bind(installed).fetch_one(owner).await?;
     ensure!(
         isolated,

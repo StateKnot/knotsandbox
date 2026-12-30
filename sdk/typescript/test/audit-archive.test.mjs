@@ -115,3 +115,46 @@ test('racing deliveries of the same page commit only one receipt', async t => {
   } finally { db.close(); }
   assert.equal((await run(items.slice(100))).added, 101);
 });
+
+test('scheduled archive compensates late commits and verifies a vault with no local ledger', async t => {
+  const { advanceSchedule, verifyWindow } = await import('../examples/audit-schedule.mjs');
+  const state = fixture(t).job.directory;
+  const vault = fixture(t).job.directory;
+  const request = { directory: state, vault, scope: 'tenant', scheduleId: randomUUID(),
+    start: '2026-10-11T00:00:00.000Z', retentionDays: 90, maxLagSeconds: 3600 };
+  const calls = [];
+  const token = 'x.' + Buffer.from(JSON.stringify({iss:'issuer', sub:'ops', client_id:'audit'})).toString('base64url') + '.y';
+  const transport = { tenantId, baseUrl:'https://control.example.test', tokenProvider:{async getToken(){return token;}},
+    async fetch(req){
+      const q=new URL(req.url).searchParams;
+      calls.push([q.get('from'),q.get('until')]);
+      const page = calls.length===1 ? items.slice(0,1) : items.slice(0,2);
+      const body=JSON.stringify({format:'knotsandbox.audit.v1',tenant_id:tenantId,project_id:null,from:q.get('from'),from_id:null,
+        until:q.get('until'),record_count:page.length,items:page,next:null});
+      return new Response(body,{headers:{'content-type':'application/json','content-digest':'sha-256=:'+createHash('sha256').update(body).digest('base64')+':'}});
+    }};
+  const now=Date.parse('2026-10-11T02:30:00Z');
+  await assert.rejects(advanceSchedule({...transport,async fetch(){return new Response('down',{status:503});}},request,now));
+  const first=await advanceSchedule(transport,request,now);
+  assert.equal(first.alarm,true);
+  assert.equal(first.phase,'BEHIND');
+  assert.equal(first.lagSeconds,3600);
+  assert.equal(first.added,1);
+  assert.equal(first.retainUntil,'2027-01-09T02:30:00.000Z');
+  const next=await advanceSchedule(transport,request,now);
+  assert.deepEqual(calls,[[request.start,'2026-10-11T01:00:00.000Z'],[request.start,'2026-10-11T02:00:00.000Z']]);
+  assert.equal(next.phase,'CURRENT');
+  assert.equal(next.alarm,false);
+  assert.equal(next.added,1);
+  assert.equal((await advanceSchedule(transport,request,now)).lagSeconds,0);
+  assert.equal(calls.length,2);
+  await assert.rejects(advanceSchedule(transport,{...request,retentionDays:1},now),/JOB_CONFLICT/);
+  rmSync(state,{recursive:true});
+  const recovered=await verifyWindow(vault,next.manifest);
+  assert.equal(recovered.previous,first.manifest);
+  assert.equal(recovered.records,2);
+  const { chmodSync,writeFileSync }=await import('node:fs');
+  chmodSync(join(vault,recovered.pages[0]+".json"),0o600);
+  writeFileSync(join(vault,recovered.pages[0]+'.json'),'{}');
+  await assert.rejects(verifyWindow(vault,next.manifest),/ARCHIVE_CORRUPT/);
+});

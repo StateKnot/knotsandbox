@@ -446,9 +446,9 @@ impl AutomationController {
                 let cron = a
                     .cron_expression
                     .as_deref()
-                    .map(rules::UtcCron::parse)
+                    .map(|value| rules::UtcCron::stored(&a.trigger_kind, value))
                     .transpose()
-                    .map_err(|_| stored_error("Stored UTC cron is invalid"))?;
+                    .map_err(|_| stored_error("Stored recurrence is invalid"))?;
                 match rules::decide_due(
                     cron.as_ref(),
                     due,

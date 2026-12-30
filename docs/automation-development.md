@@ -15,10 +15,9 @@ API capability flags describe enabled routes, not a running worker or runtime
 certification. No draft SQL or fabricated migration ledger is accepted.
 
 Normal `GET /v1/capabilities` also returns the versioned, nullable `automation`
-contract. When enabled, version 1 publishes all seven actions/three triggers,
-UTC cron and missed-run semantics, finite creation limits and UNKNOWN handling.
-The API validator and contract share `src/automation_contract.rs`; no migration,
-extra authority or new scheduler is introduced. Disabled routes return `null`.
+contract. When enabled, version 2 publishes seven actions and four triggers,
+explicit time zones and missed-run semantics, finite creation limits and UNKNOWN handling.
+The API validator and contract share `src/automation_contract.rs`. Install migration 0059 before enabling the new scheduler. Disabled routes return `null`.
 The console requires a recognized contract for creation/resume and uses its
 limits in the form. Missing/malformed/unknown-version contracts clear only
 unsubmitted drafts, while reads, pause/revoke and original-key reconciliation
@@ -156,6 +155,15 @@ Second must be `0`, year `*`; the time zone is UTC. Day-of-month and day-of-week
 use the parser's intersection semantics. Local system timezone and DST are never
 inferred. See the [official parser documentation](https://docs.rs/cron/0.17.0/cron/struct.Schedule.html).
 
+CRON_LOCAL accepts the same expression with a separate `time_zone` value
+such as `Asia/Shanghai`, `America/New_York` or `UTC`. Rules use the pinned
+chrono-tz data. Skip nonexistent local times and schedule an ambiguous
+minute only at its earlier instant. Reopening inside the repeated hour
+cannot enqueue its second copy. A read returns `TZ=Area/Location` followed by
+the canonical expression. Upgrade every API and scheduler replica before
+accepting these rules. Disable creation during rollback and retain a compatible
+worker until existing local rules are revoked or exhausted.
+
 PostgreSQL clock time owns due times, grace and deadlines. A scheduler processes
 one occurrence per declaration and moves the next due time into the future. It
 does not replay each interval missed during downtime; within grace it accepts at
@@ -173,7 +181,7 @@ known to originate from automation runs/operations do not retrigger rules. An
 explicit 60–86,400 second `minimum_interval_seconds` EVENT cooldown, finite run
 budget and delegation lifetime bound indirect feedback. Rate-limited matching
 events become SKIPPED runs and consume budget; they are not buffered for dispatch
-after cooldown. ONCE and CRON_UTC also require this field within its fixed range,
+after cooldown. ONCE, CRON_LOCAL and CRON_UTC also require this field within its fixed range,
 but cron frequency is determined by the expression, not by this cooldown.
 Guest-controlled telemetry is not an event
 trust source. Stream epoch is immutable in a rule: a stream reset fences old

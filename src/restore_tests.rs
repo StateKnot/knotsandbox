@@ -897,6 +897,8 @@ async fn run_restored_workspace(
         &prepared,
         &p.f.base,
         &objects,
+        &p.f.backup,
+        &claim,
     ))
     .await?;
     let control_http = if controls {
@@ -951,6 +953,7 @@ async fn run_restored_workspace(
     if let Some(http) = &control_http {
         Box::pin(http.job_status(true)).await?;
     }
+    node_http.heartbeat().await?;
     admission::consume(admission_service, &prepared, job_uid, &pod_name, &objects).await?;
     // The existing once-only Pod review just succeeded. Only now does this
     // storage stand-in construct/store its child with the actual recorded owner.

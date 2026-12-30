@@ -104,6 +104,7 @@ async fn capabilities_report_only_implemented_contract_and_live_project_limits_a
     ] {
         assert_eq!(caps["api_features"][name], false);
     }
+    assert_eq!(caps["api_features"]["cold_backups"], true);
     assert_eq!(caps["api_features"]["execution_acceptance"], true);
     assert_eq!(caps["api_features"]["instance_security"], true);
     assert_eq!(caps["api_features"]["control_plane_diagnoses"], true);

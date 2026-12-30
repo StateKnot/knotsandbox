@@ -28,6 +28,7 @@ mod idle_policy;
 pub mod image_artifact;
 pub mod instance_details;
 pub mod instance_security;
+pub mod instance_tags;
 mod launch_resource_observation_schema;
 #[cfg(test)]
 mod launch_resource_observation_tests;

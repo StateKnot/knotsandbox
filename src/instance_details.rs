@@ -16,6 +16,8 @@ pub const OBSERVATION_RECENT_SECONDS: i64 = 60;
 #[derive(Debug, Serialize, Deserialize)]
 pub struct InstanceDetails {
     pub instance: Instance,
+    pub tag_set: crate::instance_tags::TagSet,
+    pub maintenance_impact: String,
     pub as_of: DateTime<Utc>,
     pub workspace: WorkspaceDetails,
     pub template: TemplateDetails,
@@ -166,7 +168,7 @@ impl Database {
             .bind(actor.tenant_id).bind(instance.template_version_id).fetch_one(&mut *tx).await?;
         let security_policy=sqlx::query_as::<_,SecurityPolicyDetails>("SELECT id,name,version,status FROM security_policy_versions WHERE tenant_id=$1 AND id=$2")
             .bind(actor.tenant_id).bind(instance.security_policy_version_id).fetch_one(&mut *tx).await?;
-        let evidence=sqlx::query("SELECT i.ready_observed_at,i.ready_generation,COALESCE(i.ready_generation=i.runtime_generation AND i.ready_launch_id=i.launch_id AND i.ready_pod_uid=i.pod_uid AND i.ready_cluster_epoch=i.cluster_epoch AND i.ready_observed_at>=i.compute_lease_started_at AND i.ready_observed_at<=$3,false) AS matches_launch,i.cluster_epoch=c.cluster_epoch AS matches_epoch,i.activity_kind,i.activity_id FROM instances i CROSS JOIN platform_configuration c WHERE i.tenant_id=$1 AND i.id=$2 AND c.singleton")
+        let evidence=sqlx::query("SELECT i.ready_observed_at,i.ready_generation,COALESCE(i.ready_generation=i.runtime_generation AND i.ready_launch_id=i.launch_id AND i.ready_pod_uid=i.pod_uid AND i.ready_cluster_epoch=i.cluster_epoch AND i.ready_observed_at>=i.compute_lease_started_at AND i.ready_observed_at<=$3,false) AS matches_launch,i.cluster_epoch=c.cluster_epoch AS matches_epoch,c.safe_mode,i.activity_kind,i.activity_id FROM instances i CROSS JOIN platform_configuration c WHERE i.tenant_id=$1 AND i.id=$2 AND c.singleton")
             .bind(actor.tenant_id).bind(id).bind(as_of).fetch_one(&mut *tx).await?;
         let matches_current_launch: bool = evidence.try_get("matches_launch")?;
         let matches_current_cluster_epoch: bool = evidence.try_get("matches_epoch")?;
@@ -230,7 +232,17 @@ impl Database {
                 .num_seconds()
                 .max(0),
         };
+        let tag_set = crate::instance_tags::read(&mut tx, actor.tenant_id, id).await?;
         let result = InstanceDetails {
+            tag_set,
+            maintenance_impact: if !matches_current_cluster_epoch {
+                "HISTORICAL_CLUSTER_EPOCH"
+            } else if evidence.try_get::<bool, _>("safe_mode")? {
+                "PLATFORM_SAFE_MODE"
+            } else {
+                "NONE_RECORDED"
+            }
+            .into(),
             instance,
             as_of,
             workspace,
@@ -246,6 +258,36 @@ impl Database {
             active_execution,
         };
         tx.commit().await?;
+        // The repeatable-read snapshot cannot observe withdrawals during reads.
+        let mut fresh = self.begin(actor.tenant_id).await?;
+        Self::authorize_resource(
+            &mut fresh,
+            actor,
+            result.instance.project_id,
+            "instances:read",
+        )
+        .await?;
+        let mut result = result;
+        if !matches!(result.active_execution.state, ExecutionViewState::Redacted) {
+            match Self::authorize(
+                &mut fresh,
+                actor,
+                result.instance.project_id,
+                "executions:read",
+            )
+            .await
+            {
+                Ok(()) => {}
+                Err(err) if err.status == StatusCode::FORBIDDEN => {
+                    result.active_execution = ActiveExecutionView {
+                        state: ExecutionViewState::Redacted,
+                        resource: None,
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        fresh.commit().await?;
         Ok(result)
     }
 }

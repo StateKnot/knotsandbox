@@ -2,6 +2,10 @@ import { useEffect, useState } from "react";
 import { ApiFailure, UUID, unwrap } from "./api.ts";
 import type { Schema } from "./api.ts";
 import type { Context } from "./App.tsx";
+import {
+  allocatedIntervals,
+  estimateInterval,
+} from "../../sdk/typescript/src/resource-profile.ts";
 import { validatePodResourceEvidence } from "../../sdk/typescript/src/resource-observation.ts";
 
 type Accounting = Schema["ResourceAccounting"];
@@ -400,6 +404,7 @@ export function ResourceAccounting({
               HISTORY_START_NOT_CAPTURED。没有捕获历史合同，不能用当前规格补造。
             </p>
           )}
+          <CostPreview data={data} project={project} />
           <p className="fine">
             账本分页截止时间 {data.receipts.cutoff}；当前页{" "}
             {data.receipts.items.length} 条。
@@ -460,6 +465,86 @@ export function ResourceAccounting({
           {data.receipts.items.length === 0 && (
             <p>当前页没有已捕获的配额状态记录；不代表资源用量为零。</p>
           )}
+        </>
+      )}
+    </section>
+  );
+}
+
+const rates = {
+  CPU_MILLIS: ["CPU", "核时"],
+  MEMORY_MIB: ["内存", "GiB 时"],
+  WORKSPACE_GIB: ["工作区", "GiB 时"],
+  BACKUP_GIB: ["备份", "GiB 时"],
+} as const;
+
+function CostPreview({ data, project }: { data: Accounting; project: string }) {
+  const [prices, setPrices] = useState<
+    Partial<Record<keyof typeof rates, string>>
+  >({});
+  const rows = allocatedIntervals(project, data.receipts.items);
+  return (
+    <section aria-label="已释放资源费用预览">
+      <h4>已释放资源费用预览</h4>
+      <p className="fine muted">
+        仅展示当前页中能配对的项目配额，从分配计至释放。跨页、仍在使用及历史不全的预约不计入。单价仅用于本地估算，结果不含折扣、税费及其他云成本。
+      </p>
+      {!rows.length ? (
+        <p>缺少完整的分配与释放记录，费用未知。可增加每页条数或筛选启动。</p>
+      ) : (
+        <>
+          <div className="row">
+            {[...new Set(rows.map((row) => row.dimension))].map((key) => (
+              <label key={key} className="field">
+                <span>
+                  {rates[key][0]}单价（元 / {rates[key][1]}）
+                </span>
+                <input
+                  inputMode="decimal"
+                  placeholder="最多 6 位小数"
+                  value={prices[key] ?? ""}
+                  onChange={(event) =>
+                    setPrices({ ...prices, [key]: event.target.value })
+                  }
+                />
+              </label>
+            ))}
+          </div>
+          <div className="table-wrap">
+            <table>
+              <caption>项目配额占用时长与费用估算</caption>
+              <thead>
+                <tr>
+                  <th>资源</th>
+                  <th>分配至释放</th>
+                  <th>用量</th>
+                  <th>预估费用（元）</th>
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((row) => {
+                  const rate = prices[row.dimension] ?? "";
+                  return (
+                    <tr key={row.reservationId}>
+                      <td>{rates[row.dimension][0]}</td>
+                      <td>
+                        {row.start} 至 {row.end}
+                      </td>
+                      <td>
+                        {row.hours} {rates[row.dimension][1]}
+                      </td>
+                      <td>
+                        {estimateInterval(row, rate) ??
+                          (rate
+                            ? "请填写非负单价，最多 6 位小数"
+                            : "未填写单价")}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
         </>
       )}
     </section>

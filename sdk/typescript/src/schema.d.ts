@@ -113,7 +113,7 @@ export interface paths {
          * List instances in an authorized project
          * @description Requires instances:read. Ascending UUID keyset pagination uses after
          *     and next_after. This is not a creation-time ordering or a snapshot of
-         *     concurrent changes. Keep tenant, project and q unchanged while paginating.
+         *     concurrent changes. Keep tenant, project, tag and q unchanged while paginating.
          */
         get: operations["listInstances"];
         put?: never;
@@ -226,6 +226,35 @@ export interface paths {
          *     An identical replay within seven days returns the original result.
          */
         put: operations["changeProjectIdlePolicy"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/instances/{id}/tags": {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Tenant selection UUID; the verified principal must have current product grants. */
+                "X-Tenant-ID": components["parameters"]["TenantId"];
+            };
+            path: {
+                id: components["parameters"]["ResourceId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Replace this instance's search tags without touching the VM
+         * @description Requires instances:read and instances:tag on the project. Use the quoted
+         *     tag_set.version from details as If-Match. This version is independent
+         *     of the lifecycle ETag. Send an empty list to clear. Do not put secrets
+         *     or personal data in tags. Reuse the original body, version and key to
+         *     recover a lost receipt within seven days. Reread details after replay.
+         */
+        put: operations["replaceInstanceTags"];
         post?: never;
         delete?: never;
         options?: never;
@@ -1036,7 +1065,7 @@ export interface paths {
         };
         /**
          * Read implemented API capabilities and configured project limits
-         * @description Requires capabilities:read and a live enabled tenant, principal, project and grant. Unknown/inaccessible project returns 404. Features describe the implemented public API, not the caller's authorization for each mutation. Runtime isolation certification, current capacity, available quota, template approval and health are not asserted. Execution acceptance does not prove remote execution. Unsupported file transfer, sessions, output delivery, monitoring, full health diagnostics and backup capabilities remain false. The required automation key is null when checked automation API routes are disabled; otherwise it describes their versioned actions, UTC trigger semantics and static acceptance limits. It does not grant business permissions, report remaining policy quota or assert independent worker availability. Delegation authority can impose a shorter lifetime than the advertised maximum. control_plane_diagnoses advertises durable read-only report creation and reads; it does not grant diagnoses:create, diagnoses:read or instances:read, or assert guest health, repair or runtime certification. The TTL maximum is the smaller of deployment and project limits; if the configured default exceeds it, submit an explicit allowed TTL.
+         * @description Requires capabilities:read and a live enabled tenant, principal, project and grant. Unknown/inaccessible project returns 404. Features describe the implemented public API, not the caller's authorization for each mutation. Runtime isolation certification, current capacity, available quota, template approval and health are not asserted. Execution acceptance does not prove remote execution. Unsupported file transfer, sessions, output delivery, monitoring, full health diagnostics and public restore remain false. The required automation key is null when checked automation API routes are disabled; otherwise it describes their versioned actions, UTC and explicitly zoned trigger semantics and static acceptance limits. It does not grant business permissions, report remaining policy quota or assert independent worker availability. Delegation authority can impose a shorter lifetime than the advertised maximum. control_plane_diagnoses advertises durable read-only report creation and reads; it does not grant diagnoses:create, diagnoses:read or instances:read, or assert guest health, repair or runtime certification. The TTL maximum is the smaller of deployment and project limits; if the configured default exceeds it, submit an explicit allowed TTL.
          */
         get: operations["getCapabilities"];
         put?: never;
@@ -2554,6 +2583,12 @@ export interface components {
             event_automation: boolean;
             /** @description Checked automation routes and formal migration 0042 expose a durable project inbox for historical FAILED and OUTCOME_UNKNOWN run facts. Does not assert current run resolution, caller permission, worker health or external notification delivery. */
             automation_notifications: boolean;
+            /**
+             * @description Cold backup submission and lookup routes are installed. Access requires live grants. No claim about worker health, configured storage, export success or verified restore.
+             * @constant
+             */
+            cold_backups: true;
+            /** @description Combined backup and public restore availability. Cold backup routes are disclosed separately. */
             backup_restore: boolean;
             /**
              * @description Scoped security evidence read API, not runtime isolation certification.
@@ -2601,7 +2636,7 @@ export interface components {
             /** @constant */
             active_execution_slots_per_instance: 1;
         };
-        /** @description Seven UTC cron fields with literal second 0 and year *. Day-of-month and day-of-week both constrain matching; there is no timezone or DST conversion. */
+        /** @description Seven cron fields with literal second 0 and year *. Day-of-month and day-of-week both constrain matching; there is no timezone or DST conversion. */
         AutomationCronContract: {
             /** @constant */
             field_count: 7;
@@ -2620,7 +2655,7 @@ export interface components {
                 /** @constant */
                 maximum: 10000;
             };
-            /** @description Required range for the EVENT cooldown only. ONCE and CRON_UTC also validate the supplied value against this range, but it does not restrict cron expression frequency or space scheduled occurrences. */
+            /** @description Required range for the EVENT cooldown only. ONCE and both cron triggers also validate the supplied value against this range, but it does not restrict cron expression frequency or space scheduled occurrences. */
             minimum_interval_seconds: {
                 /** @constant */
                 minimum: 60;
@@ -2654,10 +2689,10 @@ export interface components {
         /** @description Versioned contract of checked, enabled automation API routes. It does not assert caller permissions, available quota, worker health, delivery completion or cloud runtime certification. Live authority is rechecked for each occurrence. Capability discovery itself submits no automation. */
         AutomationCapability: {
             /** @constant */
-            schema_version: 1;
+            schema_version: 2;
             /** @description Exact implemented action set. Discovery does not authorize the caller to submit any action. DELETE removes compute and preserves workspace data. */
             supported_actions: ("START" | "STOP" | "RESTART" | "DELETE" | "RENEW" | "EXECUTE" | "BACKUP")[];
-            supported_triggers: ("ONCE" | "CRON_UTC" | "EVENT")[];
+            supported_triggers: ("ONCE" | "CRON_UTC" | "CRON_LOCAL" | "EVENT")[];
             /** @constant */
             clock: "POSTGRESQL";
             /** @constant */
@@ -3156,7 +3191,30 @@ export interface components {
             contract: components["schemas"]["LaunchResourceContract"] | null;
             receipts: components["schemas"]["QuotaResourceReceiptPage"];
         };
+        InstanceTag: string;
+        InstanceTags: components["schemas"]["InstanceTag"][];
+        ReplaceInstanceTags: {
+            tags: components["schemas"]["InstanceTags"];
+        };
+        InstanceTagSet: {
+            version: string;
+            tags: components["schemas"]["InstanceTags"];
+        };
+        InstanceTagReceipt: {
+            /** Format: uuid */
+            tenant_id: string;
+            /** Format: uuid */
+            project_id: string;
+            /** Format: uuid */
+            instance_id: string;
+            tag_set: components["schemas"]["InstanceTagSet"];
+            /** Format: date-time */
+            idempotency_expires_at: string;
+        };
         InstanceDetails: {
+            tag_set: components["schemas"]["InstanceTagSet"];
+            /** @enum {string} */
+            maintenance_impact: "NONE_RECORDED" | "HISTORICAL_CLUSTER_EPOCH" | "PLATFORM_SAFE_MODE";
             instance: components["schemas"]["Instance"];
             /** Format: date-time */
             as_of: string;
@@ -3252,7 +3310,7 @@ export interface components {
              * @description sessions:create delegates only the project permission to request an interactive terminal. Actual use also requires instances:hard_stop and an available terminal_sessions capability. Disconnect or revocation during an active session can stop the entire instance.
              * @enum {string}
              */
-            action: "instances:create" | "instances:read" | "instances:start" | "instances:stop" | "instances:restart" | "instances:renew" | "instances:delete" | "instances:hard_stop" | "workspaces:read" | "workspaces:manage_retention" | "workspaces:delete" | "operations:read" | "events:read" | "audit:read" | "capabilities:read" | "executions:create" | "executions:read" | "executions:cancel" | "executions:output:read" | "sessions:create" | "files:read" | "files:write" | "automations:read" | "automations:write" | "diagnoses:create" | "diagnoses:read" | "backups:create" | "backups:read" | "grants:read" | "grants:write";
+            action: "instances:create" | "instances:read" | "instances:start" | "instances:stop" | "instances:restart" | "instances:renew" | "instances:tag" | "instances:delete" | "instances:hard_stop" | "workspaces:read" | "workspaces:manage_retention" | "workspaces:delete" | "operations:read" | "events:read" | "audit:read" | "capabilities:read" | "executions:create" | "executions:read" | "executions:cancel" | "executions:output:read" | "sessions:create" | "files:read" | "files:write" | "automations:read" | "automations:write" | "diagnoses:create" | "diagnoses:read" | "backups:create" | "backups:read" | "grants:read" | "grants:write";
             /**
              * Format: date-time
              * @description Required: null explicitly requests no expiry. Enabled grants cannot exceed either the current grants:write or delegated-action authority expiry; a bounded caller cannot request null.
@@ -3472,6 +3530,13 @@ export interface components {
             expression: string;
         } | {
             /** @enum {string} */
+            kind: "CRON_LOCAL";
+            /** @description Seven wall-clock fields. Missing times are skipped. Repeated minutes fire only at the earlier instant. */
+            expression: string;
+            /** @description Explicit IANA region, e.g. Asia/Shanghai. Server rules are authoritative. */
+            time_zone: string;
+        } | {
+            /** @enum {string} */
             kind: "EVENT";
             event_type: string;
             /** Format: uuid */
@@ -3488,7 +3553,7 @@ export interface components {
              */
             delegation_expires_at: string;
             run_budget: number;
-            /** @description Required EVENT cooldown in seconds. ONCE and CRON_UTC also validate this range, but the value does not restrict cron expression frequency or space scheduled occurrences. */
+            /** @description Required EVENT cooldown in seconds. ONCE and both cron triggers also validate this range, but the value does not restrict cron expression frequency or space scheduled occurrences. */
             minimum_interval_seconds: number;
             grace_seconds: number;
         };
@@ -3510,9 +3575,10 @@ export interface components {
             /** @enum {string} */
             action_kind: "START" | "STOP" | "RESTART" | "DELETE" | "RENEW" | "EXECUTE" | "BACKUP";
             /** @enum {string} */
-            trigger_kind: "ONCE" | "CRON_UTC" | "EVENT";
+            trigger_kind: "ONCE" | "CRON_UTC" | "CRON_LOCAL" | "EVENT";
             /** Format: date-time */
             scheduled_at: string | null;
+            /** @description Canonical seven fields. CRON_LOCAL includes a TZ=Area/Location prefix. */
             cron_expression: string | null;
             event_type: string | null;
             /** Format: uuid */
@@ -3525,7 +3591,7 @@ export interface components {
             version: number;
             run_budget: number;
             emitted_runs: number;
-            /** @description Persisted EVENT cooldown in seconds. The required value is range-validated for every trigger, but does not restrict CRON_UTC expression frequency or space ONCE/CRON_UTC scheduled occurrences. */
+            /** @description Persisted EVENT cooldown in seconds. The required value is range-validated for every trigger, but does not restrict CRON_UTC expression frequency or space ONCE or cron scheduled occurrences. */
             minimum_interval_seconds: number;
             grace_seconds: number;
             /** Format: date-time */
@@ -4072,6 +4138,8 @@ export interface operations {
                 project_id: string;
                 /** @description Literal substring of the instance name or a full lowercase hyphenated UUID. Filters before pagination. */
                 q?: string;
+                /** @description Exact project tag. Combined with q before pagination. */
+                tag?: components["schemas"]["InstanceTag"];
                 limit?: number;
                 /** @description Last instance UUID from the previous page's next_after. */
                 after?: string;
@@ -4381,6 +4449,56 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ProjectIdleDefault"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Problem"];
+            410: components["responses"]["Problem"];
+            412: components["responses"]["VersionMismatch"];
+            413: components["responses"]["Problem"];
+            415: components["responses"]["Problem"];
+            422: components["responses"]["Problem"];
+            428: components["responses"]["PreconditionRequired"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Problem"];
+        };
+    };
+    replaceInstanceTags: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Tenant selection UUID; the verified principal must have current product grants. */
+                "X-Tenant-ID": components["parameters"]["TenantId"];
+                /** @description Persist and reuse the same key and body after an ambiguous submission result. */
+                "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Exactly one strong quoted positive integer ETag from the latest read of the target resource. Weak tags, lists and * are rejected. Missing header returns 428; mismatched version returns 412. Replays with the original idempotency key use the original precondition. */
+                "If-Match": components["parameters"]["IfMatch"];
+            };
+            path: {
+                id: components["parameters"]["ResourceId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReplaceInstanceTags"];
+            };
+        };
+        responses: {
+            /** @description Transaction committed or original receipt replayed after authorization */
+            200: {
+                headers: {
+                    ETag: components["headers"]["InstanceETag"];
+                    "X-Request-ID": components["headers"]["RequestId"];
+                    "Cache-Control": components["headers"]["NoStore"];
+                    "X-Content-Type-Options": components["headers"]["NoSniff"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InstanceTagReceipt"];
                 };
             };
             400: components["responses"]["BadRequest"];

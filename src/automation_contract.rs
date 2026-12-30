@@ -28,7 +28,7 @@ pub(crate) const CRON_YEAR_FIELD: &str = "*";
 pub struct AutomationCapabilities {
     pub schema_version: u32,
     pub supported_actions: [String; 7],
-    pub supported_triggers: [String; 3],
+    pub supported_triggers: [String; 4],
     pub clock: String,
     pub time_zone: String,
     pub cron: AutomationCronContract,
@@ -79,12 +79,12 @@ pub struct AutomationDelegationRange {
 /// stays with the router so a disabled replica publishes `automation: null`.
 pub fn capabilities() -> AutomationCapabilities {
     AutomationCapabilities {
-        schema_version: 1,
+        schema_version: 2,
         supported_actions: [
             "START", "STOP", "RESTART", "DELETE", "RENEW", "EXECUTE", "BACKUP",
         ]
         .map(str::to_owned),
-        supported_triggers: ["ONCE", "CRON_UTC", "EVENT"].map(str::to_owned),
+        supported_triggers: ["ONCE", "CRON_UTC", "CRON_LOCAL", "EVENT"].map(str::to_owned),
         clock: "POSTGRESQL".into(),
         time_zone: "UTC".into(),
         cron: AutomationCronContract {

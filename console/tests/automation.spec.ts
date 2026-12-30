@@ -537,7 +537,7 @@ test("unknown creation contracts clear draft consent while preserving scoped rea
     .click();
   const bad = [
     null,
-    { ...automationCapability, schema_version: 2 },
+    { ...automationCapability, schema_version: 3 },
     {
       ...automationCapability,
       limits: {
@@ -593,4 +593,89 @@ test("unknown creation contracts clear draft consent while preserving scoped rea
   );
   expect(safetyActions).toEqual(["pause", "revoke"]);
   expect(creationWrites).toBe(0);
+});
+
+test("cold backup scheduling is independently discoverable and does not imply a restore route", async ({
+  page,
+}) => {
+  const writes: string[] = [];
+  await fixture(page, async (route) => {
+    const request = route.request(),
+      path = new URL(request.url()).pathname;
+    if (request.method() !== "GET") writes.push(path);
+    if (path === "/v1/capabilities") {
+      await reply(route, {
+        ...caps,
+        automation: automationCapability,
+        api_features: {
+          ...caps.api_features,
+          scheduled_tasks: true,
+          event_automation: true,
+          cold_backups: true,
+          backup_restore: false,
+        },
+        limits: { ttl_seconds: { minimum: 60, default: 300, maximum: 86400 } },
+      });
+      return true;
+    }
+    if (path === "/v1/automations") {
+      await reply(route, {
+        items: [],
+        next_cursor: null,
+        cutoff: new Date().toISOString(),
+      });
+      return true;
+    }
+    if (
+      path === "/v1/backups/" + project ||
+      path === "/v1/backups/" + policyId
+    ) {
+      const foreign = path.endsWith(project);
+      await reply(
+        route,
+        {
+          id: foreign ? project : policyId,
+          instance_id: instance,
+          workspace_id: resource.workspace_id,
+          project_id: foreign ? tenant : project,
+          operation_id: runId,
+          retention_until: future(86400),
+          status: "AVAILABLE",
+          size_gib: foreign ? 88888 : 42,
+          version: 1,
+          consistency: "STOPPED_CONSISTENT",
+        },
+        200,
+        '"1"',
+      );
+      return true;
+    }
+    return false;
+  });
+  await enter(page);
+  await page.getByRole("tab", { name: "备份", exact: true }).click();
+  await page.getByLabel("备份 ID", { exact: true }).fill(project);
+  await page.getByRole("button", { name: "查询备份", exact: true }).click();
+  await expect(
+    page.getByText("BACKUP_SCOPE_MISMATCH", { exact: true }),
+  ).toBeVisible();
+  await expect(page.getByText("88888", { exact: false })).toHaveCount(0);
+  await page.getByLabel("备份 ID", { exact: true }).fill(policyId);
+  await page.getByRole("button", { name: "查询备份", exact: true }).click();
+  await expect(
+    page.getByText("备份容量 42 GiB", { exact: false }),
+  ).toBeVisible();
+  await expect(
+    page.getByText("独立恢复验证状态未知", { exact: false }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "配置定时冷备份" }).click();
+  const form = page.getByTestId("automation-create");
+  await expect(form.getByLabel("未来动作", { exact: true })).toHaveValue(
+    "BACKUP",
+  );
+  await expect(form.getByLabel("触发方式", { exact: true })).toHaveValue(
+    "CRON_LOCAL",
+  );
+  await expect(form.locator('input[name="authorize"]')).not.toBeChecked();
+  expect(writes).toEqual([]);
 });

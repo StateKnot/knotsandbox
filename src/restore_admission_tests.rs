@@ -237,7 +237,20 @@ pub(super) async fn prepare(
     plan: &JobPlan,
     base: &FixtureRuntime,
     objects: &Arc<Mutex<BTreeMap<String, Value>>>,
+    worker: &crate::engine::OperationEngine,
+    claim: &crate::engine::Claim,
 ) -> anyhow::Result<(RestoreAdmissionService, (Uuid, Uuid))> {
+    // Real workers heartbeat while reconciling. These probes intentionally
+    // shorten leases and hold COMMIT replies, so renew only between probes,
+    // never during the expiry check or after a claim was lost.
+    let heartbeat = || async {
+        ensure!(
+            worker.heartbeat(claim).await.map_err(api_failure)?,
+            "restore admission fixture lost its active worker claim"
+        );
+        Ok::<(), anyhow::Error>(())
+    };
+    heartbeat().await?;
     let service = RestoreAdmissionService {
         database,
         runtime: runtime.clone(),
@@ -259,6 +272,7 @@ pub(super) async fn prepare(
         },
     };
     let observed = Box::pin(job_create::verify(&service, plan, &base.f.owner, objects)).await?;
+    heartbeat().await?;
     // All positive and negative CREATE bodies retain actual server preparation.
     // A stored RV is a GET fact and is removed from the CREATE review view only.
     let (prepared_config, prepared_job) = {
@@ -417,9 +431,13 @@ pub(super) async fn prepare(
     }
     postwait_profile_revocation(&service, &good, plan, base).await?;
     Box::pin(commit::alternatives(&service, plan, base)).await?;
+    heartbeat().await?;
     Box::pin(commit::initial_ack(&service, &good, plan, base)).await?;
+    heartbeat().await?;
     Box::pin(commit::final_ack(&service, &good, plan, base, false)).await?;
+    heartbeat().await?;
     Box::pin(commit::final_ack(&service, &good, plan, base, true)).await?;
+    heartbeat().await?;
     Ok((service, observed))
 }
 

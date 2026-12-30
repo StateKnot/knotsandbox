@@ -156,7 +156,7 @@ paths:
       description: |
         Requires instances:read. Ascending UUID keyset pagination uses after
         and next_after. This is not a creation-time ordering or a snapshot of
-        concurrent changes. Keep tenant, project and q unchanged while paginating.
+        concurrent changes. Keep tenant, project, tag and q unchanged while paginating.
       parameters:
       - name: project_id
         in: query
@@ -172,6 +172,10 @@ paths:
           minLength: 1
           maxLength: 63
           pattern: '^[a-z0-9-]+$'
+      - name: tag
+        in: query
+        description: Exact project tag. Combined with q before pagination.
+        schema: { "$ref": "#/components/schemas/InstanceTag" }
       - name: limit
         in: query
         schema:
@@ -509,6 +513,52 @@ paths:
           content:
             application/json:
               schema: { "$ref": "#/components/schemas/ProjectIdleDefault" }
+        '400': { "$ref": "#/components/responses/BadRequest" }
+        '401': { "$ref": "#/components/responses/Unauthenticated" }
+        '403': { "$ref": "#/components/responses/Forbidden" }
+        '404': { "$ref": "#/components/responses/NotFound" }
+        '409': { "$ref": "#/components/responses/Problem" }
+        '410': { "$ref": "#/components/responses/Problem" }
+        '412': { "$ref": "#/components/responses/VersionMismatch" }
+        '413': { "$ref": "#/components/responses/Problem" }
+        '415': { "$ref": "#/components/responses/Problem" }
+        '422': { "$ref": "#/components/responses/Problem" }
+        '428': { "$ref": "#/components/responses/PreconditionRequired" }
+        '503': { "$ref": "#/components/responses/Unavailable" }
+        default: { "$ref": "#/components/responses/Problem" }
+  "/v1/instances/{id}/tags":
+    parameters:
+    - "$ref": "#/components/parameters/TenantId"
+    - "$ref": "#/components/parameters/ResourceId"
+    put:
+      tags: [Instances]
+      operationId: replaceInstanceTags
+      summary: Replace this instance's search tags without touching the VM
+      description: |
+        Requires instances:read and instances:tag on the project. Use the quoted
+        tag_set.version from details as If-Match. This version is independent
+        of the lifecycle ETag. Send an empty list to clear. Do not put secrets
+        or personal data in tags. Reuse the original body, version and key to
+        recover a lost receipt within seven days. Reread details after replay.
+      parameters:
+      - "$ref": "#/components/parameters/IdempotencyKey"
+      - "$ref": "#/components/parameters/IfMatch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { "$ref": "#/components/schemas/ReplaceInstanceTags" }
+      responses:
+        '200':
+          description: Transaction committed or original receipt replayed after authorization
+          headers:
+            ETag: { "$ref": "#/components/headers/InstanceETag" }
+            X-Request-ID: { "$ref": "#/components/headers/RequestId" }
+            Cache-Control: { "$ref": "#/components/headers/NoStore" }
+            X-Content-Type-Options: { "$ref": "#/components/headers/NoSniff" }
+          content:
+            application/json:
+              schema: { "$ref": "#/components/schemas/InstanceTagReceipt" }
         '400': { "$ref": "#/components/responses/BadRequest" }
         '401': { "$ref": "#/components/responses/Unauthenticated" }
         '403': { "$ref": "#/components/responses/Forbidden" }
@@ -2309,9 +2359,9 @@ paths:
         Runtime isolation certification, current capacity, available quota, template
         approval and health are not asserted. Execution acceptance does not prove
         remote execution. Unsupported file transfer, sessions, output delivery, monitoring,
-        full health diagnostics and backup capabilities remain false. The required
+        full health diagnostics and public restore remain false. The required
         automation key is null when checked automation API routes are disabled;
-        otherwise it describes their versioned actions, UTC trigger semantics and
+        otherwise it describes their versioned actions, UTC and explicitly zoned trigger semantics and
         static acceptance limits. It does not grant business permissions, report
         remaining policy quota or assert independent worker availability. Delegation
         authority can impose a shorter lifetime than the advertised maximum.
@@ -6038,6 +6088,7 @@ components:
       - scheduled_tasks
       - event_automation
       - automation_notifications
+      - cold_backups
       - backup_restore
       - instance_details
       - instance_security
@@ -6104,8 +6155,13 @@ components:
             durable project inbox for historical FAILED and OUTCOME_UNKNOWN run facts.
             Does not assert current run resolution, caller permission, worker health
             or external notification delivery.
+        cold_backups:
+          type: boolean
+          const: true
+          description: Cold backup submission and lookup routes are installed. Access requires live grants. No claim about worker health, configured storage, export success or verified restore.
         backup_restore:
           type: boolean
+          description: Combined backup and public restore availability. Cold backup routes are disclosed separately.
         instance_security:
           type: boolean
           const: true
@@ -6212,7 +6268,7 @@ components:
         day_of_month_and_week:
           type: string
           const: INTERSECTION
-      description: Seven UTC cron fields with literal second 0 and year *. Day-of-month
+      description: Seven cron fields with literal second 0 and year *. Day-of-month
         and day-of-week both constrain matching; there is no timezone or DST conversion.
     AutomationCapabilityLimits:
       type: object
@@ -6236,7 +6292,7 @@ components:
           type: object
           additionalProperties: false
           required: [minimum, maximum]
-          description: Required range for the EVENT cooldown only. ONCE and CRON_UTC
+          description: Required range for the EVENT cooldown only. ONCE and both cron triggers
             also validate the supplied value against this range, but it does not
             restrict cron expression frequency or space scheduled occurrences.
           properties:
@@ -6298,7 +6354,7 @@ components:
       properties:
         schema_version:
           type: integer
-          const: 1
+          const: 2
         supported_actions:
           type: array
           minItems: 7
@@ -6311,12 +6367,12 @@ components:
             caller to submit any action. DELETE removes compute and preserves workspace data.
         supported_triggers:
           type: array
-          minItems: 3
-          maxItems: 3
+          minItems: 4
+          maxItems: 4
           uniqueItems: true
           items:
             type: string
-            enum: [ONCE, CRON_UTC, EVENT]
+            enum: [ONCE, CRON_UTC, CRON_LOCAL, EVENT]
         clock:
           type: string
           const: POSTGRESQL
@@ -7301,10 +7357,45 @@ components:
           - type: 'null'
         receipts:
           $ref: '#/components/schemas/QuotaResourceReceiptPage'
+    InstanceTag:
+      type: string
+      pattern: '^[a-z0-9][a-z0-9_-]{0,31}$'
+      minLength: 1
+      maxLength: 32
+    InstanceTags:
+      type: array
+      maxItems: 16
+      uniqueItems: true
+      items: { "$ref": "#/components/schemas/InstanceTag" }
+    ReplaceInstanceTags:
+      type: object
+      additionalProperties: false
+      required: [tags]
+      properties:
+        tags: { "$ref": "#/components/schemas/InstanceTags" }
+    InstanceTagSet:
+      type: object
+      additionalProperties: false
+      required: [version, tags]
+      properties:
+        version: { type: string, pattern: '^[1-9][0-9]{0,18}$' }
+        tags: { "$ref": "#/components/schemas/InstanceTags" }
+    InstanceTagReceipt:
+      type: object
+      additionalProperties: false
+      required: [tenant_id, project_id, instance_id, tag_set, idempotency_expires_at]
+      properties:
+        tenant_id: { type: string, format: uuid }
+        project_id: { type: string, format: uuid }
+        instance_id: { type: string, format: uuid }
+        tag_set: { "$ref": "#/components/schemas/InstanceTagSet" }
+        idempotency_expires_at: { type: string, format: date-time }
     InstanceDetails:
       type: object
       required:
       - instance
+      - tag_set
+      - maintenance_impact
       - as_of
       - workspace
       - template
@@ -7315,6 +7406,10 @@ components:
       - runtime_health
       - active_execution
       properties:
+        tag_set: { "$ref": "#/components/schemas/InstanceTagSet" }
+        maintenance_impact:
+          type: string
+          enum: [NONE_RECORDED, HISTORICAL_CLUSTER_EPOCH, PLATFORM_SAFE_MODE]
         instance:
           "$ref": "#/components/schemas/Instance"
         as_of:
@@ -7532,6 +7627,7 @@ components:
           - instances:stop
           - instances:restart
           - instances:renew
+          - instances:tag
           - instances:delete
           - instances:hard_stop
           - workspaces:read
@@ -8132,6 +8228,22 @@ components:
         - expression
       - type: object
         additionalProperties: false
+        required: [kind, expression, time_zone]
+        properties:
+          kind:
+            type: string
+            enum: [CRON_LOCAL]
+          expression:
+            type: string
+            maxLength: 128
+            description: Seven wall-clock fields. Missing times are skipped. Repeated minutes fire only at the earlier instant.
+          time_zone:
+            type: string
+            maxLength: 64
+            pattern: '^(UTC|[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)+)$'
+            description: Explicit IANA region, e.g. Asia/Shanghai. Server rules are authoritative.
+      - type: object
+        additionalProperties: false
         properties:
           kind:
             type: string
@@ -8177,7 +8289,7 @@ components:
           type: integer
           minimum: 60
           maximum: 86400
-          description: Required EVENT cooldown in seconds. ONCE and CRON_UTC also
+          description: Required EVENT cooldown in seconds. ONCE and both cron triggers also
             validate this range, but the value does not restrict cron expression
             frequency or space scheduled occurrences.
         grace_seconds:
@@ -8231,6 +8343,7 @@ components:
           enum:
           - ONCE
           - CRON_UTC
+          - CRON_LOCAL
           - EVENT
         scheduled_at:
           type:
@@ -8238,6 +8351,7 @@ components:
           - 'null'
           format: date-time
         cron_expression:
+          description: Canonical seven fields. CRON_LOCAL includes a TZ=Area/Location prefix.
           type:
           - string
           - 'null'
@@ -8280,7 +8394,7 @@ components:
           maximum: 86400
           description: Persisted EVENT cooldown in seconds. The required value is
             range-validated for every trigger, but does not restrict CRON_UTC
-            expression frequency or space ONCE/CRON_UTC scheduled occurrences.
+            expression frequency or space ONCE or cron scheduled occurrences.
         grace_seconds:
           type: integer
           minimum: 1

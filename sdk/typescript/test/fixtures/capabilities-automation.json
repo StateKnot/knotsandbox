@@ -25,6 +25,7 @@
     "scheduled_tasks": true,
     "event_automation": true,
     "automation_notifications": true,
+    "cold_backups": true,
     "backup_restore": false
   },
   "flavors": [{"name": "cpu1-mem2", "cpu_millis": 1000, "memory_mib": 2048}],
@@ -39,9 +40,9 @@
   },
   "runtime_certification": "NOT_ASSERTED",
   "automation": {
-    "schema_version": 1,
+    "schema_version": 2,
     "supported_actions": ["START", "STOP", "RESTART", "DELETE", "RENEW", "EXECUTE", "BACKUP"],
-    "supported_triggers": ["ONCE", "CRON_UTC", "EVENT"],
+    "supported_triggers": ["ONCE", "CRON_UTC", "CRON_LOCAL", "EVENT"],
     "clock": "POSTGRESQL",
     "time_zone": "UTC",
     "cron": {"field_count": 7, "seconds_field": "0", "year_field": "*", "day_of_month_and_week": "INTERSECTION"},

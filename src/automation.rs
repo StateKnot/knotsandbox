@@ -149,6 +149,10 @@ pub enum AutomationTrigger {
     CronUtc {
         expression: String,
     },
+    CronLocal {
+        expression: String,
+        time_zone: String,
+    },
     /// Exact tenant/project event type and aggregate; no predicate language,
     /// scripts, callback URLs or guest-supplied telemetry trust.
     Event {

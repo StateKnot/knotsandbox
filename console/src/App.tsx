@@ -1,4 +1,5 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { validTags } from "./instance-tags.ts";
 import { workspaceSnapshot } from "./workspace.ts";
 import { Accounts } from "./Accounts.tsx";
 import { AutomationInbox } from "./AutomationInbox.tsx";
@@ -44,6 +45,10 @@ import {
   automationSupports,
 } from "./automation.ts";
 import type { AutomationContract } from "./automation.ts";
+import {
+  metricProfile,
+  metricSignal,
+} from "../../sdk/typescript/src/resource-profile.ts";
 import { runtimeMetrics, runtimeMetricUnits } from "./runtime-metrics.ts";
 type Instance = Schema["Instance"];
 function errorText(error: unknown) {
@@ -687,6 +692,85 @@ export function App() {
     </div>
   );
 }
+function Observation({
+  instance,
+  details,
+}: {
+  instance: Instance;
+  details?: Schema["LifecycleObservation"];
+}) {
+  const at = Date.parse(instance.observed_at ?? "");
+  const [now, setNow] = useState(Date.now);
+  const expiry = at + (details?.recent_threshold_seconds ?? 60) * 1000;
+  useEffect(() => {
+    const current = Date.now();
+    setNow(current);
+    if (!Number.isFinite(at) || at > current || expiry <= current) return;
+    const timer = setTimeout(() => setNow(Date.now()), expiry - current + 1);
+    return () => clearTimeout(timer);
+  }, [at, expiry]);
+  const recent =
+    (!details || details.freshness === "RECENT") && at <= now && now < expiry;
+  return <Badge value={recent ? instance.observed_state : "UNKNOWN"} />;
+}
+
+function TagEditor({
+  context,
+  detail,
+}: {
+  context: Context;
+  detail: Schema["InstanceDetails"];
+}) {
+  const { instance, tag_set } = detail;
+  const [text, setText] = useState(() => tag_set.tags.join(", "));
+  const tags = text.trim() ? text.split(",").map((v) => v.trim()) : [];
+  const valid = validTags(tags);
+  const unchanged =
+    valid && [...tags].sort().join(",") === tag_set.tags.join(",");
+  return (
+    <form
+      className="row"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (valid && !unchanged)
+          void context
+            .perform(
+              `/v1/instances/${instance.id}/tags`,
+              { tags },
+              `"${tag_set.version}"`,
+              "PUT",
+            )
+            .catch(() => {});
+      }}
+    >
+      <Field
+        label="实例标签"
+        hint="最多 16 个，用英文逗号分隔。留空保存可清空。请勿填写敏感信息。"
+      >
+        <input
+          aria-label="实例标签"
+          autoComplete="off"
+          maxLength={542}
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          disabled={instance.desired_state === "DELETED"}
+        />
+      </Field>
+      <button
+        type="submit"
+        disabled={!valid || unchanged || instance.desired_state === "DELETED"}
+      >
+        保存标签
+      </button>
+      {!valid && (
+        <p role="alert">
+          标签需以小写字母或数字开头，可含下划线和连字符，限 32 位且不能重复。
+        </p>
+      )}
+    </form>
+  );
+}
+
 function InstanceTable({
   items,
   select,
@@ -718,7 +802,7 @@ function InstanceTable({
                 <small className="mono">{i.id}</small>
               </td>
               <td>
-                <Badge value={i.observed_state} />
+                <Observation instance={i} />
               </td>
               <td>{i.desired_state}</td>
               <td>
@@ -751,9 +835,11 @@ function InstanceList({
 }) {
   const [draft, setDraft] = useState("");
   const [term, setTerm] = useState("");
+  const [draftTag, setDraftTag] = useState("");
+  const [tag, setTag] = useState("");
   const [after, setAfter] = useState<string>();
   const page = useRemote(
-    `${revision}:${term}:${after ?? ""}`,
+    `${revision}:${term}:${tag}:${after ?? ""}`,
     async (signal) => {
       const data = unwrap(
         await context.api.client.GET("/v1/instances", {
@@ -763,6 +849,7 @@ function InstanceList({
               project_id: project,
               limit: 50,
               ...(term ? { q: term } : {}),
+              ...(tag ? { tag } : {}),
               ...(after ? { after } : {}),
             },
           },
@@ -786,7 +873,9 @@ function InstanceList({
       return data;
     },
   );
-  function search(q: string) {
+  function search(q: string, filter = "") {
+    setDraftTag(filter);
+    setTag(filter);
     setDraft(q);
     setTerm(q);
     setAfter(undefined);
@@ -799,7 +888,7 @@ function InstanceList({
         role="search"
         onSubmit={(event) => {
           event.preventDefault();
-          search(draft.trim().toLowerCase());
+          search(draft.trim().toLowerCase(), draftTag.trim().toLowerCase());
         }}
       >
         <Field label="搜索名称或实例 ID">
@@ -813,8 +902,19 @@ function InstanceList({
             onChange={(event) => setDraft(event.target.value)}
           />
         </Field>
+        <Field label="按标签筛选">
+          <input
+            type="search"
+            value={draftTag}
+            placeholder="完整标签"
+            autoComplete="off"
+            maxLength={32}
+            pattern="[a-zA-Z0-9][a-zA-Z0-9_\-]{0,31}"
+            onChange={(e) => setDraftTag(e.target.value)}
+          />
+        </Field>
         <button type="submit">搜索实例</button>
-        {(term || draft) && (
+        {(term || draft || tag || draftTag) && (
           <button type="button" onClick={() => search("")}>
             清除搜索
           </button>
@@ -822,7 +922,7 @@ function InstanceList({
       </form>
       <Remote state={page}>
         {page.data &&
-          (page.data.items.length || (!term && !after) ? (
+          (page.data.items.length || (!term && !tag && !after) ? (
             <InstanceTable items={page.data.items} select={select} />
           ) : (
             <p role="status">{after ? "没有更多实例" : "没有匹配的实例"}</p>
@@ -1321,15 +1421,38 @@ function InstancePane({
     project,
   );
   const [tab, setTab] = useState("details");
+  const [backupDraft, setBackupDraft] = useState(false);
+  const allowBackupPlan =
+    !automation.blocked &&
+    automation.features.scheduled &&
+    automation.features.contract?.supported_actions.includes("BACKUP") === true;
+  function inspect(target: string) {
+    setTab(target);
+    context.changed();
+  }
   const detail = useRemote(
     `${id}:${revision}`,
-    async (signal) =>
-      unwrap(
+    async (signal) => {
+      const data = unwrap(
         await context.api.client.GET("/v1/instances/{id}/details", {
           params: { header: headers(context.session), path: { id } },
           signal,
         }),
-      ),
+      );
+      if (
+        data.instance.id !== id ||
+        data.instance.tenant_id !== context.session.tenant_id ||
+        data.instance.project_id !== project ||
+        (data.tag_set !== undefined &&
+          (!data.tag_set ||
+            !validTags(data.tag_set.tags) ||
+            typeof data.tag_set.version !== "string" ||
+            !/^[1-9][0-9]{0,18}$/.test(data.tag_set.version) ||
+            BigInt(data.tag_set.version) > 9223372036854775807n))
+      )
+        throw new ApiFailure("INSTANCE_DETAIL_MISMATCH");
+      return data;
+    },
     true,
   );
   const instance = detail.data?.instance;
@@ -1357,7 +1480,10 @@ function InstancePane({
             <div className="summary-grid">
               <div>
                 <small>实际状态</small>
-                <Badge value={detail.data.instance.observed_state} />
+                <Observation
+                  instance={detail.data.instance}
+                  details={detail.data.lifecycle_observation}
+                />
               </div>
               <div>
                 <small>计算租期</small>
@@ -1381,6 +1507,16 @@ function InstancePane({
               快照 {date(detail.data.as_of)} · 持续运行健康{" "}
               尚未配置持续健康观测，不能据此判断实例当前运行健康。
             </p>
+            {detail.data.maintenance_impact === "PLATFORM_SAFE_MODE" && (
+              <p role="status">
+                平台处于安全模式，计算变更受限，仍可申请安全停止。
+              </p>
+            )}
+            {detail.data.maintenance_impact === "HISTORICAL_CLUSTER_EPOCH" && (
+              <p role="status">
+                实例属于历史集群代次。当前集群无法沿用原启动授权。
+              </p>
+            )}
             <div className="tabs" role="tablist" aria-label="实例信息">
               {[
                 ["details", "详情与安全"],
@@ -1429,7 +1565,10 @@ function InstancePane({
                     buttons[next]!.focus();
                   }}
                   aria-controls={`panel-${value}`}
-                  onClick={() => setTab(value!)}
+                  onClick={() => {
+                    if (tab !== value) setBackupDraft(false);
+                    setTab(value!);
+                  }}
                 >
                   {label}
                 </button>
@@ -1453,6 +1592,13 @@ function InstancePane({
                 )}
                 {tab === "details" && (
                   <>
+                    {detail.data.tag_set && (
+                      <TagEditor
+                        key={id + ":" + detail.data.tag_set.version}
+                        context={context}
+                        detail={detail.data}
+                      />
+                    )}
                     <Lifecycle
                       context={context}
                       instance={detail.data.instance}
@@ -1512,7 +1658,7 @@ function InstancePane({
                         </dl>
                         <h3>生命周期观测</h3>
                         <dl>
-                          <dt>实际状态</dt>
+                          <dt>上次记录状态</dt>
                           <dd>
                             <Badge
                               value={detail.data.instance.observed_state}
@@ -1601,7 +1747,17 @@ function InstancePane({
                     revision={revision}
                     enabled={
                       caps?.project_id === project &&
-                      caps?.api_features?.backup_restore === true
+                      (caps.api_features?.cold_backups === true ||
+                        (caps.api_features?.cold_backups === undefined &&
+                          caps.api_features?.backup_restore === true))
+                    }
+                    schedule={
+                      allowBackupPlan
+                        ? () => {
+                            setBackupDraft(true);
+                            setTab("automation");
+                          }
+                        : undefined
                     }
                   />
                 )}
@@ -1623,6 +1779,7 @@ function InstancePane({
             id={id}
             project={project}
             features={automation.features}
+            backupDraft={backupDraft && allowBackupPlan}
             blocked={automation.blocked}
           />
         </div>
@@ -1639,6 +1796,7 @@ function InstancePane({
             id={id}
             project={project}
             revision={revision}
+            onInspect={inspect}
             enabled={caps?.api_features?.control_plane_diagnoses === true}
           />
         </div>
@@ -1941,28 +2099,46 @@ function Metrics({
   enabled: boolean;
 }) {
   const [metric, setMetric] = useState<Schema["RuntimeMetric"]>("VM_CPU_CORES"),
-    [revision, setRevision] = useState(0);
+    [revision, setRevision] = useState(0),
+    [compare, setCompare] = useState(false),
+    [threshold, setThreshold] = useState("");
+  const capacity =
+    metric === "VM_CPU_CORES"
+      ? "VM_CPU_CAPACITY_CORES"
+      : metric === "VM_MEMORY_BYTES"
+        ? "VM_MEMORY_CAPACITY_BYTES"
+        : null;
   const result = useRemote(
-    `${id}:${metric}:${revision}:${enabled}`,
+    `${id}:${metric}:${revision}:${enabled}:${compare}`,
     async (signal) => {
       if (!enabled) return null;
       const end = new Date(),
         start = new Date(end.getTime() - 15 * 60000);
-      return unwrap(
-        await context.api.client.GET("/v1/instances/{id}/metrics", {
-          params: {
-            header: headers(context.session),
-            path: { id },
-            query: {
-              metric,
-              start: start.toISOString(),
-              end: end.toISOString(),
-              step_seconds: 15,
+      const query = async (metric: Schema["RuntimeMetric"]) => {
+        const answer = unwrap(
+          await context.api.client.GET("/v1/instances/{id}/metrics", {
+            params: {
+              header: headers(context.session),
+              path: { id },
+              query: {
+                metric,
+                start: start.toISOString(),
+                end: end.toISOString(),
+                step_seconds: 15,
+              },
             },
-          },
-          signal,
-        }),
-      );
+            signal,
+          }),
+        );
+        if (answer.instance_id !== id || answer.series.metric !== metric)
+          throw new ApiFailure("METRIC_SCOPE_MISMATCH");
+        return answer;
+      };
+      const [primary, bound] = await Promise.all([
+        query(metric),
+        compare && capacity ? query(capacity) : undefined,
+      ]);
+      return { ...primary, profile: metricProfile(primary, bound) };
     },
   );
   if (!enabled)
@@ -1971,6 +2147,7 @@ function Metrics({
         当前部署未开启运行时指标。请由管理员配置独立指标读取服务。
       </p>
     );
+  const profile = result.data?.profile;
   const points = result.data?.series.points ?? [];
   const fresh = points.filter((p) => p.status === "FRESH" && p.value !== null);
   const max = Math.max(1, ...fresh.map((p) => p.value ?? 0));
@@ -1980,9 +2157,11 @@ function Metrics({
         <Field label="指标">
           <select
             value={metric}
-            onChange={(e) =>
-              setMetric(e.target.value as Schema["RuntimeMetric"])
-            }
+            onChange={(e) => {
+              setCompare(false);
+              setThreshold("");
+              setMetric(e.target.value as Schema["RuntimeMetric"]);
+            }}
           >
             {Object.entries(runtimeMetrics).map(([value, info]) => (
               <option key={value} value={value}>
@@ -1994,6 +2173,11 @@ function Metrics({
         <button onClick={() => setRevision((v) => v + 1)}>
           查询最近 15 分钟
         </button>
+        {capacity && (
+          <button aria-pressed={compare} onClick={() => setCompare(!compare)}>
+            {compare ? "关闭容量对照" : "对照宿主容量"}
+          </button>
+        )}
       </div>
       <p className="fine muted">{runtimeMetrics[metric].description}</p>
       <p className="fine muted">
@@ -2007,6 +2191,74 @@ function Metrics({
               {result.data.series.unit}） · 数据源 {result.data.series.source} ·
               查询 {date(result.data.queried_at)}
             </p>
+            {profile && (
+              <section aria-label="观测摘要">
+                <p>
+                  有效点 {profile.fresh} / {profile.total} · 独立样本{" "}
+                  {profile.observations} · 峰值 {profile.peak ?? "未知"} · P95{" "}
+                  {profile.p95 ?? "未知"}
+                </p>
+                {[
+                  "VM_CPU_CORES",
+                  "VM_MEMORY_BYTES",
+                  "VM_CPU_THROTTLED_PERIODS_PER_SECOND",
+                  "VM_CPU_THROTTLED_SECONDS_PER_SECOND",
+                  "VM_MEMORY_OOM_EVENTS_PER_SECOND",
+                  "VM_MEMORY_OOM_KILLS_PER_SECOND",
+                ].includes(metric) && (
+                  <details>
+                    <summary>预览告警规则</summary>
+                    <p>
+                      按当前查询最后三个 15
+                      秒采样点预览。三个独立样本均达到上限时触发，全部缺失或过期时提示断流。预览不会创建后台任务。
+                    </p>
+                    <Field
+                      label={`告警上限（${runtimeMetricUnits[result.data.series.unit]}）`}
+                    >
+                      <input
+                        type="number"
+                        min="0"
+                        step="any"
+                        value={threshold}
+                        onChange={(e) => setThreshold(e.target.value)}
+                      />
+                    </Field>
+                    <p role="status">
+                      {Number(threshold) > 0 &&
+                      Number.isFinite(Number(threshold))
+                        ? (
+                            {
+                              FIRING: "持续达到上限",
+                              NORMAL: "低于上限",
+                              NO_DATA: "观测断流",
+                              INDETERMINATE: "证据不足，无法判定",
+                            } as const
+                          )[metricSignal(result.data, Number(threshold))]
+                        : "请输入大于零的上限"}
+                    </p>
+                  </details>
+                )}
+                {compare && capacity && (
+                  <p className="fine">
+                    {profile.peakRatio === null ? (
+                      "没有可配对的容量样本，比例未知。"
+                    ) : (
+                      <>
+                        同一启动、采集时间与副本的配对样本 {profile.paired}{" "}
+                        个，消耗与宿主容量上界的比值峰值{" "}
+                        {(profile.peakRatio * 100).toFixed(2)}%。
+                        {profile.peakRatio >= 1
+                          ? metric === "VM_CPU_CORES"
+                            ? "建议核对限流周期和请求延迟。"
+                            : "建议核对匿名内存和内存不足事件。"
+                          : ""}
+                      </>
+                    )}
+                    宿主上界可能共享。单个窗口不足以判断空闲或调低规格。
+                  </p>
+                )}
+              </section>
+            )}
             <svg
               className="metric-chart"
               viewBox="0 0 800 180"
@@ -2387,6 +2639,18 @@ function scopedDiagnosis(
   }
   return value;
 }
+// Only fixed, local destinations are actionable. A report never supplies
+// a URL, a command, an operation body or the target instance.
+const inspection = new Map<string, [string, string]>([
+  ["READ_INSTANCE_STATE", ["details", "查看实例与租约"]],
+  ["INSPECT_LIFECYCLE", ["details", "查看实例与租约"]],
+  ["INSPECT_RECOVERY_EPOCH", ["details", "核对维护影响"]],
+  ["INSPECT_WORKSPACE", ["workspace", "核对工作区状态"]],
+  ["REVIEW_APPROVED_CONFIGURATION", ["security", "核对审批与安全策略"]],
+  ["REVIEW_NODE_CERTIFICATION", ["security", "核对节点授权"]],
+  ["INSPECT_EXECUTION_HISTORY", ["execute", "查看执行与输出"]],
+  ["INSPECT_RUNTIME_MONITORING", ["metrics", "核对运行时观测"]],
+]);
 function DiagnosisPanel({
   context,
   id,
@@ -2395,7 +2659,9 @@ function DiagnosisPanel({
   enabled,
   initialId = "",
   readOnly = false,
+  onInspect,
 }: {
+  onInspect?: (tab: string) => void;
   context: Context;
   id: string;
   project: string;
@@ -2661,48 +2927,65 @@ function DiagnosisPanel({
                       </tr>
                     </thead>
                     <tbody>
-                      {report.data.report.checks.map((check, index) => (
-                        <tr key={`${check.rule}:${index}`}>
-                          <td>
-                            {check.rule}
-                            <small>{check.evidence_scope}</small>
-                          </td>
-                          <td>
-                            <Badge
-                              value={
-                                check.code === "EVIDENCE_REDACTED"
-                                  ? "REDACTED"
-                                  : check.status
-                              }
-                            />
-                          </td>
-                          <td>{check.code}</td>
-                          <td>
-                            {check.evidence.length
-                              ? check.evidence.map(
-                                  (evidence, evidenceIndex) => (
-                                    <div key={evidenceIndex}>
-                                      <span>
-                                        {evidence.source} ·{" "}
-                                        {evidence.state ?? "UNKNOWN"}
-                                      </span>
-                                      <small>
-                                        观测 {date(evidence.observed_at)} · 期限{" "}
-                                        {date(evidence.deadline)}
-                                      </small>
-                                      {evidence.resource_id && (
-                                        <small className="mono">
-                                          {evidence.resource_id}
+                      {report.data.report.checks.map((check, index) => {
+                        const link =
+                          !readOnly &&
+                          onInspect &&
+                          check.code !== "EVIDENCE_REDACTED" &&
+                          inspection.get(check.recommendation);
+                        return (
+                          <tr key={`${check.rule}:${index}`}>
+                            <td>
+                              {check.rule}
+                              <small>{check.evidence_scope}</small>
+                            </td>
+                            <td>
+                              <Badge
+                                value={
+                                  check.code === "EVIDENCE_REDACTED"
+                                    ? "REDACTED"
+                                    : check.status
+                                }
+                              />
+                            </td>
+                            <td>{check.code}</td>
+                            <td>
+                              {check.evidence.length
+                                ? check.evidence.map(
+                                    (evidence, evidenceIndex) => (
+                                      <div key={evidenceIndex}>
+                                        <span>
+                                          {evidence.source} ·{" "}
+                                          {evidence.state ?? "UNKNOWN"}
+                                        </span>
+                                        <small>
+                                          观测 {date(evidence.observed_at)} ·
+                                          期限 {date(evidence.deadline)}
                                         </small>
-                                      )}
-                                    </div>
-                                  ),
-                                )
-                              : "尚无可读取证据"}
-                          </td>
-                          <td>{check.recommendation}</td>
-                        </tr>
-                      ))}
+                                        {evidence.resource_id && (
+                                          <small className="mono">
+                                            {evidence.resource_id}
+                                          </small>
+                                        )}
+                                      </div>
+                                    ),
+                                  )
+                                : "尚无可读取证据"}
+                            </td>
+                            <td>
+                              {check.recommendation}
+                              {link && (
+                                <button
+                                  type="button"
+                                  onClick={() => onInspect?.(link[0])}
+                                >
+                                  {link[1]}
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -2960,7 +3243,9 @@ function BackupPanel({
   instance,
   revision,
   enabled,
+  schedule,
 }: {
+  schedule?: (() => void) | undefined;
   context: Context;
   instance: Instance;
   revision: number;
@@ -2971,20 +3256,38 @@ function BackupPanel({
     [error, setError] = useState<unknown>(null),
     [pending, setPending] = useState(false);
   const workspace = useWorkspace(context, instance, revision, enabled);
+  function verifyBackup(value: Schema["Backup"], expectedId: string) {
+    if (
+      !value ||
+      !UUID.test(value.id) ||
+      value.id !== expectedId ||
+      value.workspace_id !== instance.workspace_id ||
+      value.instance_id !== instance.id ||
+      value.project_id !== instance.project_id ||
+      !UUID.test(value.operation_id) ||
+      !Number.isSafeInteger(value.version) ||
+      value.version < 1 ||
+      value.consistency !== "STOPPED_CONSISTENT" ||
+      !Number.isSafeInteger(value.size_gib) ||
+      value.size_gib < 1 ||
+      !Number.isFinite(Date.parse(value.retention_until))
+    )
+      throw new ApiFailure("BACKUP_SCOPE_MISMATCH");
+    return value;
+  }
   const backup = useRemote(
-    `${backupId}:${revision}:${enabled}`,
-    async (signal) =>
-      enabled && backupId
-        ? unwrap(
-            await context.api.client.GET("/v1/backups/{id}", {
-              params: {
-                header: headers(context.session),
-                path: { id: backupId },
-              },
-              signal,
-            }),
-          )
-        : null,
+    `${instance.id}:${backupId}:${revision}:${enabled}`,
+    async (signal) => {
+      if (!enabled || !backupId) return null;
+      const result = await context.api.client.GET("/v1/backups/{id}", {
+        params: { header: headers(context.session), path: { id: backupId } },
+        signal,
+      });
+      const value = verifyBackup(unwrap(result), backupId);
+      if (result.response.headers.get("etag") !== `"${value.version}"`)
+        throw new ApiFailure("BACKUP_VERSION_MISMATCH");
+      return value;
+    },
   );
   async function create(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -3000,6 +3303,15 @@ function BackupPanel({
           retention_days: Number(form.get("retention")),
         },
         `"${workspace.data.spec_version}"`,
+        "POST",
+        (receipt) => {
+          const value = verifyBackup(receipt.resource, receipt.resource?.id);
+          if (
+            receipt.operation?.id !== value.operation_id ||
+            receipt.workspace_version !== workspace.data!.spec_version + 1
+          )
+            throw new ApiFailure("BACKUP_RECEIPT_MISMATCH");
+        },
       );
       setBackupId(result.resource.id);
       setLookup(result.resource.id);
@@ -3023,6 +3335,11 @@ function BackupPanel({
         冷备份要求计算实例已停止且可信终止已确认，并使用经认证、启用的独立备份配置。AVAILABLE
         才表示备份可用。恢复功能是否可用以服务能力为准。
       </p>
+      {schedule && (
+        <button type="button" onClick={schedule}>
+          配置定时冷备份
+        </button>
+      )}
       <Remote state={workspace}>
         {workspace.data && (
           <>
@@ -3081,7 +3398,13 @@ function BackupPanel({
               {backup.data.consistency} · 保留至{" "}
               {date(backup.data.retention_until)}
             </p>
-            <Json value={backup.data} />
+            <p>
+              备份容量 {backup.data.size_gib} GiB · 操作{" "}
+              {backup.data.operation_id}
+            </p>
+            <p className="fine">
+              独立恢复验证状态未知。备份可用不能证明已成功恢复。
+            </p>
           </>
         )}
       </Remote>
@@ -3832,7 +4155,9 @@ function AutomationPanel({
   blocked,
   initialId = "",
   detailOnly = false,
+  backupDraft = false,
 }: {
+  backupDraft?: boolean;
   context: Context;
   id: string;
   project: string;
@@ -3855,10 +4180,17 @@ function AutomationPanel({
     [runLookup, setRunLookup] = useState(""),
     [read, setRead] = useState(0),
     [runsRead, setRunsRead] = useState(0),
-    [action, setAction] =
-      useState<Schema["Automation"]["action_kind"]>("RENEW"),
+    [action, setAction] = useState<Schema["Automation"]["action_kind"]>(
+      backupDraft ? "BACKUP" : "RENEW",
+    ),
     [trigger, setTrigger] = useState<Schema["Automation"]["trigger_kind"]>(
-      features.scheduled ? "ONCE" : "EVENT",
+      backupDraft
+        ? contract?.schema_version === 2
+          ? "CRON_LOCAL"
+          : "CRON_UTC"
+        : features.scheduled
+          ? "ONCE"
+          : "EVENT",
     ),
     [proposal, setProposal] = useState<Schema["CreateAutomation"] | null>(null),
     [draftVersion, setDraftVersion] = useState(0),
@@ -4289,6 +4621,9 @@ function AutomationPanel({
                   <dt>动作与触发</dt>
                   <dd>
                     {policy.action_kind} / {policy.trigger_kind}
+                    {policy.cron_expression && (
+                      <span className="mono"> · {policy.cron_expression}</span>
+                    )}
                   </dd>
                   <dt>UTC 单次时间 / UTC cron</dt>
                   <dd>
@@ -4579,6 +4914,13 @@ function AutomationPanel({
                           <option value="CRON_UTC">
                             CRON_UTC · UTC 定时规则
                           </option>
+                          {contract.supported_triggers.includes(
+                            "CRON_LOCAL",
+                          ) && (
+                            <option value="CRON_LOCAL">
+                              CRON_LOCAL · 按指定时区
+                            </option>
+                          )}
                         </>
                       )}
                     {features.event &&
@@ -4600,10 +4942,27 @@ function AutomationPanel({
                     />
                   </Field>
                 )}
-                {trigger === "CRON_UTC" && (
+                {trigger === "CRON_LOCAL" && (
                   <Field
-                    label="UTC cron 表达式"
-                    hint="秒/分/时/日/月/周/年七字段；秒必须 0，年必须 *，日与周同时约束，无 DST。"
+                    label="IANA 时区"
+                    hint="夏令时跳过的时刻不补跑，重复时刻只运行第一次。"
+                  >
+                    <input
+                      name="time_zone"
+                      required
+                      maxLength={64}
+                      defaultValue="Asia/Shanghai"
+                    />
+                  </Field>
+                )}
+                {(trigger === "CRON_UTC" || trigger === "CRON_LOCAL") && (
+                  <Field
+                    label={
+                      trigger === "CRON_UTC"
+                        ? "UTC cron 表达式"
+                        : "当地时间 cron 表达式"
+                    }
+                    hint="秒/分/时/日/月/周/年七字段。秒必须为 0，年为 *，日与周同时约束。"
                   >
                     <input
                       name="cron_expression"
@@ -4808,13 +5167,21 @@ function AutomationPanel({
                   ETag；只受理规则，不证明动作已完成。
                 </p>
                 <dl>
-                  <dt>实际触发规则（UTC）</dt>
+                  <dt>
+                    {proposal.trigger.kind === "CRON_LOCAL"
+                      ? "实际触发规则（当地时间）"
+                      : "实际触发规则（UTC）"}
+                  </dt>
                   <dd>
                     {proposal.trigger.kind === "ONCE"
                       ? proposal.trigger.at
-                      : proposal.trigger.kind === "CRON_UTC"
-                        ? proposal.trigger.expression
-                        : `${proposal.trigger.event_type} / ${proposal.trigger.aggregate_id}`}
+                      : proposal.trigger.kind === "CRON_LOCAL"
+                        ? proposal.trigger.time_zone +
+                          " · " +
+                          proposal.trigger.expression
+                        : proposal.trigger.kind === "CRON_UTC"
+                          ? proposal.trigger.expression
+                          : `${proposal.trigger.event_type} / ${proposal.trigger.aggregate_id}`}
                   </dd>
                   <dt>最小间隔 / 允许延迟</dt>
                   <dd>

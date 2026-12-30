@@ -331,7 +331,7 @@ impl Database {
         limit: i64,
         after: Option<Uuid>,
     ) -> Result<Vec<Instance>, ApiError> {
-        self.list_instances_matching(actor, project, limit, after, None)
+        self.list_instances_matching(actor, project, limit, after, None, None)
             .await
     }
 
@@ -342,6 +342,7 @@ impl Database {
         limit: i64,
         after: Option<Uuid>,
         term: Option<&str>,
+        tag: Option<&str>,
     ) -> Result<Vec<Instance>, ApiError> {
         let mut tx = self.begin(actor.tenant_id).await?;
         Self::authorize(&mut tx, actor, project, "instances:read").await?;
@@ -349,6 +350,9 @@ impl Database {
             "SELECT * FROM instances WHERE tenant_id=$1 AND project_id=$2
              AND ($3::uuid IS NULL OR id>$3)
              AND ($5::text IS NULL OR strpos(name,$5)>0 OR id::text=$5)
+             AND ($6::text IS NULL OR EXISTS(SELECT 1 FROM instance_tags t
+                  WHERE t.tenant_id=$1 AND t.project_id=$2 AND t.instance_id=instances.id
+                  AND t.tags @> ARRAY[$6::text]))
              ORDER BY id LIMIT $4",
         )
         .bind(actor.tenant_id)
@@ -356,6 +360,7 @@ impl Database {
         .bind(after)
         .bind(limit)
         .bind(term)
+        .bind(tag)
         .fetch_all(&mut *tx)
         .await?;
         Self::authorize(&mut tx, actor, project, "instances:read").await?;

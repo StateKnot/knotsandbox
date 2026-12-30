@@ -55,7 +55,14 @@ The response reports API/build version, implemented API features, the three acce
 
 This additional response boolean is additive for existing clients; it does not change existing feature values, permissions or routes. Clients targeting an older deployment must treat an absent `control_plane_diagnoses` as unsupported instead of inferring it from `health_diagnostics`.
 
-`scheduled_tasks` and `event_automation` are true when the normal API enables its schema-checked automation routes. They describe finite UTC schedules and bounded event rules under live delegated authority, not worker health, notifications or runtime certification. An embedding that omits those routes reports both false. See [automation semantics](automation-development.md).
+`cold_backups` advertises the cold backup submission and lookup routes.
+These require the current project grants, an approved profile and an eligible
+workspace for submission. AVAILABLE refers to the exported backup. Public
+restore remains gated separately by `backup_restore`. The console offers a
+schedule draft only with a recognized automation contract advertising BACKUP.
+Opening this draft grants no authority and sends no mutation.
+
+`scheduled_tasks` and `event_automation` are true when the normal API enables its schema-checked automation routes. They describe finite UTC and explicit local schedules and bounded event rules under live delegated authority, not worker health, notifications or runtime certification. An embedding that omits those routes reports both false. See [automation semantics](automation-development.md).
 
 `automation_notifications` is true only when the normal API mounts its
 schema-checked project exception inbox. Migration 0042 derives durable notices
@@ -63,26 +70,26 @@ from newly committed FAILED / OUTCOME_UNKNOWN run events. Microservices can
 page/read notices and acknowledge receipt with the original key and ETag;
 acknowledgement does not repair or retry a run. Current `automations:read` and
 `automations:write` authority still applies. An absent or false flag means the
-inbox is unavailable; it does not alter the version 1 `automation` object or
+inbox is unavailable; it does not alter the versioned `automation` object or
 assert email/webhook delivery, worker health or cloud certification. See
 [inbox installation and API semantics](automation-notifications.md).
 
 The top-level `automation` key is always present. It is `null` when those routes
-are not mounted; otherwise it contains the version 1 automation contract. Older
+are not mounted; otherwise it contains the version 2 automation contract. Older
 responses without this additive key do not establish a recognized creation
 contract. Existing clients that tolerate additional JSON fields can ignore it;
 strict third-party decoders must update their response schema. The current console
-requires a valid version 1 contract for new policies and explicit resume.
+accepts version 1 (UTC only) and version 2 for new policies and explicit resume.
 
 Roll out the backend contract to every API replica before deploying the new
 console. Against an older backend without this field, the new console blocks
 creation and resume while preserving otherwise authorized reads, pause/revoke
 and explicit reconciliation of already journaled requests.
 
-| Contract field | Version 1 meaning |
+| Contract field | Version 2 meaning |
 | --- | --- |
-| `supported_actions` / `supported_triggers` | START, STOP, RESTART, DELETE, RENEW, EXECUTE, BACKUP; ONCE, CRON_UTC, EVENT. DELETE preserves the workspace. |
-| `clock` / `time_zone` / `cron` | PostgreSQL owns deadlines; UTC only, seven fields, second `0`, year `*`, intersecting day-of-month/day-of-week. |
+| `supported_actions` / `supported_triggers` | START, STOP, RESTART, DELETE, RENEW, EXECUTE, BACKUP; ONCE, CRON_UTC, CRON_LOCAL, EVENT. DELETE preserves the workspace. |
+| `clock` / `time_zone` / `cron` | PostgreSQL owns deadlines; the default clock is UTC and CRON_LOCAL takes an explicit IANA zone, seven fields, second `0`, year `*`, intersecting day-of-month/day-of-week. |
 | `missed_run_policy` / `skipped_runs_consume_budget` | At most one occurrence within grace, otherwise one skipped span; skipped runs consume the finite budget. |
 | `known_automated_events_retrigger` | False; known automation-originated events do not feed rules back into themselves. |
 | `outcome_unknown_policy` | Reconcile the original run and intent; no replacement key or automatic fresh execution. |

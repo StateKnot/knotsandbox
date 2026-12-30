@@ -95,3 +95,47 @@ fn outage_skips_to_one_future_occurrence_and_exact_deadline_is_expired() {
         Err(RuleError::NoOccurrence)
     );
 }
+
+#[test]
+fn named_timezone_trigger_is_an_explicit_alternative_to_utc() {
+    use sandbox_platform::automation::AutomationTrigger;
+    let wire = serde_json::json!({"kind":"CRON_LOCAL","time_zone":"America/New_York","expression":"0 30 1 * * * *"});
+    let rule: AutomationTrigger = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(serde_json::to_value(rule).unwrap(), wire);
+    assert!(serde_json::from_value::<AutomationTrigger>(serde_json::json!({"kind":"CRON_UTC","time_zone":"America/New_York","expression":"0 30 1 * * * *"})).is_err());
+}
+
+#[test]
+fn local_recurrence_skips_gaps_and_never_repeats_an_ambiguous_wall_minute() {
+    let ends = t("2027-02-01T00:00:00Z");
+    let early = UtcCron::in_zone("0 30 2 * * * *", "America/New_York").unwrap();
+    assert_eq!(
+        early.next_after(t("2026-03-07T07:30:00Z"), ends).unwrap(),
+        t("2026-03-09T06:30:00Z")
+    );
+    let fold = UtcCron::in_zone("0 30 1 * * * *", "America/New_York").unwrap();
+    let first = t("2026-11-01T05:30:00Z");
+    assert_eq!(
+        fold.next_after(t("2026-11-01T00:00:00Z"), ends).unwrap(),
+        first
+    );
+    for after in [first, t("2026-11-01T06:04:00Z")] {
+        assert_eq!(
+            fold.next_after(after, ends).unwrap(),
+            t("2026-11-02T06:30:00Z")
+        );
+    }
+    assert_eq!(
+        fold.next_after(t("2026-11-01T00:00:00Z"), first),
+        Err(RuleError::NoOccurrence)
+    );
+    let asia = UtcCron::in_zone("0 0 9 * * * *", "Asia/Shanghai").unwrap();
+    assert_eq!(
+        asia.next_after(t("2026-12-31T00:55:00Z"), ends).unwrap(),
+        t("2026-12-31T01:00:00Z")
+    );
+    assert_eq!(asia.expression(), "TZ=Asia/Shanghai 0 0 9 * * * *");
+    for zone in ["local", "EST", "UTC+8", "America/Unknown", "Asia/Shanghai "] {
+        assert!(UtcCron::in_zone("0 30 1 * * * *", zone).is_err());
+    }
+}

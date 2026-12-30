@@ -11,7 +11,7 @@ const ACTIONS = [
   "EXECUTE",
   "BACKUP",
 ];
-const TRIGGERS = ["ONCE", "CRON_UTC", "EVENT"];
+const TRIGGERS = ["ONCE", "CRON_UTC", "CRON_LOCAL", "EVENT"];
 const NIL = "00000000-0000-0000-0000-000000000000";
 export type AutomationContract = NonNullable<
   Schema["Capabilities"]["automation"]
@@ -52,9 +52,14 @@ export function automationContract(value: unknown): AutomationContract | null {
       return r[field] === minimum && r.maximum === maximum;
     };
     if (
-      v.schema_version !== 1 ||
+      (v.schema_version !== 1 && v.schema_version !== 2) ||
       !choices(v.supported_actions, ACTIONS) ||
-      !choices(v.supported_triggers, TRIGGERS) ||
+      !choices(
+        v.supported_triggers,
+        v.schema_version === 1
+          ? TRIGGERS.filter((t) => t !== "CRON_LOCAL")
+          : TRIGGERS,
+      ) ||
       v.clock !== "POSTGRESQL" ||
       v.time_zone !== "UTC" ||
       cron.field_count !== 7 ||
@@ -367,6 +372,7 @@ export function buildCreateAutomation(
       trigger = { kind: "ONCE", at };
       break;
     }
+    case "CRON_LOCAL":
     case "CRON_UTC": {
       const input = text(form, "cron_expression");
       if (
@@ -383,7 +389,16 @@ export function buildCreateAutomation(
       )
         invalid();
       // Full cron grammar, next occurrence and live delegation authority remain server checks.
-      trigger = { kind: "CRON_UTC", expression: parts.join(" ") };
+      const expression = parts.join(" ");
+      if (text(form, "trigger_kind") === "CRON_LOCAL") {
+        const time_zone = text(form, "time_zone");
+        if (
+          time_zone.length > 64 ||
+          !/^(UTC|[A-Za-z0-9_+-]+(\/[A-Za-z0-9_+-]+)+)$/.test(time_zone)
+        )
+          invalid();
+        trigger = { kind: "CRON_LOCAL", time_zone, expression };
+      } else trigger = { kind: "CRON_UTC", expression };
       break;
     }
     case "EVENT": {
@@ -526,9 +541,12 @@ export function scopedAutomation(
         v.cron_expression !== null ||
         v.event_type !== null ||
         v.event_aggregate_id !== null
-      : v.trigger_kind === "CRON_UTC"
+      : v.trigger_kind === "CRON_UTC" || v.trigger_kind === "CRON_LOCAL"
         ? v.scheduled_at !== null ||
           typeof v.cron_expression !== "string" ||
+          (v.trigger_kind === "CRON_LOCAL"
+            ? !/^TZ=[A-Za-z0-9_+\/-]{1,64} 0 /.test(v.cron_expression)
+            : v.cron_expression.startsWith("TZ=")) ||
           v.event_type !== null ||
           v.event_aggregate_id !== null
         : v.scheduled_at !== null ||

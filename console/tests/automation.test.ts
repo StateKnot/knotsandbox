@@ -35,6 +35,7 @@ function form(action = "STOP", trigger = "ONCE"): FormData {
     trigger_kind: trigger,
     once_at: "2026-10-10T00:02:00.000001Z",
     cron_expression: "0 */15 * * * * *",
+    time_zone: "Asia/Shanghai",
     event_type: "instance.started",
     aggregate_id: instance,
     delegation_expires_at: "2026-10-10T01:00:00.123456Z",
@@ -62,7 +63,7 @@ const invalid = (work: () => unknown) =>
   );
 
 test("creation requires a complete recognized deployment contract; API-only assurance never grants permissions", () => {
-  assert.equal(contract.schema_version, 1);
+  assert.equal(contract.schema_version, 2);
   assert.equal(contract.assurance, "API_CONTRACT_ONLY");
   const reordered = structuredClone(automationCapability);
   reordered.supported_actions.reverse();
@@ -72,7 +73,7 @@ test("creation requires a complete recognized deployment contract; API-only assu
     null,
     undefined,
     {},
-    { ...automationCapability, schema_version: 2 },
+    { ...automationCapability, schema_version: 3 },
     { ...automationCapability, assurance: "CLOUD_CERTIFIED" },
     { ...automationCapability, clock: "BROWSER" },
     { ...automationCapability, time_zone: "Asia/Shanghai" },
@@ -148,7 +149,7 @@ test("contract name limit counts UTF-8 bytes and finite delegation uses an exclu
   );
 });
 
-test("seven formal actions and three explicit UTC trigger shapes produce bounded API bodies", () => {
+test("seven formal actions and four explicit trigger shapes produce bounded API bodies", () => {
   for (const action of [
     "START",
     "STOP",
@@ -158,7 +159,7 @@ test("seven formal actions and three explicit UTC trigger shapes produce bounded
     "EXECUTE",
     "BACKUP",
   ]) {
-    for (const trigger of ["ONCE", "CRON_UTC", "EVENT"]) {
+    for (const trigger of ["ONCE", "CRON_UTC", "CRON_LOCAL", "EVENT"]) {
       const result = buildCreateAutomation(
         form(action, trigger),
         contract,

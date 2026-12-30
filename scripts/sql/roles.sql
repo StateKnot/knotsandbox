@@ -39,6 +39,7 @@ GRANT SELECT(tenant_id,project_id,instance_id,generation,launch_id,cluster_epoch
 GRANT SELECT ON event_stream_heads,event_stream_positions TO sandbox_app;
 GRANT SELECT ON tenant_principals,management_receipts TO sandbox_app;
 GRANT INSERT ON management_receipts TO sandbox_app;
+GRANT SELECT,INSERT,UPDATE(version,tags) ON instance_tags TO sandbox_app;
 GRANT SELECT,INSERT,UPDATE ON instance_idle_policies TO sandbox_app;
 GRANT SELECT,INSERT,UPDATE(version,timeout_seconds) ON project_idle_defaults TO sandbox_app;
 GRANT SELECT,INSERT ON instance_idle_origins TO sandbox_app;

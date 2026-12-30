@@ -72,10 +72,8 @@ function validate(segment: Segment, request: AuditExportRequest, start: string, 
   }
 }
 
-/** Retrieve one verified segment. Persist its original bytes before advancing to next. */
-export async function downloadAuditSegment(client: SandboxClient, request: AuditExportRequest) {
-  request = { ...request };
-  const { tenantId, from, until, fromId, signal } = request;
+function bounds(request: AuditExportRequest) {
+  const { tenantId, from, until, fromId } = request;
   let start: string, end: string;
   try {
     start = key(from, fromId === undefined ? zero : fromId);
@@ -86,6 +84,14 @@ export async function downloadAuditSegment(client: SandboxClient, request: Audit
   } catch {
     throw new Error("INVALID_AUDIT_QUERY");
   }
+  return { start, end };
+}
+
+/** Retrieve one verified segment. Persist its original bytes before advancing to next. */
+export async function downloadAuditSegment(client: SandboxClient, request: AuditExportRequest) {
+  request = { ...request };
+  bounds(request);
+  const { tenantId, from, until, fromId, signal } = request;
   const header = { "X-Tenant-ID": tenantId };
   const query = { from, until, ...(fromId !== undefined ? { from_id: fromId } : {}) };
   const options = { parseAs: "arrayBuffer" as const, ...(signal ? { signal } : {}) };
@@ -97,10 +103,17 @@ export async function downloadAuditSegment(client: SandboxClient, request: Audit
   if (result.response.status !== 200 || !result.data) {
     throw new AuditExportError(result.response.status, result.error?.code ?? "AUDIT_DOWNLOAD_FAILED");
   }
-  const bytes = new Uint8Array(result.data);
+  return verifyAuditSegment(request, new Uint8Array(result.data), result.response.headers.get("content-digest"));
+}
+
+/** Offline recovery must check the same scope, cursor, shape and digest as a network read. */
+export async function verifyAuditSegment(request: AuditExportRequest, input: Uint8Array, expectedDigest: string | null) {
+  request = { ...request };
+  const { start, end } = bounds(request);
+  const bytes = new Uint8Array(input);
   const hash = await crypto.subtle.digest("SHA-256", bytes);
   const contentDigest = "sha-256=:" + btoa(String.fromCharCode(...new Uint8Array(hash))) + ":";
-  if (result.response.headers.get("content-digest") !== contentDigest) {
+  if (expectedDigest !== contentDigest) {
     throw new Error("AUDIT_DIGEST_MISMATCH");
   }
   let segment: Segment;

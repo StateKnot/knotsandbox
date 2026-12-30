@@ -721,3 +721,92 @@ execution, physical volumes, orphan inventory and the separate 24-hour upload cl
 retained job in each scope. Historical launches whose old worker allocated upload
 bytes during startup require reconciliation. The new worker leaves that reservation
 to [file cleanup](../../docs/file-transfers.md) and never rewrites old receipts.
+
+## Operator jobs
+
+Build the SDK first. Use Node 24.19+ on a POSIX host. Each command runs once.
+A local scheduler supplies operator-managed JSON through stdin, with a fresh
+`token` and `tenantId` on every call. Never take the destination, credentials,
+job identities or spool paths from tenant event data. Give each owner a private
+absolute directory (0700) on local persistent storage. Avoid overlapping ticks.
+Back up the SQLite ledger. Protect stdout like operational metadata and alert
+on missing invocations, failures and sustained backlog. Exit 1 requires
+investigation. Exit 2 indicates actionable work as described below.
+
+### Scheduled audit export
+
+Run `node examples/audit-schedule.mjs run /vault /spool https://api.example.org`.
+Supply a UUID `scheduleId`, `scope` (tenant or project), `projectId` for project
+scope only, a UTC hour boundary such as `"start":"2026-10-01T00:00:00.000Z"`,
+`retentionDays` (1–3650) and `maxLagSeconds` (1–31536000). Schedule at least
+once per minute. Reinvoke to drain MORE and BEHIND. One tick fetches at most
+one page. It closes hours five minutes after the boundary and rescans the
+preceding hour. Longer commit delays need a fresh backfill schedule. Duplicate
+rows are checked across scans. CONFLICT preserves evidence and stops progress.
+Conflict or lag at the configured limit returns exit 2.
+
+Keep the 0700 vault separate from the spool. Each completed hour produces a
+content-addressed manifest with original verified pages, previous manifest and
+minimum retention date. Copy receipts to independently protected storage.
+Run `node examples/audit-schedule.mjs verify /vault MANIFEST_SHA256` offline
+against a trusted receipt and follow `previous` to check older windows.
+The writer never deletes published objects or overwrites existing content.
+Provision immutable storage, replication, monitoring and retention locks at
+the storage layer. Overlapping windows can share an object. Preserve it through
+the latest applicable retention date and any legal hold. Size both spool and
+vault for the full retention period.
+
+### Signed event forwarding
+
+Run `node examples/event-delivery.mjs /spool https://api.example.org` with
+`subscriptionId` and `projectId` UUIDs, optional `instanceId`, operator-approved
+`url` (HTTPS port 443, DNS name, no credentials or query), a pinned public
+IPv4 `address`, `keyId` and `key` (32 independently random bytes as lowercase
+hex). Restrict network egress to the approved receiver and API. The caller
+owns registration. Changing target or scope requires a new subscription.
+A new subscription starts at retained history. Keep the receiver idempotent
+across deliberate replays and managed subscription changes.
+
+One invocation waits up to 20 seconds for the next event. On delivery it
+sends a JSON envelope of public metadata without a bearer token, follows no
+redirects and consumes no response body. The receiver must validate the raw
+UTF-8 body before parsing, check the expected subscription and scope and
+atomically deduplicate by subscription and event ID. Acknowledge with 2xx
+only after committing. Use `verifyDelivery({body,timestamp,keyId,signature},keys)`
+from the example. Read the last three fields from `X-Knot-Sent-Ms` (integer),
+`X-Knot-Key` and `X-Knot-Signature-V1`. The HMAC-SHA256 input is
+`v1.<milliseconds>.<keyId>.<original body>`. The verifier allows five minutes
+of clock skew. Install a second key with a new ID on the receiver, switch
+the sender, then retire the old key after in-flight requests have drained.
+
+A crash can redeliver. Only a successful receiver response advances past
+the event. Retry opens an authorized stream again. The next poll returns
+the same pending ID during backoff. Transport failures, 408, 429 and 5xx
+back off from 5 seconds, up to eight attempts. Exit 2 reports a pending
+delivery. BLOCKED needs an explicit `redrive` equal to the pending event UUID.
+The last 64 failures exclude request bodies. On expired cursors or inconsistent
+replay reconcile retained history before starting a new subscription.
+
+### Metric alert polling
+
+Run `node examples/metric-alert.mjs /spool https://api.example.org` every 15 s.
+Supply UUIDs `ruleId`, `projectId`, `instanceId`, a positive numeric `threshold`
+and a supported metric from the preview in the monitoring tab. Use the
+metric's native units. A changed threshold requires a new rule. Both
+instance and metric reads must succeed for the current running generation.
+A stopped instance or denied read requires operator handling. A failed query
+does not clear an incident.
+
+Three distinct fresh samples at or above threshold open an incident. Three
+missing or stale grid points report NO_DATA. Only three independent fresh
+samples below threshold confirm recovery. Partial evidence holds the prior
+incident. The next launch starts with a separate incident identity. Supply
+`acknowledge` or `silence` with the current incident UUID. Silence also requires
+`silenceSeconds` between 1 and 86400. Acknowledgement records ownership.
+Silence suppresses subsequent signal changes until expiry, preserving queued
+messages and recovery. Exit 2 means the oldest notification is ready for
+the caller. Persist `delivery.id` with the receiver's effects and supply
+`delivered` with that ID on the following tick. The local ledger retains
+64 transitions and up to 128 outstanding notifications. A full queue stops
+progress until delivery is confirmed. This is a single-owner integration
+using existing read APIs. Management commands are local to the operator.

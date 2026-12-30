@@ -129,6 +129,10 @@ pub fn router_with_automations(
             "/v1/instances/{id}",
             get(get_instance).delete(delete_instance),
         )
+        .route(
+            "/v1/instances/{id}/tags",
+            axum::routing::put(replace_instance_tags),
+        )
         .route("/v1/instances/{id}/details", get(get_instance_details))
         .route(
             "/v1/instances/{id}/idle-policy",
@@ -412,6 +416,7 @@ async fn get_instance(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct InstanceQuery {
+    tag: Option<String>,
     q: Option<String>,
     project_id: Uuid,
     limit: Option<i64>,
@@ -428,6 +433,13 @@ async fn list_instances(
     let limit = query.limit.unwrap_or(50);
     if !(1..=100).contains(&limit) {
         return Err(ApiError::invalid("limit must be 1..100"));
+    }
+    if query
+        .tag
+        .as_deref()
+        .is_some_and(|tag| !crate::instance_tags::valid(tag))
+    {
+        return Err(ApiError::invalid("Invalid tag"));
     }
     if query.q.as_ref().is_some_and(|term| {
         !(1..=63).contains(&term.len())
@@ -447,6 +459,7 @@ async fn list_instances(
             limit + 1,
             query.after,
             query.q.as_deref(),
+            query.tag.as_deref(),
         )
         .await?;
     let next = if rows.len() > limit as usize {
@@ -882,6 +895,31 @@ async fn set_project_idle_policy(
         )
         .await?;
     Ok(([("etag", format!("\"{}\"", policy.version))], Json(policy)).into_response())
+}
+
+async fn replace_instance_tags(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    path: Result<Path<Uuid>, PathRejection>,
+    payload: Result<Json<crate::instance_tags::ReplaceTags>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Path(id) = path.map_err(|_| ApiError::invalid("Resource id must be a UUID"))?;
+    let actor = actor(&state, &headers).await?;
+    let result = state
+        .database
+        .replace_tags(
+            &actor,
+            id,
+            json_body(payload)?,
+            request::idempotency_key(&headers)?,
+            request::expected_version(&headers)?,
+        )
+        .await?;
+    Ok((
+        [("etag", format!("\"{}\"", result.tag_set.version))],
+        Json(result),
+    )
+        .into_response())
 }
 
 async fn get_idle_policy(

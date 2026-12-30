@@ -50,6 +50,8 @@ pub struct ApiFeatures {
     pub event_automation: bool,
     /// Project anomaly inbox and acknowledgement; no external delivery claim.
     pub automation_notifications: bool,
+    /// Cold backup creation and status reads. A restore requires separate certification.
+    pub cold_backups: bool,
     pub backup_restore: bool,
 }
 #[derive(Debug, Serialize, Deserialize)]
@@ -136,6 +138,7 @@ impl Database {
                 scheduled_tasks: false,
                 event_automation: false,
                 automation_notifications: false,
+                cold_backups: true,
                 backup_restore: false,
             },
             flavors: [Flavor::Cpu1Mem2, Flavor::Cpu2Mem4, Flavor::Cpu4Mem8]

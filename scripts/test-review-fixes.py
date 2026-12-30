@@ -73,7 +73,7 @@ SUITES = [
 ]
 # A broader local acceptance caller may supply exact expected counts. The
 # standalone review matrix retains its established selection and resources.
-EXPECTED_COUNTS = {"file_transfers": 26, "checksum_worker": 3, "capabilities": 8, "bootstrap": 8, "grants": 5, "fresh_database_setup": 1, "output_startup": 1, "resource_accounting": 9, "resource_accounting_http": 9, "timers": 9, "pod_observation": 8, "pod_observation_http": 1, "db_cancellation": 1, "bff_pg": 6, "automation_upgrade": 1, "worker_dispatch": 4, "worker_continuation": 6}
+EXPECTED_COUNTS = {"file_transfers": 26, "checksum_worker": 3, "capabilities": 9, "bootstrap": 8, "grants": 5, "fresh_database_setup": 1, "output_startup": 1, "resource_accounting": 9, "resource_accounting_http": 9, "timers": 9, "pod_observation": 8, "pod_observation_http": 1, "db_cancellation": 1, "bff_pg": 6, "automation_upgrade": 1, "worker_dispatch": 4, "worker_continuation": 6}
 
 
 def public_fingerprints():
@@ -199,8 +199,8 @@ def run(args):
             sql.append("CREATE ROLE " + role + " LOGIN NOINHERIT NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE PASSWORD '" + password + "';")
         fixture.invoke(psql, env=psql_env, text="\n".join(sql))
         expected = [{"version": int(path.name.split("_", 1)[0]), "success": True, "checksum": hashlib.sha384(path.read_bytes()).hexdigest()} for path in sorted((ROOT / "migrations").glob("*.sql"))]
-        if [row["version"] for row in expected] != [*range(1, 38), *range(39, 58)]:
-            raise RuntimeError("review requires real formal migrations 1..37+39..57, never 38")
+        if [row["version"] for row in expected] != [*range(1, 38), *range(39, 60)]:
+            raise RuntimeError("review requires real formal migrations 1..37+39..59, never 38")
         for index, (name, target, filter_name, required) in enumerate(SUITES, 1):
             if not re.fullmatch(r"[a-z][a-z0-9_]{0,39}", name):
                 raise RuntimeError("interface suite name invalid")

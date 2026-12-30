@@ -11,7 +11,7 @@ const client = createSandboxClient({
 });
 try {
   const capabilities = await client.GET("/v1/capabilities", { params: { query: { project_id: projectId } } });
-  if (capabilities.error || capabilities.response.status !== 200 || capabilities.data?.automation?.schema_version !== 1) throw new Error("CAPABILITY_CONTRACT_UNAVAILABLE");
+  if (capabilities.error || capabilities.response.status !== 200 || capabilities.data?.automation?.schema_version !== 2) throw new Error("CAPABILITY_CONTRACT_UNAVAILABLE");
   const result = await waitAutomationRun(client, tenantId, runId, { timeoutMs, pollIntervalMs: 50 });
   const run = result.kind === "timeout" ? result.lastObserved : result.run;
   process.stdout.write(JSON.stringify({ kind: result.kind, status: run?.status, automation: capabilities.data.automation }));

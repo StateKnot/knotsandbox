@@ -247,9 +247,16 @@ export async function accountConsole(page, config, coordinate) {
   await grant.getByLabel('授权动作', { exact: true }).selectOption('sessions:create');
   await grant.getByText(/instances:hard_stop.*控制台须配置终端网关，微服务直连独立终端网关/).waitFor();
   await grant.getByLabel('授权无到期时间', { exact: true }).uncheck();
+  // Exercise a nonzero fractional second with a trailing zero on every run.
+  // Chromium normalizes .120 to .12 before Playwright checks the value.
   const until = new Date(Date.now() + 120000);
+  until.setUTCMilliseconds(120);
   const localTime = new Date(until.getTime() - until.getTimezoneOffset() * 60000);
-  await grant.getByLabel('授权到期时间', { exact: true }).fill(localTime.toISOString().slice(0, -1));
+  const expiryField = grant.getByLabel('授权到期时间', { exact: true });
+  const canonicalExpiry = localTime.toISOString().slice(0, -1).replace(/\.?0+$/, '').replace(/:00$/, '');
+  await expiryField.fill(canonicalExpiry);
+  assert.equal(await expiryField.inputValue(), canonicalExpiry);
+  step('TERMINAL_GRANT_EXPIRY_FILLED');
   const terminalPending = page.waitForResponse((r) => match(r, 'POST', `/v1/projects/${config.project}/grants`));
   await grant.getByRole('button', { name: '创建项目授权', exact: true }).click();
   const issued = await terminalPending;

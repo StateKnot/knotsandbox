@@ -538,3 +538,99 @@ async fn instance_search_filters_before_pagination_and_rechecks_read_after_wait(
     keys.abort();
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires an isolated, migrated PostgreSQL and a loopback JWKS listener"]
+async fn instance_tags_are_scoped_versioned_searchable_and_revocable() -> anyhow::Result<()> {
+    let _serial = support::serial().await;
+    let f = Fixture::new(10).await?;
+    let tenant = f.actor.tenant_id;
+    let project = f.request.project_id;
+    let id = f
+        .create("tag-target")
+        .await
+        .map_err(support::api_failure)?
+        .body
+        .resource
+        .id;
+    let (app, token, keys) = signed_app(
+        &f,
+        ScopeProfile::ActionScopes,
+        "sandbox:access instances:read instances:tag",
+    )
+    .await?;
+    let details = format!("/v1/instances/{id}/details");
+    let initial = get(&app, &token, tenant, &details, StatusCode::OK).await?;
+    assert_eq!(initial["tag_set"], json!({"version":"1","tags":[]}));
+    assert_eq!(initial["maintenance_impact"], "NONE_RECORDED");
+    let put = |key: &'static str, version: u32, tags: Value, expected: StatusCode| {
+        let service = app.clone();
+        let request = Request::builder()
+            .method("PUT")
+            .uri(format!("/v1/instances/{id}/tags"))
+            .header("authorization", format!("Bearer {token}"))
+            .header("x-tenant-id", tenant.to_string())
+            .header("content-type", "application/json")
+            .header("idempotency-key", key)
+            .header("if-match", format!("\"{version}\""))
+            .body(Body::from(json!({"tags":tags}).to_string()));
+        async move {
+            let response = service.oneshot(request?).await?;
+            let status = response.status();
+            let value: Value =
+                serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+            assert_eq!(status, expected, "{value}");
+            anyhow::Ok(value)
+        }
+    };
+    let change = json!(["nightly", "ci"]);
+    put("change", 1, change.clone(), StatusCode::NOT_FOUND).await?;
+    let mut tx = f.owner_transaction().await?;
+    sqlx::query("INSERT INTO grants(tenant_id,project_id,principal_id,action) VALUES($1,$2,$3,'instances:tag')")
+        .bind(tenant).bind(project).bind(f.actor.principal_id).execute(&mut *tx).await?;
+    tx.commit().await?;
+    for bad in [
+        json!(["foo", "foo"]),
+        json!(["a b"]),
+        json!([""]),
+        json!(["-"]),
+        json!(["t".repeat(33)]),
+        json!(vec!["tag"; 17]),
+    ] {
+        put("bad", 1, bad, StatusCode::BAD_REQUEST).await?;
+    }
+    let first = put("change", 1, change.clone(), StatusCode::OK).await?;
+    assert_eq!(
+        first["tag_set"],
+        json!({"version":"2","tags":["ci","nightly"]})
+    );
+    assert_eq!(first["instance_id"], json!(id));
+    assert_eq!(first["project_id"], json!(project));
+    put("change", 1, json!([]), StatusCode::CONFLICT).await?;
+    put("stale", 1, json!([]), StatusCode::PRECONDITION_FAILED).await?;
+    let path = format!("/v1/instances?project_id={project}&tag=ci&limit=1");
+    let result = get(&app, &token, tenant, &path, StatusCode::OK).await?;
+    assert_eq!(result["items"][0]["id"], json!(id));
+    let current = get(&app, &token, tenant, &details, StatusCode::OK).await?;
+    assert_eq!(current["tag_set"], first["tag_set"]);
+    assert_eq!(
+        current["instance"]["spec_version"],
+        initial["instance"]["spec_version"]
+    );
+    let reset = put("clear", 2, json!([]), StatusCode::OK).await?;
+    assert_eq!(reset["tag_set"], json!({"version":"3","tags":[]}));
+    assert_eq!(
+        first,
+        put("change", 1, change.clone(), StatusCode::OK).await?
+    );
+    assert_eq!(
+        get(&app, &token, tenant, &path, StatusCode::OK).await?["items"],
+        json!([])
+    );
+    let mut tx = f.owner_transaction().await?;
+    sqlx::query("UPDATE grants SET enabled=false WHERE tenant_id=$1 AND project_id=$2 AND action='instances:tag'").bind(tenant).bind(project).execute(&mut *tx).await?;
+    tx.commit().await?;
+    put("change", 1, change, StatusCode::NOT_FOUND).await?;
+    keys.abort();
+    Ok(())
+}

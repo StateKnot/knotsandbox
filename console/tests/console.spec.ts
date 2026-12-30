@@ -599,6 +599,12 @@ test("control-plane diagnosis reports progress without operation reads, reopen f
     "data-instance-id",
     instance,
   );
+  await expect(
+    panel.getByRole("button", { name: "查看实例与租约" }),
+  ).toHaveCount(1);
+  await expect(
+    panel.getByRole("table", { name: "诊断检查" }).getByRole("button"),
+  ).toHaveCount(1);
   const terminalReads = reads;
   await page.waitForTimeout(2200);
   expect(reads).toBe(terminalReads);

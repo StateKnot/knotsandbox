@@ -356,6 +356,8 @@ async fn matched_chain(
         &job,
         &source.f.base,
         &w.objects,
+        &source.f.backup,
+        claim,
     ))
     .await?;
     source

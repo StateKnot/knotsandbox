@@ -379,3 +379,37 @@ test("an unsupported pressure series stays missing and a permission-hidden refre
     panel.getByText("HOST_VM_RUNTIME", { exact: false }),
   ).toHaveCount(0);
 });
+
+test("capacity comparison uses one shared window, preserves gaps, and rejects a new launch", async ({
+  page,
+}) => {
+  let switched = false;
+  const requests = new Set<string>();
+  const panel = await openMetrics(page, async (route, url) => {
+    const metric = url.searchParams.get("metric")!;
+    const capacity = metric === "VM_CPU_CAPACITY_CORES";
+    const result = response(metric, "cores", false, capacity ? [1, 2] : [0, 3]);
+    const start = Date.parse(url.searchParams.get("start")!);
+    requests.add(String(start));
+    result.series.points.forEach((p, i) => {
+      p.evaluated_at = new Date(start + i * 15000).toISOString();
+      if (p.observed_at) p.observed_at = p.evaluated_at;
+    });
+    if (switched && capacity) result.launch_id = tenant;
+    await route.fulfill({ json: result });
+  });
+  await expect(panel).toContainText("有效点 2 / 4");
+  await panel.getByText("预览告警规则", { exact: true }).click();
+  await panel.getByLabel("告警上限（核）", { exact: true }).fill("1");
+  await expect(
+    panel.getByText("证据不足，无法判定", { exact: true }),
+  ).toBeVisible();
+  requests.clear();
+  await panel.getByRole("button", { name: "对照宿主容量" }).click();
+  await expect(panel).toContainText("150.00%");
+  expect(requests.size).toBe(1);
+  switched = true;
+  await panel.getByRole("button", { name: "查询最近 15 分钟" }).click();
+  await expect(panel).toContainText("没有可配对的容量样本");
+  await expect(panel).not.toContainText("150.00%");
+});

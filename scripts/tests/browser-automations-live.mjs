@@ -62,11 +62,11 @@ export async function automationsConsole(page, config, coordinate) {
     assert.equal(capabilities.body.api_features.scheduled_tasks, true);
     assert.equal(capabilities.body.api_features.event_automation, true);
     assert.equal(capabilities.body.api_features.automation_notifications, true);
-    assert.equal(capabilities.body.automation.schema_version, 1);
+    assert.equal(capabilities.body.automation.schema_version, 2);
     assert.equal(capabilities.body.automation.assurance, 'API_CONTRACT_ONLY');
     assert.equal(capabilities.body.automation.time_zone, 'UTC');
     assert.deepEqual(capabilities.body.automation.supported_actions, ['START', 'STOP', 'RESTART', 'DELETE', 'RENEW', 'EXECUTE', 'BACKUP']);
-    assert.deepEqual(capabilities.body.automation.supported_triggers, ['ONCE', 'CRON_UTC', 'EVENT']);
+    assert.deepEqual(capabilities.body.automation.supported_triggers, ['ONCE', 'CRON_UTC', 'CRON_LOCAL', 'EVENT']);
     assert.equal(capabilities.body.runtime_certification, 'NOT_ASSERTED');
     step('REAL_COOKIE_INBOX_BASELINE');
     await page.getByRole('button', { name: '自动化通知', exact: true }).click();

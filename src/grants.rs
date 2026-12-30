@@ -23,6 +23,7 @@ pub const PROJECT_ACTIONS: &[&str] = &[
     "instances:stop",
     "instances:restart",
     "instances:renew",
+    "instances:tag",
     "instances:delete",
     "instances:hard_stop",
     "workspaces:read",

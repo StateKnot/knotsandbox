@@ -95,8 +95,8 @@ def owned_postgres(evidence_dir: Path, identity_env_file: Path | None = None):
         expected = [{"version": int(path.name.split("_", 1)[0]), "success": True,
                      "sha384": hashlib.sha384(path.read_bytes()).hexdigest()}
                     for path in sorted((ROOT / "migrations").glob("*.sql"))]
-        if [entry["version"] for entry in expected] != [*range(1, 38), *range(39, 58)]:
-            raise RuntimeError("chain fixture requires exact formal migrations 1..37+39..57")
+        if [entry["version"] for entry in expected] != [*range(1, 38), *range(39, 60)]:
+            raise RuntimeError("chain fixture requires exact formal migrations 1..37+39..59")
         image = fixture.approved_image()
         receipt["postgresImage"] = image
         docker, environment = fixture.local_docker()
@@ -171,10 +171,12 @@ def owned_postgres(evidence_dir: Path, identity_env_file: Path | None = None):
                 exists = invoke(command, env=owner_env, text="SELECT to_regclass('public._sqlx_migrations') IS NOT NULL;")
                 if exists != "t":
                     raise RuntimeError("normal SQLx ledger was not installed")
+                # Read the complete expected ledger and one sentinel row so an
+                # extra migration cannot be hidden by truncating the result.
                 ledger = json.loads(invoke(command, env=owner_env, text=(
                     "SELECT coalesce(jsonb_agg(jsonb_build_object('version',version,'success',success,"
                     "'sha384',encode(substring(checksum FOR 49),'hex')) ORDER BY version),'[]'::jsonb) "
-                    "FROM (SELECT version,success,checksum FROM _sqlx_migrations ORDER BY version LIMIT 56) bounded;")))
+                    f"FROM (SELECT version,success,checksum FROM _sqlx_migrations ORDER BY version LIMIT {len(expected) + 1}) bounded;")))
                 receipt["schemaLedger"] = ledger
                 receipt["migrationLedgerMatchesSources"] = ledger == expected
                 if ledger != expected:

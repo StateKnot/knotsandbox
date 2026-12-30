@@ -747,3 +747,54 @@ test("instance search keeps its filter through paging and resets the cursor for 
     [null, null],
   ]);
 });
+
+test("instance tags have their own version, maintenance notice and exact filter", async ({
+  page,
+}) => {
+  let tags = ["blue"],
+    version = 9007199254740993n;
+  await enter(page, async (route, path) => {
+    expect(path).toBe(`/v1/instances/${instance}/tags`);
+    const req = route.request();
+    expect(req.method()).toBe("PUT");
+    expect(req.headers()["if-match"]).toBe(`"${version}"`);
+    tags = req.postDataJSON().tags;
+    version++;
+    await route.fulfill({
+      headers: { etag: `"${version}"` },
+      json: {
+        tenant_id: tenant,
+        project_id: project,
+        instance_id: instance,
+        tag_set: { tags, version: String(version) },
+        idempotency_expires_at: time(4200),
+      },
+    });
+  });
+  await page.route("**/v1/instances/*/details", (route) =>
+    route.fulfill({
+      json: {
+        ...detail,
+        instance: task,
+        maintenance_impact: "PLATFORM_SAFE_MODE",
+        tag_set: { version: String(version), tags },
+        lifecycle_observation: { freshness: "HISTORICAL" },
+      },
+    }),
+  );
+  await page.getByRole("button", { name: resource.name, exact: true }).click();
+  await expect(page.getByText(/平台处于安全模式，/)).toBeVisible();
+  const input = page.getByLabel("实例标签", { exact: true });
+  await expect(input).toHaveValue("blue");
+  await input.fill("api, ci");
+  await page.getByRole("button", { name: "保存标签" }).click();
+  await expect(input).toHaveValue("api, ci");
+  await expect(page.getByText(/回执已确认/)).toBeVisible();
+  expect(tags).toEqual(["api", "ci"]);
+  await page.getByLabel("按标签筛选").fill("ci");
+  const requested = page.waitForRequest(
+    (req) => new URL(req.url()).searchParams.get("tag") === "ci",
+  );
+  await page.getByRole("button", { name: "搜索实例" }).click();
+  await requested;
+});

@@ -1,14 +1,15 @@
-//! UTC-only recurrence and bounded missed-run decisions. The caller supplies
+//! UTC and explicit local recurrence and bounded missed-run decisions. The caller supplies
 //! PostgreSQL clock time; this module neither sleeps nor starts any operation.
 //! Grammar and iterator: https://docs.rs/cron/0.17.0/cron/struct.Schedule.html
 use super::contract;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, TimeZone, Utc};
+use chrono_tz::Tz;
 use cron::Schedule;
 use std::str::FromStr;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum RuleError {
-    #[error("cron requires seven UTC fields, second 0, and wildcard year")]
+    #[error("invalid time zone or seven-field cron")]
     InvalidCron,
     #[error("automation time or grace limit is invalid")]
     InvalidTime,
@@ -19,6 +20,7 @@ pub enum RuleError {
 pub struct UtcCron {
     canonical: String,
     schedule: Schedule,
+    zone: Tz,
 }
 impl UtcCron {
     /// Seven fields: sec/min/hour/day-of-month/month/day-of-week/year.
@@ -40,7 +42,31 @@ impl UtcCron {
         Ok(Self {
             canonical,
             schedule,
+            zone: chrono_tz::UTC,
         })
+    }
+    pub fn in_zone(expression: &str, name: &str) -> Result<Self, RuleError> {
+        if name.len() > 64 || (name != "UTC" && !name.contains('/')) {
+            return Err(RuleError::InvalidCron);
+        }
+        let zone: Tz = name.parse().map_err(|_| RuleError::InvalidCron)?;
+        let mut rule = Self::parse(expression)?;
+        rule.zone = zone;
+        rule.canonical = format!("TZ={zone} {}", rule.canonical);
+        Ok(rule)
+    }
+    pub(super) fn stored(kind: &str, value: &str) -> Result<Self, RuleError> {
+        match kind {
+            "CRON_UTC" => Self::parse(value),
+            "CRON_LOCAL" => {
+                let (zone, expr) = value
+                    .strip_prefix("TZ=")
+                    .and_then(|s| s.split_once(' '))
+                    .ok_or(RuleError::InvalidCron)?;
+                Self::in_zone(expr, zone)
+            }
+            _ => Err(RuleError::InvalidCron),
+        }
     }
     pub fn expression(&self) -> &str {
         &self.canonical
@@ -50,11 +76,30 @@ impl UtcCron {
         after: DateTime<Utc>,
         expires_at: DateTime<Utc>,
     ) -> Result<DateTime<Utc>, RuleError> {
-        self.schedule
-            .after(&after)
-            .find(|t| *t > after)
-            .filter(|t| *t < expires_at)
-            .ok_or(RuleError::NoOccurrence)
+        // Enumerate wall-clock candidates with no timezone transitions in
+        // the iterator. Gaps have no instant; folds use the earlier instant
+        // only, even after a restart during the second copy of the hour.
+        let wall = after.with_timezone(&self.zone).naive_local().and_utc();
+        let limit = expires_at
+            .checked_add_signed(Duration::days(1))
+            .ok_or(RuleError::InvalidTime)?;
+        for candidate in self.schedule.after(&wall).take_while(|c| *c < limit) {
+            let Some(instant) = self
+                .zone
+                .from_local_datetime(&candidate.naive_utc())
+                .earliest()
+            else {
+                continue;
+            };
+            let due = instant.with_timezone(&Utc);
+            if due >= expires_at {
+                break;
+            }
+            if due > after {
+                return Ok(due);
+            }
+        }
+        Err(RuleError::NoOccurrence)
     }
 }
 

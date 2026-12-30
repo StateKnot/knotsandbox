@@ -14,6 +14,7 @@ const actions: Schema["CreateProjectGrant"]["action"][] = [
   "instances:stop",
   "instances:restart",
   "instances:renew",
+  "instances:tag",
   "instances:delete",
   "instances:hard_stop",
   "workspaces:read",

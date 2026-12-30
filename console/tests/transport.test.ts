@@ -767,3 +767,55 @@ test("recovered retention receipts require the original project and a proven rev
   assert.equal(accepted.resourceId, id);
   assert.equal(accepted.body, null);
 });
+
+test("tag replay checks project, sorted tags and exact int64 metadata version", async () => {
+  const storage = new Memory(),
+    journal = new IntentJournal(storage, storage.lock);
+  const project = session.principal_id;
+  const target = `/v1/instances/${id}/tags`;
+  const row = await journal.create(
+    session,
+    target,
+    { tags: ["nightly", "ci"] },
+    '"9007199254740992"',
+    "PUT",
+    project,
+  );
+  let calls = 0;
+  const api = new BrowserApi(
+    "https://console.example",
+    () => {},
+    async (req) => {
+      assert.equal(
+        (req as Request).headers.get("if-match"),
+        '"9007199254740992"',
+      );
+      calls++;
+      const r = json({
+        instance_id: id,
+        tenant_id: id,
+        project_id: calls === 1 ? id : project,
+        idempotency_expires_at: "2031-03-08T00:00:00Z",
+        tag_set: {
+          version: "9007199254740993",
+          tags: calls === 2 ? ["ci"] : ["ci", "nightly"],
+        },
+      });
+      r.headers.set("etag", '"9007199254740993"');
+      return r;
+    },
+  );
+  api.setSession(session);
+  await assert.rejects(
+    journal.execute(api, session, row.key),
+    /INVALID_TAG_RECEIPT/,
+  );
+  const recovered = new IntentJournal(storage, storage.lock);
+  await assert.rejects(
+    recovered.execute(api, session, row.key),
+    /INVALID_TAG_RECEIPT/,
+  );
+  await recovered.execute(api, session, row.key);
+  assert.equal(recovered.list(session)[0]?.state, "ACCEPTED");
+  assert.equal(recovered.list(session)[0]?.resourceId, id);
+});

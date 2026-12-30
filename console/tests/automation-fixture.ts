@@ -1,6 +1,6 @@
 // Public protocol fixture; this does not assert user permissions or cloud readiness.
 export const automationCapability = {
-  schema_version: 1,
+  schema_version: 2,
   supported_actions: [
     "START",
     "STOP",
@@ -10,7 +10,7 @@ export const automationCapability = {
     "EXECUTE",
     "BACKUP",
   ],
-  supported_triggers: ["ONCE", "CRON_UTC", "EVENT"],
+  supported_triggers: ["ONCE", "CRON_UTC", "CRON_LOCAL", "EVENT"],
   clock: "POSTGRESQL",
   time_zone: "UTC",
   cron: {

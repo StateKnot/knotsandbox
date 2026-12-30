@@ -17,3 +17,11 @@ Active execution metadata has a separate `executions:read` check. Without that g
 # API process readiness
 
 `GET /health/ready` checks database access and the platform configuration singleton. A reachable but uninitialized database returns `503 PLATFORM_NOT_INITIALIZED`. Safe mode keeps readiness at 204 so read and safety-stop requests can continue. This endpoint does not attest runtime health or isolation.
+
+## 标签、筛选与维护状态
+
+迁移 0058 和当前应用角色授权须一起安装。项目内查询可将精确的 `tag` 与名称片段或 UUID 参数 `q` 同时使用，服务端在分页前筛选。筛选条件改变时从首页重新读取。标签只用于搜索，不能参与调度、运行时授权或网络策略。
+
+实例详情的 `tag_set` 含有排序后的 `tags` 和十进制字符串 `version`，空集合的初始版本为 `"1"`。替换全部标签使用 `PUT /v1/instances/{id}/tags`，提交 `{"tags":["batch","team-a"]}`，清空传空数组。请求需要项目内 `instances:read` 与 `instances:tag`、`Idempotency-Key` 及强条件头 `If-Match: "1"`。版本独立于实例规格。最多 16 项，每项匹配 `[a-z0-9][a-z0-9_-]{0,31}`，拒绝重复。版本冲突返回 412，重新读取后由用户决定是否覆盖。回执不明时沿用原请求和原键。请勿在标签中存放秘密或人员隐私。
+
+`maintenance_impact` 区分平台安全模式和历史集群代次。页面在观测时效窗口外显示 UNKNOWN。任何历史快照都不能保证下一次操作获准。

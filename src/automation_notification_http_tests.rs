@@ -148,7 +148,7 @@ fn signed_http_and_node_sdk_notifications_preserve_business_facts_and_live_autho
             ensure!(caps.status() == StatusCode::OK);
             let caps: Value = caps.json().await?;
             ensure!(caps["api_features"]["automation_notifications"] == true);
-            ensure!(caps["automation"]["schema_version"] == 1 && caps["runtime_certification"] == "NOT_ASSERTED");
+            ensure!(caps["automation"]["schema_version"] == 2 && caps["runtime_certification"] == "NOT_ASSERTED");
             let closed = crate::api::router(runtime.app.clone());
             let response = closed.clone().oneshot(axum::http::Request::builder()
                 .uri(&cap_path).header("authorization", format!("Bearer {access}"))

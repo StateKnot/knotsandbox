@@ -480,7 +480,7 @@ class ApiContract(unittest.TestCase):
         )
         original = AUTOMATION_CAPABILITIES["automation"]
         changes = [
-            ("version", ("schema_version",), 2),
+            ("version", ("schema_version",), 3),
             ("invented action", ("supported_actions",), ["START", "STOP", "RESTART", "DELETE", "RENEW", "EXECUTE", "RESTORE"]),
             ("duplicate action", ("supported_actions",), ["START"] * 7),
             ("missing trigger", ("supported_triggers",), ["ONCE", "CRON_UTC"]),

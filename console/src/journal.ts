@@ -1,3 +1,4 @@
+import { validTagPut, tagPath, verifyTagReceipt } from "./instance-tags.ts";
 import { ApiFailure, ETAG, UUID } from "./api.ts";
 import { verifyRetentionReceipt } from "./workspace.ts";
 import { validIdlePut, verifyIdleReceipt } from "./idle-policy.ts";
@@ -7,6 +8,7 @@ export interface Intent {
   tenantId: string;
   principalId: string;
   retentionProjectId?: string;
+  tagProjectId?: string;
   path: string;
   method: "POST" | "PATCH" | "DELETE" | "PUT";
   body: unknown;
@@ -93,12 +95,20 @@ function valid(v: unknown): v is Intent {
     typeof i.path === "string" &&
     /^\/v1\/[a-z0-9/-]+$/.test(i.path) &&
     (i.method === "PUT"
-      ? validIdlePut(
-          i.path,
-          i.etag,
-          i.body,
-          i.state === "ACCEPTED" || i.state === "REJECTED",
-        )
+      ? tagPath.test(i.path)
+        ? validTagPut(
+            i.path,
+            i.etag,
+            i.body,
+            i.tagProjectId,
+            i.state === "ACCEPTED" || i.state === "REJECTED",
+          )
+        : validIdlePut(
+            i.path,
+            i.etag,
+            i.body,
+            i.state === "ACCEPTED" || i.state === "REJECTED",
+          )
       : ["POST", "PATCH", "DELETE"].includes(i.method ?? "")) &&
     ["READY", "PENDING", "UNKNOWN", "ACCEPTED", "REJECTED"].includes(
       i.state ?? "",
@@ -261,7 +271,10 @@ export class IntentJournal {
       !UUID.test(session.principal_id) ||
       !/^\/v1\/[a-z0-9/-]+$/.test(path) ||
       (method === "PUT"
-        ? !validIdlePut(path, etag, snapshot)
+        ? !(
+            validIdlePut(path, etag, snapshot) ||
+            validTagPut(path, etag, snapshot, projectId)
+          )
         : !["POST", "PATCH", "DELETE"].includes(method)) ||
       (method === "DELETE" && GRANT_ITEM.test(path) && snapshot !== null) ||
       (etag !== null && !ETAG.test(etag))
@@ -301,6 +314,9 @@ export class IntentJournal {
         key: crypto.randomUUID(),
         tenantId,
         principalId,
+        ...(method === "PUT" && tagPath.test(path) && projectId
+          ? { tagProjectId: projectId }
+          : {}),
         ...(retention && projectId ? { retentionProjectId: projectId } : {}),
         path,
         method,
@@ -385,7 +401,19 @@ export class IntentJournal {
         );
         data = result.data;
         received = true;
-        if (row.method === "PUT")
+        const tagId =
+          row.method === "PUT" ? tagPath.exec(row.path)?.[1] : undefined;
+        if (tagId) {
+          verifyTagReceipt(
+            tagId,
+            row.tenantId,
+            row.tagProjectId,
+            row.etag!,
+            row.body,
+            result,
+          );
+          row.resourceId = tagId;
+        } else if (row.method === "PUT")
           verifyIdleReceipt(row.path, row.etag!, row.body, result);
         if (retentionId)
           verifyRetentionReceipt(

@@ -508,3 +508,42 @@ test("switching instance cancels a waiting page and removes the previous instanc
     release();
   }
 });
+
+test("a completed reservation gives local estimates without duplicating the tenant hold", async ({
+  page,
+}) => {
+  const panel = await openLedger(page, async (route) => {
+    const data = accounting();
+    const allocated = {
+      ...data.receipts.items[1],
+      previous_status: "PENDING",
+      status: "ALLOCATED",
+      captured_at: "2026-01-01T00:00:00Z",
+      account_version: "2",
+    };
+    const released = {
+      ...allocated,
+      id: otherLaunch,
+      previous_status: "ALLOCATED",
+      status: "RELEASED",
+      captured_at: "2026-01-01T01:30:00Z",
+      account_version: "3",
+    };
+    await route.fulfill({
+      json: {
+        ...data,
+        receipts: {
+          ...data.receipts,
+          cutoff: "2026-02-01T00:00:00Z",
+          items: [released, allocated, data.receipts.items[0]],
+        },
+      },
+    });
+  });
+  const preview = panel.getByRole("region", { name: "已释放资源费用预览" });
+  await expect(preview).toContainText("3.000000");
+  await preview.getByLabel("内存单价").fill("0.025");
+  await expect(preview).toContainText("0.075000");
+  await preview.getByLabel("内存单价").fill("-3");
+  await expect(preview).not.toContainText("0.075000");
+});

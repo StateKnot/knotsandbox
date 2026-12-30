@@ -153,19 +153,26 @@ impl Database {
                     }
                     ("ONCE", Some(*at), None, None, None, Some(*at))
                 }
-                AutomationTrigger::CronUtc { expression } => {
-                    let parsed = rules::UtcCron::parse(expression).map_err(|_| {
-                        ApiError::invalid(
-                            "Expected bounded seven-field UTC cron with second 0 and wildcard year",
-                        )
-                    })?;
+                AutomationTrigger::CronUtc { expression }
+                | AutomationTrigger::CronLocal { expression, .. } => {
+                    let (kind, parsed) =
+                        if let AutomationTrigger::CronLocal { time_zone, .. } = &request.trigger {
+                            ("CRON_LOCAL", rules::UtcCron::in_zone(expression, time_zone))
+                        } else {
+                            ("CRON_UTC", rules::UtcCron::parse(expression))
+                        };
+                    let parsed = parsed.map_err(|_| {
+                    ApiError::invalid(
+                        "Expected valid IANA zone and seven cron fields with second 0 and year *",
+                    )
+                })?;
                     let due = parsed
                         .next_after(now, request.delegation_expires_at)
                         .map_err(|_| {
                             ApiError::invalid("No cron occurrence within delegation lifetime")
                         })?;
                     (
-                        "CRON_UTC",
+                        kind,
                         None,
                         Some(parsed.expression().to_owned()),
                         None,
