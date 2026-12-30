@@ -227,7 +227,7 @@ async fn publication_lock_wait(case: &PublicationCase<'_>) -> anyhow::Result<()>
     .await?;
     let id = proof.id();
     let before = count(case.owner).await?;
-    let (mut proxy, database) = CommitProxy::connect_owner(1).await?;
+    let (mut proxy, database) = CommitProxy::connect_owner_lock_wait().await?;
     let pid = backend_pid(&database).await?;
     // Consume the original proof's budget before taking the lock. The fixed
     // production SQL lock_timeout remains 3s; a fresh 11s lock would prove
@@ -265,26 +265,37 @@ async fn publication_lock_wait(case: &PublicationCase<'_>) -> anyhow::Result<()>
                 proxy.completed.load(Ordering::SeqCst) == 0,
                 "publication really waits before COMMIT"
             );
-            tokio::time::sleep(Duration::from_secs(3)).await;
             anyhow::Ok(())
         }
     );
-    // No INSERT/COMMIT during the lock. Release the real holder, then pool drain
-    // settles SQLx's actual pending transaction/rollback before PID inspection.
+    // The business deadline must win while PostgreSQL is still blocked.
+    // Keep the holder until the original backend reports its own lock timeout.
+    let blocked = sqlx::query_scalar::<_, bool>("SELECT $2=ANY(pg_blocking_pids($1))")
+        .bind(pid)
+        .bind(blocker)
+        .fetch_one(&case.owner.pool)
+        .await;
+    let timeout = tokio::time::timeout(Duration::from_secs(3), proxy.lock_timeout.notified()).await;
+    proxy.stop.cancel();
     lock.rollback().await?;
     let cleanup = proxy.finish_owner(&database, &case.owner.pool, pid).await;
     observation?;
     ensure!(
-        matches!(outcome?, Err(TopologyOwnerError::Expired)),
+        matches!(outcome?, Err(TopologyOwnerError::Expired)) && blocked?,
         "actual lock wait must consume original sealed observation budget"
     );
-    cleanup?;
+    timeout.context("expected PostgreSQL lock timeout after proof expiry")?;
+    ensure!(
+        proxy.completed.load(Ordering::SeqCst) == 0,
+        "expired publication must not COMMIT"
+    );
+    cleanup.context("closing the expired publication proxy")?;
     ensure!(
         row(case.owner, id).await?.is_none() && count(case.owner).await? == before,
         "expired locked publication may not persist a receipt"
     );
     eprintln!(
-        "VERIFIED original sealed proof publication actually blocked on reviewed configuration row, original budget rejected, no row and real proxy/PID drained"
+        "VERIFIED original sealed proof expired while still blocked on reviewed configuration row before PostgreSQL 55P03, no COMMIT, no row and real proxy/PID drained"
     );
     Ok(())
 }

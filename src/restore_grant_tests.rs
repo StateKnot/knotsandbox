@@ -1,4 +1,4 @@
-//! Project authority is delegated through the real management API/functions;
+//! Project authority is delegated through the management transaction and draft SQL;
 //! owner setup only provides the manager and tenant integration identity.
 use crate::{
     db::{Actor, Database},
@@ -50,22 +50,21 @@ pub(super) async fn create(
     }
     tx.commit().await?;
     for expiry in [None, Some(Utc::now() + Duration::hours(3))] {
-        assert!(
-            database
-                .create_project_grant(
-                    manager,
-                    source,
-                    &CreateGrant {
-                        principal_id: principal,
-                        action: "backups:restore".into(),
-                        expires_at: expiry
-                    },
-                    &Uuid::new_v4().to_string()
-                )
-                .await
-                .is_err(),
-            "delegation cannot exceed the current manager expiry"
-        );
+        let denied = database
+            .create_restore_fixture_grant(
+                manager,
+                source,
+                &CreateGrant {
+                    principal_id: principal,
+                    action: "backups:restore".into(),
+                    expires_at: expiry,
+                },
+                &Uuid::new_v4().to_string(),
+            )
+            .await
+            .err()
+            .context("delegation cannot exceed the current manager expiry")?;
+        assert_eq!(denied.code, "DELEGATION_DENIED");
     }
     let mut source_restore = None;
     for (project, action) in [
@@ -80,7 +79,7 @@ pub(super) async fn create(
             Utc::now() + Duration::hours(1)
         };
         let grant = database
-            .create_project_grant(
+            .create_restore_fixture_grant(
                 manager,
                 project,
                 &CreateGrant {
@@ -91,7 +90,10 @@ pub(super) async fn create(
                 &format!("restore-delegate-{action}"),
             )
             .await
-            .map_err(api_failure)?
+            .map_err(api_failure)
+            .with_context(|| {
+                format!("restore prerequisite: delegate {action} through project grants")
+            })?
             .body
             .resource;
         if action == "backups:restore" {

@@ -851,7 +851,7 @@ RETURNS public.grants LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catal
 DECLARE tenant uuid:=public.sandbox_current_tenant_id();result public.grants;
 BEGIN
     PERFORM public.sandbox_lock_identity_tenant(tenant);
-    IF delegated_action IS NULL OR delegated_action NOT IN('instances:create','instances:read','instances:start','instances:stop','instances:restart','instances:renew','instances:delete','instances:hard_stop','workspaces:read','workspaces:delete','operations:read','events:read','audit:read','capabilities:read','executions:create','executions:read','executions:cancel','executions:output:read','grants:read','grants:write','backups:create','backups:read','diagnoses:create','diagnoses:read','files:read','files:write','backups:restore','restores:read') THEN
+    IF delegated_action IS NULL OR delegated_action NOT IN('instances:create','instances:read','instances:start','instances:stop','instances:restart','instances:renew','instances:delete','instances:hard_stop','workspaces:read','workspaces:manage_retention','workspaces:delete','operations:read','events:read','audit:read','capabilities:read','executions:create','executions:read','executions:cancel','executions:output:read','sessions:create','grants:read','grants:write','backups:create','backups:read','diagnoses:create','diagnoses:read','files:read','files:write','automations:read','automations:write','backups:restore','restores:read') THEN
         RAISE EXCEPTION 'unsupported grant action' USING ERRCODE='P4000';END IF;
     IF mutation NOT IN('CREATE','UPDATE','REVOKE') THEN RAISE EXCEPTION 'unknown grant mutation' USING ERRCODE='P4000';END IF;
     IF mutation<>'CREATE' THEN

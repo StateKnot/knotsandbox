@@ -42,7 +42,11 @@ npm --prefix sdk/typescript test
 
 只有精确 `automation_upgrade` 用例从本次新建空库安装真实版本≤41的schema前缀及冻结ACL，再从 41 正常迁移到当前版本。runner禁止预装当前schema，确认前置用户关系数为零，必须发现并通过一个指定ignored用例，同时输出基础升级、非空历史/ACK、双状态通知三个完成marker，名称及记录字段见[数据库升级](database-upgrade.md)。该用例覆盖非空账务/typed回执/LEGAL、42已阅、同run UNKNOWN→FAILED独立通知、跨目标相同文本key回执与当前撤权、分页/租户隔离、终态重复源整事务回滚、旧writer及旧Migrator合同。账务/42已阅为合法owner夹具，后续来源转换使用当前coordinator独立LOGIN；未运行完整controller恢复、非空备份、完整worker生命周期、旧发行包或滚动发布。
 
-各组最终均按[正式迁移目录](../migrations)核对版本和 SHA384。0038 永久未发布，既有校验值必须保持。另绑定源码、普通产物、SDK 和工具 SHA256，保存实际测试数及清理事实。完整执行、绑定不变且清理确认才通过。不选恢复私有草案、硬编码开发管理员的用例或全部 ignored 库测试。实际自动化执行另用 `scripts/test-automation.py` 正式数据库入口。完整历史升级／回退、旧发行包、滚动发布及实云验收仍为未完成项，不能由这一个 schema 回归推导生产门通过。
+各组最终均按[正式迁移目录](../migrations)核对版本和 SHA384。0038 永久未发布，既有校验值必须保持。另绑定源码、普通产物、SDK 和工具 SHA256，保存实际测试数及清理事实。完整执行、绑定不变且清理确认才通过。默认不选恢复私有草案、依赖开发管理员的用例或全部 ignored 库测试。实际自动化执行另用 `scripts/test-automation.py` 正式数据库入口。完整历史升级／回退、旧发行包、滚动发布及实云验收仍为未完成项，不能由这一个 schema 回归推导生产门通过。
+
+### 加入隔离恢复测试
+
+在上面的命令后加 `--include-restore`。入口核对[恢复用例清单](../tests/fixtures/restore/cases.json)与实际编译的 ignored 测试，逐例分配独立空库并提供专用回收角色。每个用例先安装正常迁移，再按需装载[测试草案](restore-development.md)。入口逐库核查正式迁移账本、销毁测试库并确认容器退出。缺失用例、账本变动或未完成清理均令验收失败。该选项不启用公开恢复服务。
 
 ## 浏览器验收和手工演示
 

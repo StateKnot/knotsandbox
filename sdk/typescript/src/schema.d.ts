@@ -113,7 +113,7 @@ export interface paths {
          * List instances in an authorized project
          * @description Requires instances:read. Ascending UUID keyset pagination uses after
          *     and next_after. This is not a creation-time ordering or a snapshot of
-         *     concurrent changes. Keep tenant and project unchanged while paginating.
+         *     concurrent changes. Keep tenant, project and q unchanged while paginating.
          */
         get: operations["listInstances"];
         put?: never;
@@ -4070,6 +4070,8 @@ export interface operations {
         parameters: {
             query: {
                 project_id: string;
+                /** @description Literal substring of the instance name or a full lowercase hyphenated UUID. Filters before pagination. */
+                q?: string;
                 limit?: number;
                 /** @description Last instance UUID from the previous page's next_after. */
                 after?: string;

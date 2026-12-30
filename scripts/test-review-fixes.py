@@ -73,7 +73,7 @@ SUITES = [
 ]
 # A broader local acceptance caller may supply exact expected counts. The
 # standalone review matrix retains its established selection and resources.
-EXPECTED_COUNTS = {"file_transfers": 26, "checksum_worker": 3, "capabilities": 7, "bootstrap": 8, "grants": 5, "fresh_database_setup": 1, "output_startup": 1, "resource_accounting": 9, "resource_accounting_http": 9, "timers": 9, "pod_observation": 8, "pod_observation_http": 1, "db_cancellation": 1, "bff_pg": 6, "automation_upgrade": 1, "worker_dispatch": 4, "worker_continuation": 6}
+EXPECTED_COUNTS = {"file_transfers": 26, "checksum_worker": 3, "capabilities": 8, "bootstrap": 8, "grants": 5, "fresh_database_setup": 1, "output_startup": 1, "resource_accounting": 9, "resource_accounting_http": 9, "timers": 9, "pod_observation": 8, "pod_observation_http": 1, "db_cancellation": 1, "bff_pg": 6, "automation_upgrade": 1, "worker_dispatch": 4, "worker_continuation": 6}
 
 
 def public_fingerprints():
@@ -190,7 +190,10 @@ def run(args):
                 if time.monotonic() >= deadline:
                     raise RuntimeError("fresh database readiness failed") from None
                 time.sleep(0.2)
-        passwords = {role: secrets.token_hex(32) for role in fixture.ROLES.values()}
+        roles = dict(fixture.ROLES)
+        if any(name.startswith("restore_") for name, *_ in SUITES):
+            roles["TEST_RESTORE_GC_DATABASE_URL"] = "sandbox_restore_gc"
+        passwords = {role: secrets.token_hex(32) for role in roles.values()}
         sql = ["SET password_encryption='scram-sha-256';"]
         for role, password in passwords.items():
             sql.append("CREATE ROLE " + role + " LOGIN NOINHERIT NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE PASSWORD '" + password + "';")
@@ -208,6 +211,12 @@ def run(args):
             if fresh_setup and (name, target, filter_name, required) != FRESH_DATABASE_SUITE:
                 raise RuntimeError("fresh setup requires its exact mandatory database interface case")
             database = "sandbox_worker_process_" + str(time.time_ns()) + "_test" if name == "worker_process" else "sandbox_review_" + ("bootstrap" if name == "bootstrap_prerequisite" else name) + "_test"
+            private_restore = name.startswith("restore_")
+            if private_restore:
+                if target != "sandbox_platform" or not filter_name.startswith("restore::tests::") or filter_name.endswith("::"):
+                    raise RuntimeError("private restore requires a single dedicated library case")
+                database = "sandbox_restore_acceptance_" + str(time.time_ns()) + "_test"
+            suite_roles = roles if private_restore else fixture.ROLES
             if len(database) > 63:
                 raise RuntimeError("interface database identifier exceeds PostgreSQL bound")
             print(json.dumps({"suite": name, "stage": "PREPARING", "index": index, "total": len(SUITES)}), flush=True)
@@ -215,10 +224,10 @@ def run(args):
                 if not suites or suites[-1].get("suite") != "bootstrap_prerequisite" or suites[-1].get("status") != "PASS" or suites[-1].get("database") != database:
                     raise RuntimeError("bootstrap requires its successful fresh database initialization prerequisite")
             else:
-                fixture.invoke(psql, env=psql_env, text="CREATE DATABASE " + database + " OWNER sandbox_owner; REVOKE CONNECT ON DATABASE " + database + " FROM PUBLIC; GRANT CONNECT ON DATABASE " + database + " TO " + ",".join(passwords) + ";")
+                fixture.invoke(psql, env=psql_env, text="CREATE DATABASE " + database + " OWNER sandbox_owner; REVOKE CONNECT ON DATABASE " + database + " FROM PUBLIC; GRANT CONNECT ON DATABASE " + database + " TO " + ",".join(suite_roles.values()) + ";")
             test_env = {key: value for key, value in os.environ.items() if not key.startswith(("TEST_", "SANDBOX_"))}
             tls_query = urllib.parse.urlencode({"sslmode": "verify-full", "sslrootcert": str(rootcert)})
-            for key, role in fixture.ROLES.items():
+            for key, role in suite_roles.items():
                 test_env[key] = "postgresql://" + role + ":" + passwords[role] + "@127.0.0.1:" + str(port) + "/" + database + "?" + tls_query
             test_env["TEST_OWNER_DATABASE_URL"] = test_env["TEST_MIGRATION_DATABASE_URL"]
             test_env["TEST_AUTOMATION_TLS_ROOTCERT"] = str(rootcert)
@@ -231,14 +240,16 @@ def run(args):
                 # Only this fixture creates its own additional random test
                 # databases. Do not expose admin authority to interface suites.
                 test_env["TEST_POSTGRES_ADMIN_DATABASE_URL"] = "postgresql://" + admin + ":" + environment["POSTGRES_PASSWORD"] + "@127.0.0.1:" + str(port) + "/postgres?" + tls_query
-            if historical_upgrade or fresh_setup:
-                # Both cases must install their own schema. Premigrating would
+            if historical_upgrade or fresh_setup or private_restore:
+                # These cases must install their own schema. Premigrating would
                 # erase the historical upgrade or hide the ordinary shared
                 # initializer's missing component grants. Prove emptiness.
                 relation_count = fixture.invoke(psql, env=dict(psql_env, PGDATABASE=database), text="SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname !~ '^pg_toast' AND n.nspname !~ '^pg_temp';")
                 if relation_count != "0":
                     raise RuntimeError("self-initializing suite requires a new empty owned database")
                 schema_preparation = {"mode": "TEST_INSTALLS_CURRENT_FROM_EMPTY" if fresh_setup else "TEST_INSTALLS_V41_THEN_CURRENT", "pre_run_user_relation_count": 0}
+                if private_restore:
+                    schema_preparation["mode"] = "TEST_INSTALLS_CURRENT_FOR_PRIVATE_RESTORE"
             else:
                 migration_env = dict(test_env, SANDBOX_DATABASE_URL=test_env["TEST_MIGRATION_DATABASE_URL"])
                 fixture.invoke([str(binaries["sandboxd"]), "--role", "migrate"], env=migration_env, timeout=120)
@@ -258,6 +269,8 @@ def run(args):
                 raise RuntimeError("required interface regression missing: " + name)
             if name in EXPECTED_COUNTS and len(chosen) != EXPECTED_COUNTS[name]:
                 raise RuntimeError("interface acceptance scope changed: " + name)
+            if private_restore and chosen != [filter_name]:
+                raise RuntimeError("private restore must execute exactly its selected case")
             if historical_upgrade and chosen != [HISTORICAL_UPGRADE_SUITE[2]]:
                 raise RuntimeError("historical upgrade must execute exactly its one mandatory case")
             command = [str(binaries[target]), "--ignored", "--test-threads=1", "--nocapture"]

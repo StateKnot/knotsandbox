@@ -387,7 +387,9 @@ async fn run_restored_workspace(
     // Construct the normal certified-cold source and all narrow live roles
     // before explicitly applying the private draft. Draft presence must refuse
     // production startup; it never acquires a fake successful SQLx record.
-    let (p, verifier, _dir) = Box::pin(completed_source()).await?;
+    // Poll the cold backup setup separately from this large restore scenario.
+    // Boxing alone still nests both poll stacks during node certification.
+    let (p, verifier, _dir) = tokio::spawn(Box::pin(completed_source())).await??;
     crate::workspace_restore::verify_component_schema(&p.f.base.f.database.pool).await?;
     // Establish fresh-role proofs before any private DDL. They cannot be
     // constructed from a failed production verifier or after the draft exists.
@@ -468,7 +470,7 @@ async fn run_restored_workspace(
     // Source is already signed, AVAILABLE and immutable in the old epoch.
     // A separate normal mTLS fixture registers a fresh current-epoch Node;
     // its identity supplies only the reviewed global launch guard contract.
-    let current_epoch_node = if let Some((connections, termination)) = &next_epoch_connections {
+    let current_epoch_node = if let Some((connections, termination)) = next_epoch_connections {
         connections.clear_statement_caches().await?;
         termination.clear_statement_caches().await?;
         let mut tx = p.f.base.f.owner_transaction().await?;
@@ -484,14 +486,16 @@ async fn run_restored_workspace(
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        let current = Box::pin(
+        // The new epoch runs the same deep node certification as the cold source.
+        let current = tokio::spawn(Box::pin(async move {
             crate::termination_ledger::tests::FixtureRuntime::new_with_verified_connections(
                 true,
-                connections,
-                termination,
-            ),
-        )
-        .await?;
+                &connections,
+                &termination,
+            )
+            .await
+        }))
+        .await??;
         ensure!(
             current.node.cluster_epoch == epoch
                 && current.node.cluster_epoch != p.f.base.node.cluster_epoch,
@@ -1335,6 +1339,13 @@ async fn run_restored_workspace(
             .prepare_restore_snapshot(&p.f.backup, &claim)
             .await
             .map_err(test_support_db::api_failure)?;
+    // The cleanup receipt includes PostgreSQL's clock. Wait for that real
+    // instant before the local CSI fixture observes the closed device.
+    if let Ok(ahead) = (snapshot_plan.closed_at - Utc::now()).to_std() {
+        ensure!(ahead.as_secs() < 2, "cleanup clock is ahead by {ahead:?}");
+        eprintln!("Waiting {ahead:?} for the recorded cleanup timestamp");
+        tokio::time::sleep(ahead).await;
+    }
     let raw_path = format!(
         "/apis/snapshot.storage.k8s.io/v1/namespaces/sandbox-system/volumesnapshots/{}",
         snapshot_plan.context.raw_snapshot_name()
@@ -1697,33 +1708,49 @@ async fn run_restored_workspace(
             .await?;
     }
     tx.rollback().await?;
+    // GC and ordinary START perform independent controller reconciliations.
+    // Poll each outside the already deep publication/CSI poll stack.
+    let db = db.clone();
+    let base = std::sync::Arc::new(p.f.base);
+    let instance = first.body.resource.instance_id;
+    let workspace = first.body.resource.workspace_id;
     if !matches!(validation, GcValidation::None) {
-        Box::pin(gc::run(gc::GcCase {
-            base: &p.f.base,
-            restore,
-            objects: &objects,
-            guards: matches!(validation, GcValidation::Guards),
-            admission: matches!(validation, GcValidation::Admission),
+        let base = base.clone();
+        let objects = objects.clone();
+        tokio::spawn(Box::pin(async move {
+            gc::run(gc::GcCase {
+                base: &base,
+                restore,
+                objects: &objects,
+                guards: matches!(validation, GcValidation::Guards),
+                admission: matches!(validation, GcValidation::Admission),
+            })
+            .await
         }))
-        .await?;
+        .await??;
         if matches!(validation, GcValidation::Admission) {
             return Ok(());
         }
     }
     if start {
-        start::run(start::StartCase {
-            base: &p.f.base,
-            instance: first.body.resource.instance_id,
-            workspace: first.body.resource.workspace_id,
-            runtime: runtime.runtime(),
-            objects: &objects,
-        })
-        .await?;
+        let runtime = runtime.runtime().clone();
+        let launch = base.clone();
+        tokio::spawn(Box::pin(async move {
+            start::run(start::StartCase {
+                base: &launch,
+                instance,
+                workspace,
+                runtime: &runtime,
+                objects: &objects,
+            })
+            .await
+        }))
+        .await??;
         eprintln!(
             "VERIFIED real ordinary START lifecycle/worker/admission/permit, PVC/PV/disk replacements refused, actual mTLS registration, RUNNING/SUCCEEDED"
         );
         file_role::run(
-            &p.f.base,
+            &base,
             &p.f.backup.database,
             first.body.resource.instance_id,
             project,
@@ -1731,9 +1758,9 @@ async fn run_restored_workspace(
         .await?;
     } else {
         deletion::run(deletion::DeleteCase {
-            base: &p.f.base,
-            instance: first.body.resource.instance_id,
-            workspace: first.body.resource.workspace_id,
+            base: &base,
+            instance,
+            workspace,
             restore,
             objects: &objects,
         })

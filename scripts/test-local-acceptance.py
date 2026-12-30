@@ -4,7 +4,8 @@
 Runs the existing review matrix plus explicitly scoped interface suites against
 fresh PostgreSQL databases with distinct component logins. The exact historical
 upgrade case starts empty and installs its own version-41 schema before upgrade;
-all other suites use the current normal migrations.
+the optional private restore cases each install current migrations from empty
+before exercising their own isolated fixtures. No restore DDL enters the ledger.
 The review fixture owns Docker, TLS, secret redaction, migration verification,
 process/container cleanup and source/ordinary Cargo executable binding.
 
@@ -155,16 +156,23 @@ def preflight(args):
     }
 
 
-def configure_matrix():
+def configure_matrix(include_restore=False):
     base = list(review.SUITES)
     require({entry[0] for entry in base} == set(BASE_FEATURES), "The inherited review acceptance scope changed")
     additions = [(name, target, selected, "") for name, target, selected, _count, _feature in ADDITIONAL]
+    cases = {}
+    if include_restore:
+        cases = json.loads((ROOT / "tests/fixtures/restore/cases.json").read_text())
+        require(len(cases) == len(set(cases.values())) == 12, "Private restore acceptance inventory changed")
+        additions.extend(("restore_" + label, "sandbox_platform", case, case) for label, case in cases.items())
     names = [entry[0] for entry in base + additions]
     require(len(names) == len(set(names)), "Acceptance group names must be unique")
     review.SUITES = base + additions
     review.EXPECTED_COUNTS = dict(review.EXPECTED_COUNTS)
     review.EXPECTED_COUNTS.update({name: count for name, _target, _selected, count, _feature in ADDITIONAL})
+    review.EXPECTED_COUNTS.update({"restore_" + label: 1 for label in cases})
     features = dict(BASE_FEATURES)
+    features.update({"restore_" + label: "隔离恢复草案 · " + label for label in cases})
     features.update({name: feature for name, _target, _selected, _count, feature in ADDITIONAL})
     return [{"suite": name, "target": target, "filter": selected, "feature": features[name],
              "expected_ignored_tests": review.EXPECTED_COUNTS.get(name)}
@@ -172,8 +180,15 @@ def configure_matrix():
 
 
 def run(args):
-    matrix = configure_matrix()
+    matrix = configure_matrix(args.include_restore)
     binding = preflight(args)
+    if args.include_restore:
+        binary = review.artifacts(args.artifacts)["sandbox_platform"]
+        listing = subprocess.check_output([binary, "--list", "--ignored"], text=True, timeout=30)
+        actual = {line.removesuffix(": test") for line in listing.splitlines()
+                  if line.startswith("restore::tests::") and line.endswith(": test")}
+        planned = {item["filter"] for item in matrix if item["suite"].startswith("restore_")}
+        require(actual == planned, "Private restore inventory differs from the compiled library tests")
     args.fixture_memory_gib = 2
     args.drop_completed_databases = True
     evidence = args.evidence_dir.resolve()
@@ -230,6 +245,8 @@ if __name__ == "__main__":
                         help="new private evidence directory outside the Cargo target; must not already exist")
     parser.add_argument("--node", type=Path, help="Node.js 22+ executable; defaults to PATH")
     parser.add_argument("--openssl", type=Path, help="OpenSSL 3 executable; defaults to BACKUP_OPENSSL_BIN then PATH")
+    parser.add_argument("--include-restore", action="store_true",
+                        help="also run the private restoration draft, each case in its own empty database")
     args = parser.parse_args()
 
     def stop(_signum, _frame):

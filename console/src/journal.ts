@@ -1,10 +1,12 @@
 import { ApiFailure, ETAG, UUID } from "./api.ts";
+import { verifyRetentionReceipt } from "./workspace.ts";
 import { validIdlePut, verifyIdleReceipt } from "./idle-policy.ts";
 import type { BrowserApi, Session } from "./api.ts";
 export interface Intent {
   key: string;
   tenantId: string;
   principalId: string;
+  retentionProjectId?: string;
   path: string;
   method: "POST" | "PATCH" | "DELETE" | "PUT";
   body: unknown;
@@ -18,6 +20,7 @@ export interface Intent {
   error: string | null;
 }
 export const JOURNAL_SLOT = "sandbox.console.intents.v1";
+const WORKSPACE_ITEM = /^\/v1\/workspaces\/([0-9a-f-]{36})$/;
 const GRANT_ITEM = /^\/v1\/projects\/[0-9a-f-]{36}\/grants\/[0-9a-f-]{36}$/;
 const AUTOMATION_CREATE =
   /^\/v1\/instances\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/automations$/;
@@ -86,6 +89,7 @@ function valid(v: unknown): v is Intent {
     UUID.test(i.tenantId) &&
     typeof i.principalId === "string" &&
     UUID.test(i.principalId) &&
+    (i.retentionProjectId === undefined || UUID.test(i.retentionProjectId)) &&
     typeof i.path === "string" &&
     /^\/v1\/[a-z0-9/-]+$/.test(i.path) &&
     (i.method === "PUT"
@@ -245,11 +249,14 @@ export class IntentJournal {
     body: unknown,
     etag: string | null,
     method: Intent["method"] = "POST",
+    projectId?: string,
   ): Promise<Intent> {
     // Capture ownership before waiting for another tab. Store precisely the JSON
     // that will be sent, rather than retaining a caller's mutable object.
     const snapshot = snapshotBody(body);
+    const retention = method === "PATCH" && WORKSPACE_ITEM.test(path);
     if (
+      (retention && (!projectId || !UUID.test(projectId))) ||
       !UUID.test(session.tenant_id) ||
       !UUID.test(session.principal_id) ||
       !/^\/v1\/[a-z0-9/-]+$/.test(path) ||
@@ -294,6 +301,7 @@ export class IntentJournal {
         key: crypto.randomUUID(),
         tenantId,
         principalId,
+        ...(retention && projectId ? { retentionProjectId: projectId } : {}),
         path,
         method,
         body: hash ? null : snapshot,
@@ -363,6 +371,8 @@ export class IntentJournal {
       const grantRevocation =
         row.method === "DELETE" && GRANT_ITEM.test(row.path);
       let data: T;
+      const retentionId =
+        row.method === "PATCH" ? WORKSPACE_ITEM.exec(row.path)?.[1] : undefined;
       let received = false;
       try {
         const result = await api.raw<T>(
@@ -377,6 +387,15 @@ export class IntentJournal {
         received = true;
         if (row.method === "PUT")
           verifyIdleReceipt(row.path, row.etag!, row.body, result);
+        if (retentionId)
+          verifyRetentionReceipt(
+            retentionId,
+            row.tenantId,
+            row.retentionProjectId,
+            row.etag,
+            row.body,
+            result,
+          );
         validateReceipt?.(data, result);
       } catch (error) {
         row.state =
@@ -405,6 +424,7 @@ export class IntentJournal {
       row.body = null;
       row.error = null;
       this.payloads.delete(key);
+      if (retentionId) row.resourceId = retentionId;
       if (typeof data === "object" && data !== null) {
         const d = data as {
           operation?: { id?: unknown };

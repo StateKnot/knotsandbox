@@ -420,3 +420,121 @@ async fn exact_lookups_are_paired_and_never_fall_back_to_a_different_version() -
     keys.abort();
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires migrated PostgreSQL and signed HTTP"]
+async fn instance_search_filters_before_pagination_and_rechecks_read_after_wait()
+-> anyhow::Result<()> {
+    let _serial = support::serial().await;
+    let mut f = Fixture::new(10).await?;
+    let other = Fixture::new(10).await?;
+    let tenant = f.actor.tenant_id;
+    let project = f.request.project_id;
+    let mut ids = Vec::new();
+    for name in ["ingest-one", "other-job", "ingest-two"] {
+        f.request.name = name.into();
+        let row = f
+            .create(name)
+            .await
+            .map_err(support::api_failure)?
+            .body
+            .resource;
+        if name.starts_with("ingest") {
+            ids.push(row.id);
+        }
+    }
+    ids.sort();
+    let (app, token, keys) = signed_app(
+        &f,
+        ScopeProfile::ActionScopes,
+        "sandbox:access instances:read",
+    )
+    .await?;
+    let path = format!("/v1/instances?project_id={project}&q=gest-&limit=1");
+    let page = get(&app, &token, tenant, &path, StatusCode::OK).await?;
+    assert_eq!(page["items"][0]["id"], json!(ids[0]));
+    assert_eq!(page["next_after"], json!(ids[0]));
+    let next = get(
+        &app,
+        &token,
+        tenant,
+        &format!("{path}&after={}", ids[0]),
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(next["items"][0]["id"], json!(ids[1]));
+    assert!(next["next_after"].is_null());
+    let base = format!("/v1/instances?project_id={project}&q=");
+    let exact = get(
+        &app,
+        &token,
+        tenant,
+        &format!("{base}{}", ids[1]),
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(
+        exact["items"]
+            .as_array()
+            .context("items must be an array")?
+            .len(),
+        1
+    );
+    assert_eq!(exact["items"][0]["id"], json!(ids[1]));
+    for invalid in ["", "%25", "a_b", &"x".repeat(64)] {
+        get(
+            &app,
+            &token,
+            tenant,
+            &format!("{base}{invalid}"),
+            StatusCode::BAD_REQUEST,
+        )
+        .await?;
+    }
+    let foreign = format!(
+        "/v1/instances?project_id={}&q=gest-",
+        other.request.project_id
+    );
+    get(&app, &token, tenant, &foreign, StatusCode::FORBIDDEN).await?;
+    let mut tx = f.owner_transaction().await?;
+    sqlx::query("LOCK TABLE instances IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *tx)
+        .await?;
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *tx)
+        .await?;
+    let revoke = async {
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(pid)
+            .fetch_one(&f.owner)
+            .await?
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .context("list query did not wait on instances")??;
+        let result = sqlx::query(
+            "UPDATE grants SET enabled=false WHERE tenant_id=$1 AND principal_id=$2 AND action='instances:read'",
+        )
+        .bind(tenant)
+        .bind(f.actor.principal_id)
+        .execute(&mut *tx)
+        .await?;
+        assert_eq!(result.rows_affected(), 1);
+        tx.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (result, withdrawal) = tokio::join!(
+        get(&app, &token, tenant, &path, StatusCode::FORBIDDEN),
+        revoke
+    );
+    withdrawal?;
+    result?;
+    keys.abort();
+    Ok(())
+}

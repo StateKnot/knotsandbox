@@ -731,3 +731,14 @@ footer {
     font-size: 13px;
   }
 }
+.catalog-entry {
+  width: 100%;
+  display: grid;
+  gap: 6px;
+  overflow-wrap: anywhere;
+  padding: 10px 0;
+  border-top: 1px solid var(--line);
+}
+.catalog-entry small {
+  color: var(--muted);
+}

@@ -129,7 +129,10 @@ for (const mutation of [
       else if (url.pathname === `/v1/executions/${executionId}`)
         body = execution();
       else if (url.pathname === `/v1/workspaces/${resource.workspace_id}`)
-        body = workspace;
+        return route.fulfill({
+          json: workspace,
+          headers: { etag: `"${workspace.spec_version}"` },
+        });
       else {
         await route.fulfill({ status: 404, json: { code: "NOT_FOUND" } });
         return;

@@ -13,14 +13,14 @@ set -a
 source "$restore_env_file"
 set +a
 export RESTORE_TEST_CASE="$restore_case"
-export CARGO_INCREMENTAL=0
+export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
 python3 - <<'PY'
 import datetime,hashlib,json,os,pathlib,re,secrets,stat,subprocess,sys,urllib.parse
 root=pathlib.Path.cwd()
 if not (root/'Cargo.toml').exists(): raise SystemExit('Run from repository root.')
-cases={'start':'restore::tests::signed_available_source_atomic_cross_project_restore_acceptance_and_revocation','delete':'restore::tests::restored_workspace_never_started_delete_preserves_source_and_releases_only_proven_storage','gc':'restore::tests::restored_temporary_storage_gc_then_first_start_keeps_fixed_filesystem_and_source','gc_guards':'restore::tests::restore_gc_direct_results_and_event_wait_cannot_bypass_current_claim','admission':'restore::tests::restore_admission_job_config_pod_current_authority_and_one_shot_creation','gc_admission':'restore::tests::restore_gc_metadata_admission_requires_closed_exact_resources_and_live_claim','control':'restore::tests::restore_historical_control_cleanup_and_job_status_require_exact_recorded_authority','storage_mapping':'restore::tests::restore_storage_mapping_atomic_authority_and_actual_http_drift','raw_parent':'restore::tests::restore_raw_parent_initial_create_pending_uid_and_earlyintent_are_atomic','node_topology':'restore::tests::node_topology::owner_topology_uses_real_enrollment_and_signed_observations_without_mutating_source','raw_selected_node':'restore::tests::node_topology::selected::raw_selected_node_metadata_requires_current_authority_and_live_unassigned_pod','raw_vendor_match':'restore::tests::node_topology::selected::bound_authority::disk_collector::report_matched::registered_expected_report_matches_normal_source14_and_still_refuses_vendor_publication'}
+cases=json.loads((root/'tests/fixtures/restore/cases.json').read_text())
 selected=os.environ['RESTORE_TEST_CASE']
-if selected not in ('all',*cases): raise SystemExit('Supported cases: all, start, delete, gc, gc_guards, admission, gc_admission, control, storage_mapping, raw_parent, node_topology, raw_selected_node, raw_vendor_match. These are private acceptance, never production activation.')
+if selected not in ('all',*cases): raise SystemExit('Supported private cases: all, '+', '.join(cases))
 variables=['TEST_DATABASE_URL','TEST_MIGRATION_DATABASE_URL','TEST_WORKER_DATABASE_URL','TEST_GATEWAY_DATABASE_URL','TEST_ADMISSION_DATABASE_URL','TEST_TERMINATION_DATABASE_URL','TEST_FENCING_DATABASE_URL','TEST_VOLUME_DELETER_DATABASE_URL','TEST_BACKUP_DATABASE_URL','TEST_RESTORE_GC_DATABASE_URL']
 for name in variables:
  value=os.environ.get(name)
@@ -81,7 +81,7 @@ for label in (cases if selected=='all' else [selected]):
  # Validated fresh identifier only. Preserve every prior database.
  subprocess.run(docker+['exec',container,'psql','-X','-v','ON_ERROR_STOP=1','-U','sandbox_dev_admin','-d','postgres','-c',f'CREATE DATABASE "{database}" OWNER sandbox_owner'],check=True,stdout=subprocess.DEVNULL)
  env=os.environ.copy()
- env['CARGO_TARGET_DIR']=str(root/'target')
+ env['CARGO_TARGET_DIR']=str(pathlib.Path(env.get('CARGO_TARGET_DIR',root/'target')).resolve())
  for name in variables:
   parsed=urllib.parse.urlsplit(env[name]);env[name]=urllib.parse.urlunsplit(parsed._replace(path='/'+database))
  log=evidence_dir/f'{label}-{nonce}.log'

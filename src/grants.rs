@@ -145,6 +145,29 @@ impl Database {
         self.change_grant(actor, project, Change::Create(request), key)
             .await
     }
+    // The private restore schema adds exactly two actions. Exercise the same
+    // delegation, receipt and audit transaction without exporting them to HTTP.
+    #[cfg(test)]
+    pub(crate) async fn create_restore_fixture_grant(
+        &self,
+        actor: &Actor,
+        project: Uuid,
+        request: &CreateGrant,
+        key: &str,
+    ) -> Result<GrantMutationResult, ApiError> {
+        if !matches!(request.action.as_str(), "backups:restore" | "restores:read") {
+            return self
+                .create_project_grant(actor, project, request, key)
+                .await;
+        }
+        assert!(matches!(
+            self.create_project_grant(actor, project, request, key).await,
+            Err(e) if e.code == "INVALID_ARGUMENT"
+        ));
+        self.change_grant(actor, project, Change::Create(request), key)
+            .await
+    }
+
     pub async fn update_project_grant(
         &self,
         actor: &Actor,

@@ -31,6 +31,7 @@ pub(in crate::restore::tests) struct CommitProxy {
     pub(in crate::restore::tests) final_commit: Arc<Notify>,
     pub(in crate::restore::tests) first_ack: Arc<Notify>,
     pub(in crate::restore::tests) final_ack: Arc<Notify>,
+    pub(in crate::restore::tests) lock_timeout: Arc<Notify>,
     pub(in crate::restore::tests) rollback_completed: Arc<AtomicUsize>,
     pub(in crate::restore::tests) rollback_arrived: Arc<Notify>,
     pub(in crate::restore::tests) rollback_ack: Arc<Notify>,
@@ -48,6 +49,7 @@ impl Drop for CommitProxy {
 enum AckMode {
     Admission,
     Owner { held_commit: usize },
+    OwnerLockWait,
     BoundAdmission { held_commit: usize },
     BoundBackup { held_commit: usize },
     HandoffBackupRollback,
@@ -64,6 +66,10 @@ impl CommitProxy {
             "only exact first/final owner COMMIT faults"
         );
         Self::connect_mode(AckMode::Owner { held_commit }).await
+    }
+    pub(in crate::restore::tests) async fn connect_owner_lock_wait()
+    -> anyhow::Result<(Self, Database)> {
+        Self::connect_mode(AckMode::OwnerLockWait).await
     }
     pub(in crate::restore::tests) async fn connect_bound_admission(
         held_commit: usize,
@@ -90,7 +96,9 @@ impl CommitProxy {
     async fn connect_mode(mode: AckMode) -> anyhow::Result<(Self, Database)> {
         let (environment, expected_login) = match mode {
             AckMode::Admission => ("TEST_ADMISSION_DATABASE_URL", "sandbox_admission"),
-            AckMode::Owner { .. } => ("TEST_MIGRATION_DATABASE_URL", "sandbox_owner"),
+            AckMode::Owner { .. } | AckMode::OwnerLockWait => {
+                ("TEST_MIGRATION_DATABASE_URL", "sandbox_owner")
+            }
             AckMode::BoundAdmission { .. } => ("TEST_ADMISSION_DATABASE_URL", "sandbox_admission"),
             AckMode::BoundBackup { .. } | AckMode::HandoffBackupRollback => {
                 ("TEST_BACKUP_DATABASE_URL", "sandbox_backup")
@@ -121,6 +129,8 @@ impl CommitProxy {
         let final_commit = Arc::new(Notify::new());
         let first_ack = Arc::new(Notify::new());
         let final_ack = Arc::new(Notify::new());
+        let lock_timeout = Arc::new(Notify::new());
+        let timeout_seen = lock_timeout.clone();
         let rollback_completed = Arc::new(AtomicUsize::new(0));
         let rollback_arrived = Arc::new(Notify::new());
         let rollback_ack = Arc::new(Notify::new());
@@ -174,6 +184,17 @@ impl CommitProxy {
                             let mut payload =
                                 vec![0; usize::try_from(size - 4).map_err(std::io::Error::other)?];
                             backend_read.read_exact(&mut payload).await?;
+                            // Only the expired owner test stops at the real server
+                            // error. SQLx may hard-close on a cancelled query's
+                            // late error, racing delivery of ReadyForQuery. The
+                            // observer joins both halves after seeing SQLSTATE.
+                            if matches!(mode, AckMode::OwnerLockWait)
+                                && tag[0] == b'E'
+                                && payload.split(|byte| *byte == 0).any(|f| f == b"C55P03")
+                            {
+                                timeout_seen.notify_one();
+                                return Ok(());
+                            }
                             if tag[0] == b'C' && payload == b"COMMIT\0" {
                                 let ordinal = count.fetch_add(1, Ordering::SeqCst) + 1;
                                 if ordinal > 2 {
@@ -183,7 +204,9 @@ impl CommitProxy {
                                 }
                                 let held = match mode {
                                     AckMode::Admission => true,
-                                    AckMode::HandoffBackupRollback => false,
+                                    AckMode::HandoffBackupRollback | AckMode::OwnerLockWait => {
+                                        false
+                                    }
                                     AckMode::Owner { held_commit }
                                     | AckMode::BoundAdmission { held_commit }
                                     | AckMode::BoundBackup { held_commit } => {
@@ -257,6 +280,7 @@ impl CommitProxy {
             final_commit,
             first_ack,
             final_ack,
+            lock_timeout,
             rollback_completed,
             rollback_arrived,
             rollback_ack,

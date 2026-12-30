@@ -156,7 +156,7 @@ paths:
       description: |
         Requires instances:read. Ascending UUID keyset pagination uses after
         and next_after. This is not a creation-time ordering or a snapshot of
-        concurrent changes. Keep tenant and project unchanged while paginating.
+        concurrent changes. Keep tenant, project and q unchanged while paginating.
       parameters:
       - name: project_id
         in: query
@@ -164,6 +164,14 @@ paths:
         schema:
           type: string
           format: uuid
+      - name: q
+        in: query
+        description: Literal substring of the instance name or a full lowercase hyphenated UUID. Filters before pagination.
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 63
+          pattern: '^[a-z0-9-]+$'
       - name: limit
         in: query
         schema:

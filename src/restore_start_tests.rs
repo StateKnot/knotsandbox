@@ -46,6 +46,15 @@ async fn claim(worker: &Worker, case: &StartCase<'_>, operation: Uuid) -> anyhow
     );
     Ok(claim)
 }
+// A worker normally polls its own task. Do not nest the full worker poll
+// stack in the restore, CSI and admission scenario's poll frame.
+async fn reconcile(worker: &Worker, claim: Claim) -> anyhow::Result<()> {
+    let worker = worker.clone();
+    tokio::spawn(async move { worker.reconcile(&claim).await })
+        .await?
+        .map_err(api_failure)
+}
+
 async fn context(case: &StartCase<'_>) -> anyhow::Result<RuntimeManifestContext> {
     let mut tx = case.base.f.owner_transaction().await?;
     let r=sqlx::query("SELECT i.*,w.storage_class,w.size_gib,t.image_ref,t.image_digest,p.rules FROM instances i JOIN workspaces w ON w.tenant_id=i.tenant_id AND w.id=i.workspace_id JOIN template_versions t ON t.tenant_id=i.tenant_id AND t.id=i.template_version_id JOIN security_policy_versions p ON p.tenant_id=i.tenant_id AND p.id=i.security_policy_version_id WHERE i.tenant_id=$1 AND i.id=$2")
@@ -148,10 +157,8 @@ pub(super) async fn run(case: StartCase<'_>) -> anyhow::Result<()> {
         .map_err(|_| anyhow::anyhow!("fixture poisoned"))?
         .extend(runtime_class_guard::objects(None));
     let first = claim(&worker, &case, accepted.body.operation.id).await?;
-    worker
-        .reconcile(&first)
+    reconcile(&worker, first)
         .await
-        .map_err(api_failure)
         .context("ordinary worker first stage")?;
     let c = context(&case).await?;
     let config: AdmissionConfig = serde_json::from_value(json!({
@@ -237,10 +244,8 @@ pub(super) async fn run(case: StartCase<'_>) -> anyhow::Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!("admission {}: {}", e.code, e.message))?;
     let second = claim(&worker, &case, accepted.body.operation.id).await?;
-    worker
-        .reconcile(&second)
+    reconcile(&worker, second)
         .await
-        .map_err(api_failure)
         .context("ordinary worker Pod stage")?;
     let pod_name = crate::runtime_manifest::pod_name(c.workspace_id);
     let pod_path = format!("/api/v1/namespaces/{}/pods/{pod_name}", c.namespace);
@@ -351,10 +356,8 @@ pub(super) async fn run(case: StartCase<'_>) -> anyhow::Result<()> {
         pod["status"] = json!({"phase":"Running","conditions":[{"type":"Ready","status":"True"}],"containerStatuses":[{"name":crate::runtime_manifest::container_name(c.launch_id),"ready":true,"restartCount":0,"image":"fixture","imageID":"fixture","state":{"running":{"startedAt":chrono::Utc::now()}}}]});
     }
     let ready = claim(&worker, &case, accepted.body.operation.id).await?;
-    worker
-        .reconcile(&ready)
+    reconcile(&worker, ready)
         .await
-        .map_err(api_failure)
         .context("ordinary worker ready stage")?;
     let mut tx = f.owner_transaction().await?;
     let status:(String,String)=sqlx::query_as("SELECT i.observed_state,o.status FROM instances i JOIN operations o ON o.tenant_id=i.tenant_id AND o.id=$3 WHERE i.tenant_id=$1 AND i.id=$2")

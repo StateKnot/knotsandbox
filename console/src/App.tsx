@@ -1,4 +1,5 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { workspaceSnapshot } from "./workspace.ts";
 import { Accounts } from "./Accounts.tsx";
 import { AutomationInbox } from "./AutomationInbox.tsx";
 import { ResourceAccounting } from "./ResourceAccounting.tsx";
@@ -369,23 +370,6 @@ export function App() {
     )
       if (journal.forgetPayloads()) setRevision((value) => value + 1);
   }, [journal, caps.data, caps.error, caps.loading, project]);
-  const list = useRemote(
-    project && session
-      ? `list:${session.tenant_id}:${session.principal_id}:${session.csrf_token}:${project}:${revision}`
-      : "empty",
-    async (signal) =>
-      project && session
-        ? unwrap(
-            await api.client.GET("/v1/instances", {
-              params: {
-                header: headers(session),
-                query: { project_id: project, limit: 50 },
-              },
-              signal,
-            }),
-          )
-        : null,
-  );
   async function perform<T>(
     path: string,
     body: unknown,
@@ -403,7 +387,14 @@ export function App() {
     setMutationError(null);
     let intent: Intent | null = null;
     try {
-      intent = await journal.create(session, path, body, etag, method);
+      intent = await journal.create(
+        session,
+        path,
+        body,
+        etag,
+        method,
+        project || undefined,
+      );
       if (!currentSession())
         throw new ApiFailure("BROWSER_SESSION_CHANGED", 401);
       const result = await journal.execute<T>(
@@ -612,24 +603,13 @@ export function App() {
                   project={project}
                   revision={revision}
                 />
-                <Remote state={list}>
-                  {list.data && (
-                    <>
-                      <InstanceTable
-                        items={list.data.items}
-                        select={setSelected}
-                      />
-                      {list.data.next_after && (
-                        <InstanceNext
-                          context={context}
-                          project={project}
-                          after={list.data.next_after}
-                          select={setSelected}
-                        />
-                      )}
-                    </>
-                  )}
-                </Remote>
+                <InstanceList
+                  key={`${session.tenant_id}:${session.principal_id}:${session.csrf_token}:${project}`}
+                  context={context}
+                  project={project}
+                  revision={revision}
+                  select={setSelected}
+                />
                 {caps.data && (
                   <CreateInstance
                     key={`${session.tenant_id}:${session.principal_id}:${session.csrf_token}:${project}`}
@@ -758,42 +738,118 @@ function InstanceTable({
     </section>
   );
 }
-function InstanceNext({
+function InstanceList({
   context,
   project,
-  after,
+  revision,
   select,
 }: {
   context: Context;
   project: string;
-  after: string;
-  select: (id: string) => void;
+  revision: number;
+  select: (id: string | null) => void;
 }) {
-  const [cursor, setCursor] = useState<string | null>(null);
-  const page = useRemote(cursor ?? "not-loaded", async (signal) =>
-    cursor
-      ? unwrap(
-          await context.api.client.GET("/v1/instances", {
-            params: {
-              header: headers(context.session),
-              query: { project_id: project, limit: 50, after: cursor },
+  const [draft, setDraft] = useState("");
+  const [term, setTerm] = useState("");
+  const [after, setAfter] = useState<string>();
+  const page = useRemote(
+    `${revision}:${term}:${after ?? ""}`,
+    async (signal) => {
+      const data = unwrap(
+        await context.api.client.GET("/v1/instances", {
+          params: {
+            header: headers(context.session),
+            query: {
+              project_id: project,
+              limit: 50,
+              ...(term ? { q: term } : {}),
+              ...(after ? { after } : {}),
             },
-            signal,
-          }),
-        )
-      : null,
+          },
+          signal,
+        }),
+      );
+      if (
+        !Array.isArray(data.items) ||
+        data.items.some(
+          (i) =>
+            i.tenant_id !== context.session.tenant_id ||
+            i.project_id !== project ||
+            !UUID.test(i.id),
+        ) ||
+        (data.next_after !== null &&
+          (!UUID.test(data.next_after) ||
+            data.next_after !== data.items.at(-1)?.id ||
+            data.next_after === after))
+      )
+        throw new ApiFailure("INSTANCE_PAGE_MISMATCH");
+      return data;
+    },
   );
+  function search(q: string) {
+    setDraft(q);
+    setTerm(q);
+    setAfter(undefined);
+    select(null);
+  }
   return (
     <>
-      <Remote state={page}>
-        {page.data && <InstanceTable items={page.data.items} select={select} />}
-      </Remote>
-      <button
-        disabled={page.loading}
-        onClick={() => setCursor(page.data?.next_after ?? after)}
+      <form
+        className="row"
+        role="search"
+        onSubmit={(event) => {
+          event.preventDefault();
+          search(draft.trim().toLowerCase());
+        }}
       >
-        读取下一页
-      </button>
+        <Field label="搜索名称或实例 ID">
+          <input
+            type="search"
+            placeholder="名称片段或完整 UUID"
+            autoComplete="off"
+            maxLength={63}
+            pattern="[a-zA-Z0-9\-]*"
+            value={draft}
+            onChange={(event) => setDraft(event.target.value)}
+          />
+        </Field>
+        <button type="submit">搜索实例</button>
+        {(term || draft) && (
+          <button type="button" onClick={() => search("")}>
+            清除搜索
+          </button>
+        )}
+      </form>
+      <Remote state={page}>
+        {page.data &&
+          (page.data.items.length || (!term && !after) ? (
+            <InstanceTable items={page.data.items} select={select} />
+          ) : (
+            <p role="status">{after ? "没有更多实例" : "没有匹配的实例"}</p>
+          ))}
+      </Remote>
+      <div className="row">
+        {after && (
+          <button
+            onClick={() => {
+              select(null);
+              setAfter(undefined);
+            }}
+          >
+            返回实例首页
+          </button>
+        )}
+        {page.data?.next_after && (
+          <button
+            onClick={() => {
+              select(null);
+              setAfter(page.data!.next_after!);
+            }}
+          >
+            读取下一页
+          </button>
+        )}
+      </div>
     </>
   );
 }
@@ -884,6 +940,150 @@ function InstanceIdle({
     </Remote>
   );
 }
+function CatalogField({
+  context,
+  project,
+  name,
+}: {
+  context: Context;
+  project: string;
+  name: "template" | "security";
+}) {
+  const template = name === "template";
+  const label = template ? "模板" : "安全策略";
+  const [id, setId] = useState("");
+  const [chosen, setChosen] = useState<
+    Schema["TemplateVersion"] | Schema["SecurityProfile"] | null
+  >(null);
+  const [cursor, setCursor] = useState<string | null>(null);
+  const page = useRemote(`${project}:${name}:${cursor}`, async (signal) => {
+    if (cursor === null) return null;
+    const result = await context.api.client.GET(
+      template ? "/v1/templates" : "/v1/security-profiles",
+      {
+        params: {
+          header: headers(context.session),
+          query: {
+            project_id: project,
+            limit: 10,
+            ...(cursor ? { cursor } : {}),
+          },
+        },
+        signal,
+      },
+    );
+    const data = unwrap(result);
+    const invalid = new ApiFailure("INVALID_CREATION_CATALOG");
+    if (
+      data?.tenant_id !== context.session.tenant_id ||
+      data.project_id !== project ||
+      !Array.isArray(data.items) ||
+      data.items.length > 10 ||
+      !(
+        data.next_cursor === null ||
+        (typeof data.next_cursor === "string" &&
+          data.next_cursor.length > 0 &&
+          data.next_cursor.length <= 4096 &&
+          data.next_cursor !== cursor)
+      )
+    )
+      throw invalid;
+    const items = data.items.map((row) => {
+      if (
+        !row ||
+        typeof row.name !== "string" ||
+        !row.name ||
+        typeof row.version !== "string" ||
+        !/^[1-9]\d{0,18}$/.test(row.version) ||
+        BigInt(row.version) > 9223372036854775807n
+      )
+        throw invalid;
+      const templateRow = "template_version_id" in row;
+      const versionId = templateRow
+        ? row.template_version_id
+        : row.security_profile_id;
+      if (
+        templateRow !== template ||
+        !UUID.test(versionId) ||
+        (templateRow &&
+          (!["TASK", "PERSISTENT_SERVICE"].includes(row.workload_profile) ||
+            !/^sha256:[0-9a-f]{64}$/.test(row.image_digest) ||
+            typeof row.runner_version !== "string"))
+      )
+        throw invalid;
+      return { versionId, row };
+    });
+    return { items, next: data.next_cursor };
+  });
+  return (
+    <div className="idle-action">
+      <Field label={`已批准${label}版本 ID`}>
+        <input
+          name={name}
+          required
+          pattern={UUID.source}
+          value={id}
+          onChange={(e) => {
+            setId(e.target.value);
+            setChosen(null);
+          }}
+        />
+      </Field>
+      {chosen && (
+        <small>
+          {chosen.name} · v{chosen.version}
+          {"workload_profile" in chosen &&
+            chosen.workload_profile === "PERSISTENT_SERVICE" &&
+            " · 此模板强制持续服务，禁止闲置停机"}
+        </small>
+      )}
+      <button
+        type="button"
+        onClick={() => setCursor(cursor === null ? "" : null)}
+      >
+        {cursor === null ? `浏览${label}目录` : "关闭目录"}
+      </button>
+      {cursor !== null && (
+        <Remote state={page}>
+          {page.data?.items.length === 0 && <p>暂无已批准版本。</p>}
+          {page.data?.items.map(({ versionId, row }) => (
+            <div className="catalog-entry" key={versionId}>
+              <button
+                type="button"
+                onClick={() => {
+                  setId(versionId);
+                  setChosen(row);
+                  setCursor(null);
+                }}
+              >
+                选择 {row.name} · v{row.version}
+              </button>
+              <small className="mono">{versionId}</small>
+              {"image_digest" in row && (
+                <small>
+                  Runner {row.runner_version} ·{" "}
+                  {row.workload_profile === "TASK" ? "任务" : "持续服务"}
+                  <br />
+                  {row.image_digest}
+                </small>
+              )}
+            </div>
+          ))}
+          {page.data?.next && (
+            <button type="button" onClick={() => setCursor(page.data!.next)}>
+              下一页{label}
+            </button>
+          )}
+          {cursor && (
+            <button type="button" onClick={() => setCursor("")}>
+              返回首页
+            </button>
+          )}
+        </Remote>
+      )}
+    </div>
+  );
+}
 function CreateInstance({
   context,
   project,
@@ -893,6 +1093,20 @@ function CreateInstance({
   project: string;
   caps: Schema["Capabilities"];
 }) {
+  const ttl = caps.limits?.ttl_seconds;
+  const size = caps.limits?.workspace_gib;
+  const available =
+    caps.project_id === project &&
+    caps.api_features?.instance_lifecycle === true &&
+    ttl &&
+    size &&
+    ttl.minimum === 60 &&
+    Number.isSafeInteger(ttl.maximum) &&
+    ttl.maximum >= ttl.minimum &&
+    Number.isSafeInteger(size.minimum) &&
+    Number.isSafeInteger(size.maximum) &&
+    size.minimum >= 1 &&
+    size.maximum >= size.minimum;
   const [open, setOpen] = useState(false),
     [pending, setPending] = useState(false),
     [error, setError] = useState<unknown>(null);
@@ -930,11 +1144,11 @@ function CreateInstance({
       <button
         className="primary"
         onClick={() => setOpen((v) => !v)}
-        disabled={caps.api_features?.instance_lifecycle !== true}
+        disabled={!available}
       >
         ＋ 创建实例
       </button>
-      {open && (
+      {open && available && (
         <form onSubmit={submit} className="form-grid">
           <Field label="实例名称">
             <input
@@ -944,12 +1158,8 @@ function CreateInstance({
               maxLength={63}
             />
           </Field>
-          <Field label="已批准模板版本 ID">
-            <input name="template" required pattern={UUID.source} />
-          </Field>
-          <Field label="已批准安全策略版本 ID">
-            <input name="security" required pattern={UUID.source} />
-          </Field>
+          <CatalogField context={context} project={project} name="template" />
+          <CatalogField context={context} project={project} name="security" />
           <Field label="规格">
             <select name="flavor">
               {caps.flavors.map((f) => (
@@ -964,19 +1174,24 @@ function CreateInstance({
               name="size"
               type="number"
               required
-              min={20}
-              max={1024}
-              defaultValue={20}
+              min={size.minimum}
+              max={size.maximum}
+              defaultValue={size.minimum}
             />
           </Field>
-          <Field label="计算租期（秒）">
+          <Field
+            label="计算租期（秒）"
+            hint={`项目允许 ${ttl.minimum} 至 ${ttl.maximum} 秒${ttl.explicit_value_required ? "，请明确填写。" : ""}`}
+          >
             <input
               name="ttl"
               type="number"
               required
-              min={60}
-              max={86400}
-              defaultValue={3600}
+              min={ttl.minimum}
+              max={ttl.maximum}
+              defaultValue={
+                ttl.explicit_value_required ? "" : ttl.configured_default
+              }
             />
           </Field>
           <label className="idle-check wide">
@@ -986,8 +1201,8 @@ function CreateInstance({
           </label>
           <div className="wide">
             <p className="muted">
-              模板和策略 ID
-              必须由管理员批准；创建请求仍会校验实时配额和项目策略。
+              可从目录选择版本或直接填写已批准的
+              ID。提交时会重新校验版本、配额和项目策略。
             </p>
             <button disabled={pending} className="primary">
               {pending ? "正在受理…" : "提交创建请求"}
@@ -1177,6 +1392,7 @@ function InstancePane({
                 ...(terminalEnabled ? [["terminal", "交互终端"]] : []),
                 ["files", "文件"],
                 ["diagnosis", "健康诊断"],
+                ["workspace", "工作区"],
                 ["backup", "备份"],
                 ["automation", "定时与自动化"],
               ].map(([value, label]) => (
@@ -1360,6 +1576,24 @@ function InstancePane({
                     enabled={caps?.api_features?.file_transfer === true}
                   />
                 )}
+                {tab === "workspace" &&
+                  !detail.loading &&
+                  (instance?.id === id &&
+                  instance.tenant_id === context.session.tenant_id &&
+                  instance.project_id === project &&
+                  instance.workspace_id === detail.data.workspace.id &&
+                  UUID.test(instance.workspace_id) ? (
+                    <WorkspacePanel
+                      key={revision}
+                      context={context}
+                      instance={instance}
+                      revision={revision}
+                    />
+                  ) : (
+                    <ErrorView
+                      error={new ApiFailure("WORKSPACE_SNAPSHOT_MISMATCH")}
+                    />
+                  ))}
                 {tab === "backup" && (
                   <BackupPanel
                     context={context}
@@ -2480,6 +2714,247 @@ function DiagnosisPanel({
     </section>
   );
 }
+function useWorkspace(
+  context: Context,
+  instance: Instance,
+  revision: number,
+  enabled: boolean,
+) {
+  const id = instance.workspace_id;
+  return useRemote(`${id}:${revision}:${enabled}`, async (signal) => {
+    if (!enabled) return null;
+    const result = await context.api.client.GET("/v1/workspaces/{id}", {
+      params: { header: headers(context.session), path: { id } },
+      signal,
+    });
+    return workspaceSnapshot(
+      unwrap(result),
+      id,
+      context.session.tenant_id,
+      instance.project_id,
+      result.response.headers.get("etag"),
+    );
+  });
+}
+
+function WorkspaceDelete({
+  context,
+  workspace: w,
+}: {
+  context: Context;
+  workspace: Schema["Workspace"];
+}) {
+  return (
+    <Confirm
+      label="永久删除工作区"
+      target={w.id}
+      disabled={
+        w.status !== "AVAILABLE" ||
+        !!w.active_operation_id ||
+        !!w.delete_requested_at ||
+        !!w.deleted_at ||
+        (!!w.retention_until && Date.parse(w.retention_until) > Date.now())
+      }
+      run={() =>
+        context.perform(
+          `/v1/workspaces/${w.id}`,
+          { confirm_workspace_id: w.id } satisfies Schema["DeleteWorkspace"],
+          `"${w.spec_version}"`,
+          "DELETE",
+        )
+      }
+    >
+      <p>工作区数据会进入不可逆的底层删除流程。请先核对独立备份是否可恢复。</p>
+    </Confirm>
+  );
+}
+
+function WorkspacePanel({
+  context,
+  instance,
+  revision,
+}: {
+  context: Context;
+  instance: Instance;
+  revision: number;
+}) {
+  const workspace = useWorkspace(context, instance, revision, true);
+  return (
+    <Remote state={workspace}>
+      {workspace.data && (
+        <RetentionForm workspace={workspace.data} context={context} />
+      )}
+    </Remote>
+  );
+}
+
+function RetentionForm({
+  workspace: w,
+  context,
+}: {
+  workspace: Schema["Workspace"];
+  context: Context;
+}) {
+  const [deadline, setDeadline] = useState("");
+  const [minutes, setMinutes] = useState("");
+  const [pending, setPending] = useState(false);
+  const until = w.retention_until ? Date.parse(w.retention_until) : 0;
+  const mayAuthorize =
+    w.status === "AVAILABLE" && !w.active_operation_id && until > Date.now();
+  const length = Number(minutes);
+  const expiry =
+    mayAuthorize && Number.isInteger(length) && length >= 1 && length <= 1440
+      ? new Date(until + length * 60000).toISOString()
+      : null;
+  const requested = Date.parse(deadline);
+  const canExtend =
+    Number.isFinite(requested) && requested > Math.max(until, Date.now());
+  const closed =
+    w.delete_requested_at ||
+    w.deleted_at ||
+    w.status === "DELETING" ||
+    w.status === "DELETED";
+  async function change(body: Schema["WorkspaceRetentionChange"]) {
+    if (pending) throw new ApiFailure("REQUEST_ALREADY_PENDING");
+    setPending(true);
+    try {
+      await context.perform<Schema["Workspace"]>(
+        `/v1/workspaces/${w.id}`,
+        body,
+        `"${w.spec_version}"`,
+        "PATCH",
+        (data, { etag }) =>
+          workspaceSnapshot(data, w.id, w.tenant_id, w.project_id, etag),
+      );
+    } finally {
+      setPending(false);
+    }
+  }
+  return (
+    <section className="idle-panel">
+      <div className="section-heading">
+        <h3>工作区保留与回收</h3>
+        <Badge value={w.status} />
+      </div>
+      <p className="mono muted">
+        {w.id} · {w.size_gib} GiB · 版本 {w.spec_version}
+      </p>
+      <div className="idle-facts">
+        <div>
+          <small>保留截止 · 本地时间</small>
+          <strong>
+            {w.retention_until ? date(w.retention_until) : "未设置期限"}
+          </strong>
+        </div>
+        <div>
+          <small>删除预授权记录 · 本地时间</small>
+          <strong>
+            {w.automatic_delete_expires_at
+              ? `截止 ${date(w.automatic_delete_expires_at)}`
+              : "未记录预授权"}
+          </strong>
+        </div>
+      </div>
+      {w.active_operation_id && (
+        <p className="mono">当前操作 {w.active_operation_id}</p>
+      )}
+      {closed ? (
+        <p className="notice">
+          {w.deleted_at
+            ? `工作区已于 ${date(w.deleted_at)} 删除。`
+            : "删除已受理，不能再更改保留期。请按操作 ID 核对清理结果。"}
+        </p>
+      ) : (
+        <>
+          <p className="notice">
+            计算到期只停止实例。未预授权时，保留期届满仅发送事件，数据仍占用存储配额。延长期限会清除原有预授权。
+          </p>
+          <form
+            className="row"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (canExtend)
+                void change({
+                  action: "EXTEND",
+                  retention_until: new Date(requested).toISOString(),
+                }).catch(() => {
+                  /* Shared mutation banner and journal handle failures. */
+                });
+            }}
+          >
+            <Field
+              label="保留至（本地时间）"
+              hint="请选择晚于当前期限的未来时间。"
+            >
+              <input
+                type="datetime-local"
+                value={deadline}
+                onChange={(e) => setDeadline(e.target.value)}
+                required
+              />
+            </Field>
+            <button className="primary" disabled={pending || !canExtend}>
+              延长保留期
+            </button>
+          </form>
+          <h4>到期自动删除</h4>
+          <p>
+            仅可为有未来保留期限、无活动操作的可用卷预授权。服务端还会复核权限、写入者关闭证明和保护状态。
+          </p>
+          {w.automatic_delete_expires_at && (
+            <button
+              disabled={pending}
+              onClick={() =>
+                void change({ action: "REVOKE_DELETE" }).catch(() => {
+                  /* Shared mutation banner. */
+                })
+              }
+            >
+              撤销删除预授权
+            </button>
+          )}
+          {mayAuthorize && (
+            <div className="row">
+              <Field
+                label="到期后授权时长（分钟）"
+                hint="1 到 1440 分钟，最长 24 小时。"
+              >
+                <input
+                  type="number"
+                  min={1}
+                  max={1440}
+                  value={minutes}
+                  onChange={(e) => setMinutes(e.target.value)}
+                />
+              </Field>
+              <Confirm
+                label="预授权到期删除"
+                target={w.id}
+                disabled={!expiry || pending}
+                run={() =>
+                  change({
+                    action: "AUTHORIZE_DELETE",
+                    confirm_workspace_id: w.id,
+                    authorization_expires_at: expiry!,
+                  })
+                }
+              >
+                <p>
+                  允许系统在 {date(w.retention_until)} 至 {date(expiry)}{" "}
+                  之间自动删除该工作区。删除一经受理无法撤销，数据将永久丢失。
+                </p>
+              </Confirm>
+            </div>
+          )}
+          <h4>手动删除</h4>
+          <p>需等待保留期结束、计算实例删除且写入者关闭。到期后请刷新详情。</p>
+          <WorkspaceDelete context={context} workspace={w} />
+        </>
+      )}
+    </section>
+  );
+}
+
 function BackupPanel({
   context,
   instance,
@@ -2495,21 +2970,7 @@ function BackupPanel({
     [lookup, setLookup] = useState(""),
     [error, setError] = useState<unknown>(null),
     [pending, setPending] = useState(false);
-  const workspace = useRemote(
-    `${instance.workspace_id}:${revision}:${enabled}`,
-    async (signal) =>
-      enabled
-        ? unwrap(
-            await context.api.client.GET("/v1/workspaces/{id}", {
-              params: {
-                header: headers(context.session),
-                path: { id: instance.workspace_id },
-              },
-              signal,
-            }),
-          )
-        : null,
-  );
+  const workspace = useWorkspace(context, instance, revision, enabled);
   const backup = useRemote(
     `${backupId}:${revision}:${enabled}`,
     async (signal) =>
@@ -2587,24 +3048,7 @@ function BackupPanel({
               工作区 {workspace.data.id} · 版本 {workspace.data.spec_version} ·{" "}
               {workspace.data.status}
             </p>
-            <Confirm
-              label="永久删除工作区"
-              target={workspace.data.id}
-              run={() =>
-                context.perform(
-                  `/v1/workspaces/${instance.workspace_id}`,
-                  {
-                    confirm_workspace_id: instance.workspace_id,
-                  } satisfies Schema["DeleteWorkspace"],
-                  `"${workspace.data!.spec_version}"`,
-                  "DELETE",
-                )
-              }
-            >
-              <p>
-                工作区数据会进入不可逆的底层删除流程。请先核对独立备份是否可恢复。
-              </p>
-            </Confirm>
+            <WorkspaceDelete workspace={workspace.data} context={context} />
           </>
         )}
       </Remote>

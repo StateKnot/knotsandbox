@@ -412,6 +412,7 @@ async fn get_instance(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct InstanceQuery {
+    q: Option<String>,
     project_id: Uuid,
     limit: Option<i64>,
     after: Option<Uuid>,
@@ -428,9 +429,25 @@ async fn list_instances(
     if !(1..=100).contains(&limit) {
         return Err(ApiError::invalid("limit must be 1..100"));
     }
+    if query.q.as_ref().is_some_and(|term| {
+        !(1..=63).contains(&term.len())
+            || !term
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+    }) {
+        return Err(ApiError::invalid(
+            "q must contain 1..63 lower-case letters, digits or hyphens",
+        ));
+    }
     let mut rows = state
         .database
-        .list_instances(&actor, query.project_id, limit + 1, query.after)
+        .list_instances_matching(
+            &actor,
+            query.project_id,
+            limit + 1,
+            query.after,
+            query.q.as_deref(),
+        )
         .await?;
     let next = if rows.len() > limit as usize {
         rows.pop();

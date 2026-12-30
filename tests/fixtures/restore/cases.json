@@ -1,0 +1,14 @@
+{
+  "start": "restore::tests::signed_available_source_atomic_cross_project_restore_acceptance_and_revocation",
+  "delete": "restore::tests::restored_workspace_never_started_delete_preserves_source_and_releases_only_proven_storage",
+  "gc": "restore::tests::restored_temporary_storage_gc_then_first_start_keeps_fixed_filesystem_and_source",
+  "gc_guards": "restore::tests::restore_gc_direct_results_and_event_wait_cannot_bypass_current_claim",
+  "admission": "restore::tests::restore_admission_job_config_pod_current_authority_and_one_shot_creation",
+  "gc_admission": "restore::tests::restore_gc_metadata_admission_requires_closed_exact_resources_and_live_claim",
+  "control": "restore::tests::restore_historical_control_cleanup_and_job_status_require_exact_recorded_authority",
+  "storage_mapping": "restore::tests::restore_storage_mapping_atomic_authority_and_actual_http_drift",
+  "raw_parent": "restore::tests::restore_raw_parent_initial_create_pending_uid_and_earlyintent_are_atomic",
+  "node_topology": "restore::tests::node_topology::owner_topology_uses_real_enrollment_and_signed_observations_without_mutating_source",
+  "raw_selected_node": "restore::tests::node_topology::selected::raw_selected_node_metadata_requires_current_authority_and_live_unassigned_pod",
+  "raw_vendor_match": "restore::tests::node_topology::selected::bound_authority::disk_collector::report_matched::registered_expected_report_matches_normal_source14_and_still_refuses_vendor_publication"
+}

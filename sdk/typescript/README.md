@@ -567,6 +567,38 @@ async function exportProject(
 
 Have `persist` durably store `part.bytes` and `part.contentDigest` before recording the checkpoint. Preserve microseconds when resuming. The helper makes one bounded download at a time. It surfaces HTTP failures as `AuditExportError`, a missing or incorrect checksum as `AUDIT_DIGEST_MISMATCH`, and inconsistent records as `INVALID_AUDIT_SEGMENT`. Stop on these errors and keep the previous checkpoint. Use the transport's default response budget unless you have measured a tighter safe bound. For late commits and retention limits see the [audit download contract](../../docs/history.md#audit-downloads).
 
+## Recoverable audit archive
+
+Run [the single-host consumer](examples/audit-archive.mjs) on Node.js 24.19 or later
+after building this SDK. A trusted scheduler supplies one JSON object on stdin
+to `node examples/audit-archive.mjs /absolute/private/directory https://api.example.test`.
+Use a separate owner-only directory (0700) on durable local storage for each
+administrative boundary. Supply the access token through a private pipe.
+Never place a token on a command line. The worker prints only a progress receipt.
+
+| Input | Contract |
+| --- | --- |
+| `token`, `tenantId` | Current access token for the same issuer, subject and client, plus the lowercase tenant UUID |
+| `jobId` | Stable lowercase UUID for one scan. Use a new value for a later overlapping scan |
+| `scope`, `projectId` | `tenant` without a project, or `project` with a lowercase project UUID |
+| `from`, `until` | Fixed closed-in-the-past interval of at most 24 hours, UTC with up to six fractional digits. The upper bound is exclusive |
+
+Each delivery fetches at most one verified page. Redeliver the same job while
+`phase` is `MORE`. The returned `next` key and `until` describe the backlog.
+`COMPLETE` ends this scan. On exit 1, check access, storage and configuration
+before retrying the same job. Disk errors roll back the page and checkpoint
+together. Concurrent deliveries cannot both commit a page. On exit 2
+(`CONFLICT`), stop scheduling the job and compare the two retained originals.
+
+The private `jobs.sqlite` database stores the exact response and Content-Digest in
+`audit_segments`. Each `audit_records` entry maps the service, tenant, scope,
+timestamp and UUID to its first segment. Periodically re-read overlapping
+intervals to collect late commits. The `added` count excludes matching records
+from prior scans. A completed receipt records local progress only. Use a
+separately protected archive, monitor free space and scan lag, test recovery,
+and set a retention policy before production use. This consumer never deletes
+source data or purges local history.
+
 ## Recoverable checksum worker
 
 [checksum-worker.mjs](examples/checksum-worker.mjs) is a queue consumer for a single host with durable local storage.

@@ -25,6 +25,7 @@ async function enter(
   respond: (route: Route, path: string) => Promise<void>,
   empty = false,
   active = task,
+  ttlMax = 86400,
 ) {
   await page.route("**/auth/session", (route) =>
     route.fulfill({ json: session }),
@@ -40,7 +41,21 @@ async function enter(
       expect(h["idempotency-key"]).toMatch(/^[a-f0-9-]{36}$/);
       if (path.endsWith("/idle-policy")) expect(request.method()).toBe("PUT");
     }
-    if (path === "/v1/capabilities") return route.fulfill({ json: caps });
+    if (path === "/v1/capabilities")
+      return route.fulfill({
+        json: {
+          ...caps,
+          limits: {
+            workspace_gib: { minimum: 20, maximum: 1024 },
+            ttl_seconds: {
+              minimum: 60,
+              maximum: ttlMax,
+              configured_default: 3600,
+              explicit_value_required: ttlMax < 3600,
+            },
+          },
+        },
+      });
     if (path === "/v1/instances" && request.method() === "GET")
       return route.fulfill({
         json: { items: empty ? [] : [task], next_after: null },
@@ -492,4 +507,243 @@ test("mismatched project and inconsistent effective delegation never expose writ
     "INVALID_INSTANCE_IDLE_POLICY",
   );
   await expect(ui.getByLabel("变更方式")).toHaveCount(0);
+});
+
+const workspacePath = `/v1/workspaces/${resource.workspace_id}`;
+const workspace = {
+  ...detail.workspace,
+  status: "AVAILABLE",
+  tenant_id: tenant,
+  project_id: project,
+  spec_version: 11,
+  active_operation_id: null,
+  created_at: time(0),
+  automatic_delete_expires_at: null,
+};
+async function openWorkspace(page: Page) {
+  await page.getByRole("button", { name: resource.name, exact: true }).click();
+  await page
+    .getByRole("tab", { name: "工作区", exact: true })
+    .click({ timeout: 4000 });
+  return page.getByRole("tabpanel");
+}
+
+test("retention is independent of backups, expires separately and requires the exact workspace to delegate deletion", async ({
+  page,
+}) => {
+  const saved: Record<string, unknown>[] = [];
+  let state: Record<string, unknown> = { ...workspace };
+  await enter(page, async (route, path) => {
+    expect(path).toBe(workspacePath);
+    const request = route.request();
+    if (request.method() !== "GET") {
+      expect(request.method()).toBe("PATCH");
+      expect(request.headers()["if-match"]).toBe(`"${state.spec_version}"`);
+      const change = request.postDataJSON();
+      saved.push(change);
+      state = {
+        ...state,
+        spec_version: 11 + saved.length,
+        retention_until: change.retention_until ?? state.retention_until,
+        automatic_delete_expires_at: change.authorization_expires_at ?? null,
+      };
+    }
+    await route.fulfill({
+      headers: { etag: `"${state.spec_version}"` },
+      json: state,
+    });
+  });
+  const view = await openWorkspace(page);
+  const deadline = await page.evaluate(() =>
+    new Date("2036-01-12T12:00").toISOString(),
+  );
+  await view.getByLabel("保留至（本地时间）").fill("2036-01-12T12:00");
+  await view.getByRole("button", { name: "延长保留期" }).click();
+  const authorize = view.getByRole("button", { name: "预授权到期删除" });
+  await expect(authorize).toBeDisabled();
+  await expect(
+    view.getByRole("button", { name: "永久删除工作区" }),
+  ).toBeDisabled();
+  const window = view.getByLabel("到期后授权时长（分钟）");
+  await window.fill("1441");
+  await expect(authorize).toBeDisabled();
+  await window.fill("60");
+  await authorize.click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("textbox").fill(instance);
+  const submit = dialog.getByRole("button", { name: "确认提交" });
+  await expect(submit).toBeDisabled();
+  expect(saved).toEqual([{ action: "EXTEND", retention_until: deadline }]);
+  await dialog.getByRole("textbox").fill(resource.workspace_id);
+  await submit.click();
+  await view.getByRole("button", { name: "撤销删除预授权" }).click();
+  await expect(view.getByText("未记录预授权", { exact: true })).toBeVisible();
+  expect(saved).toEqual([
+    { action: "EXTEND", retention_until: deadline },
+    {
+      action: "AUTHORIZE_DELETE",
+      confirm_workspace_id: resource.workspace_id,
+      authorization_expires_at: new Date(
+        Date.parse(deadline) + 3600000,
+      ).toISOString(),
+    },
+    { action: "REVOKE_DELETE" },
+  ]);
+});
+
+test("workspace conflicts clear the draft, and another project's response never enables a write", async ({
+  page,
+}) => {
+  let writes = 0;
+  await enter(page, async (route, path) => {
+    expect(path).toBe(workspacePath);
+    if (route.request().method() === "PATCH") {
+      writes++;
+      return route.fulfill({ status: 412, json: { code: "VERSION_MISMATCH" } });
+    }
+    return route.fulfill({
+      headers: { etag: '"11"' },
+      json: writes ? { ...workspace, project_id: instance } : workspace,
+    });
+  });
+  const view = await openWorkspace(page);
+  await view.getByLabel("保留至（本地时间）").fill("2036-01-12T12:00");
+  await view.getByRole("button", { name: "延长保留期" }).click();
+  await expect(view.getByRole("alert")).toHaveText(
+    "WORKSPACE_SNAPSHOT_MISMATCH",
+  );
+  await expect(view.getByRole("button")).toHaveCount(0);
+  expect(writes).toBe(1);
+});
+
+test("creation uses the selected approved versions, paging and the project's lease ceiling", async ({
+  page,
+}) => {
+  const submitted: unknown[] = [];
+  const template = {
+    name: "python",
+    version: "9007199254740993",
+    template_version_id: instance,
+    workload_profile: "PERSISTENT_SERVICE",
+    image_digest: "sha256:" + "a".repeat(64),
+    runner_version: "runner-1",
+    created_at: time(0),
+  };
+  await enter(
+    page,
+    async (route, path) => {
+      const req = route.request();
+      if (path === "/v1/instances") {
+        submitted.push(req.postDataJSON());
+        return route.fulfill({ status: 202, json: { resource } });
+      }
+      const params = new URL(req.url()).searchParams;
+      expect(params.get("project_id")).toBe(project);
+      const cursor = params.get("cursor");
+      const isTemplate = path === "/v1/templates";
+      expect([path, req.method()]).toEqual([
+        isTemplate ? "/v1/templates" : "/v1/security-profiles",
+        "GET",
+      ]);
+      if (cursor) expect(cursor).toBe("next-signed");
+      const items = isTemplate
+        ? [
+            cursor
+              ? template
+              : { ...template, name: "another", template_version_id: project },
+          ]
+        : [
+            {
+              security_profile_id: project,
+              name: "restricted",
+              version: "4",
+              created_at: time(0),
+            },
+          ];
+      return route.fulfill({
+        json: {
+          tenant_id: tenant,
+          project_id: project,
+          cutoff: time(0),
+          next_cursor: isTemplate && !cursor ? "next-signed" : null,
+          items,
+        },
+      });
+    },
+    true,
+    task,
+    900,
+  );
+  await page.getByRole("button", { name: /创建实例/ }).click();
+  await page.getByLabel("实例名称").fill("persistent-job");
+  await page
+    .getByRole("button", { name: "浏览模板目录" })
+    .click({ timeout: 3000 });
+  await page.getByRole("button", { name: "下一页模板" }).click();
+  await page
+    .getByRole("button", { name: /选择 python · v9007199254740993/ })
+    .click();
+  await expect(page.getByLabel("已批准模板版本 ID")).toHaveValue(instance);
+  await expect(page.getByText(/此模板强制持续服务/)).toBeVisible();
+  await page.getByRole("button", { name: "浏览安全策略目录" }).click();
+  await page.getByRole("button", { name: /选择 restricted · v4/ }).click();
+  await expect(page.getByLabel("已批准安全策略版本 ID")).toHaveValue(project);
+  const ttl = page.getByLabel("计算租期（秒）");
+  await expect(ttl).toHaveAttribute("max", "900");
+  await expect(ttl).toHaveValue("");
+  await ttl.fill("901");
+  await page.getByRole("button", { name: "提交创建请求" }).click();
+  expect(submitted).toHaveLength(0);
+  await ttl.fill("800");
+  await page.getByRole("button", { name: "提交创建请求" }).click();
+  await expect.poll(() => submitted.length).toBe(1);
+  expect(submitted[0]).toMatchObject({
+    template_version_id: instance,
+    security_profile_id: project,
+    ttl_seconds: 800,
+  });
+});
+
+test("instance search keeps its filter through paging and resets the cursor for a new term", async ({
+  page,
+}) => {
+  await enter(page, async (_route, path) => {
+    throw Error(path);
+  });
+  await expect(page.getByRole("button", { name: task.name })).toBeVisible();
+  const calls: (string | null)[][] = [];
+  await page.route("**/v1/instances?*", async (route) => {
+    const q = new URL(route.request().url()).searchParams;
+    expect(q.get("project_id")).toBe(project);
+    calls.push([q.get("q"), q.get("after")]);
+    const second = q.has("after");
+    const item = second
+      ? { ...task, id: session.principal_id, name: "ingest-two" }
+      : { ...task, name: "ingest-one" };
+    await route.fulfill({
+      json: {
+        items: q.get("q") === "absent" ? [] : q.has("q") ? [item] : [task],
+        next_after: q.get("q") === "gest-" && !second ? instance : null,
+      },
+    });
+  });
+  const input = page.getByLabel("搜索名称或实例 ID");
+  await input.fill("gest-");
+  await input.press("Enter");
+  await expect(page.getByRole("button", { name: "ingest-one" })).toBeVisible();
+  await page.getByRole("button", { name: "读取下一页" }).click();
+  await expect(page.getByRole("button", { name: "ingest-two" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "ingest-one" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "读取下一页" })).toHaveCount(0);
+  await input.fill("absent");
+  await input.press("Enter");
+  await expect(page.getByText("没有匹配的实例")).toBeVisible();
+  await page.getByRole("button", { name: "清除搜索" }).click();
+  await expect(page.getByRole("button", { name: task.name })).toBeVisible();
+  expect(calls).toEqual([
+    ["gest-", null],
+    ["gest-", instance],
+    ["absent", null],
+    [null, null],
+  ]);
 });

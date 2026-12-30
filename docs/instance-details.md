@@ -1,5 +1,7 @@
 # Instance details and evidence
 
+`GET /v1/instances?project_id=…&q=ingest&limit=50` filters by a literal, case-sensitive name substring or a full lowercase, hyphenated instance UUID within the authorized project. Omit `q` for the complete list. A supplied filter accepts 1–63 lowercase ASCII letters, digits or hyphens. An empty value, wildcard or other character is invalid. Filtering precedes the UUID page limit. Keep the project and query fixed when passing `next_after` as `after`, and start again without a cursor on any filter change. This is a live list. Reads recheck the project grant after the query, including after database waits.
+
 `GET /v1/instances/{id}/details` requires the same live `instances:read` project grant as the existing instance endpoint. It returns one read-only repeatable-read database snapshot containing the instance record, workspace retention/deletion state and size, pinned template digest/runner version, security policy version, compute lease and lifecycle evidence. It does not mutate state or call Kubernetes while rendering the response.
 
 The existing `GET /v1/instances/{id}` contract remains unchanged. Details return `X-Instance-ETag` for subsequent instance mutations and use `Cache-Control: no-store`; they do not issue a strong `ETag` for a response containing derived time values. `as_of` is the database time used to evaluate lease remaining time and evidence age. An expired lease or accepted stop is not proof that the VM has terminated.

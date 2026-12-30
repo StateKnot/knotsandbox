@@ -331,10 +331,34 @@ impl Database {
         limit: i64,
         after: Option<Uuid>,
     ) -> Result<Vec<Instance>, ApiError> {
+        self.list_instances_matching(actor, project, limit, after, None)
+            .await
+    }
+
+    pub(crate) async fn list_instances_matching(
+        &self,
+        actor: &Actor,
+        project: Uuid,
+        limit: i64,
+        after: Option<Uuid>,
+        term: Option<&str>,
+    ) -> Result<Vec<Instance>, ApiError> {
         let mut tx = self.begin(actor.tenant_id).await?;
         Self::authorize(&mut tx, actor, project, "instances:read").await?;
-        let rows = sqlx::query_as::<_, Instance>("SELECT * FROM instances WHERE tenant_id=$1 AND project_id=$2 AND ($3::uuid IS NULL OR id>$3) ORDER BY id LIMIT $4")
-            .bind(actor.tenant_id).bind(project).bind(after).bind(limit).fetch_all(&mut *tx).await?;
+        let rows = sqlx::query_as::<_, Instance>(
+            "SELECT * FROM instances WHERE tenant_id=$1 AND project_id=$2
+             AND ($3::uuid IS NULL OR id>$3)
+             AND ($5::text IS NULL OR strpos(name,$5)>0 OR id::text=$5)
+             ORDER BY id LIMIT $4",
+        )
+        .bind(actor.tenant_id)
+        .bind(project)
+        .bind(after)
+        .bind(limit)
+        .bind(term)
+        .fetch_all(&mut *tx)
+        .await?;
+        Self::authorize(&mut tx, actor, project, "instances:read").await?;
         tx.commit().await?;
         Ok(rows)
     }

@@ -1,6 +1,8 @@
 # 恢复流水线开发与生产激活边界
 
-恢复 API 尚未开放，`src/restore.rs` 仅由正常 Cargo 的私有 `cfg(test)` 编译，未导出生产路由或能力。可复现的非秘密 SQL 草案在 `tests/fixtures/restore/0038_restores.sql`，GC companion 在 `0038_restore_gc.sql`，临时元数据准入在 `0038_restore_gc_admission.sql`，历史控制/Job状态在 `0038_restore_control_admission.sql`，初始 raw PVC 准入在 `0038_restore_raw_parent_admission.sql`，owner 节点拓扑收据在 `0038_restore_node_topology.sql`，均不属于正式迁移目录。正常部署仍按 0001–0037 顺序迁移；出现任一恢复 schema 标记后，所有运行角色都必须检查完整 schema 和真实成功的 SQLx 0038 记录。仅应用草案会拒绝生产启动，不能把本地测试或伪造迁移记录当作生产认证。
+恢复 API 尚未开放，`src/restore.rs` 仅由正常 Cargo 的私有 `cfg(test)` 编译，未导出生产路由或能力。可复现的非秘密 SQL 草案在 `tests/fixtures/restore/0038_restores.sql`，GC companion 在 `0038_restore_gc.sql`，临时元数据准入在 `0038_restore_gc_admission.sql`，历史控制/Job状态在 `0038_restore_control_admission.sql`，初始 raw PVC 准入在 `0038_restore_raw_parent_admission.sql`，owner 节点拓扑收据在 `0038_restore_node_topology.sql`，均不属于正式迁移目录。正常部署按[正式迁移目录](../migrations)执行，跳过未发布的 0038；出现任一恢复 schema 标记后，所有运行角色都必须检查完整 schema 和真实成功的 SQLx 0038 记录。仅应用草案会拒绝生产启动，不能把本地测试或伪造迁移记录当作生产认证。
+
+[本地统一验收](local-acceptance.md#加入隔离恢复测试)通过 `--include-restore` 执行私有用例。与 `scripts/test-restore.sh` 共用[清单](../tests/fixtures/restore/cases.json)。正式项目授权入口继续拒绝两项草案动作。仅在测试编译中，经确认拒绝后用正式事务逻辑准备这两项授权。恢复测试独立调度冷备份、跨代节点认证、临时盘清理和首次启动调谐，无需修改默认线程栈大小。
 
 | 部分 | 实现与当前验收 |
 | --- | --- |

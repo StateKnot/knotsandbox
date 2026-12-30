@@ -1,6 +1,11 @@
 // Actual generated transport -> signed Rust TCP interface -> PostgreSQL.
 // Credentials arrive only through stdin; failures expose no request or token.
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { advanceAuditArchive } from "../../../sdk/typescript/examples/audit-archive.mjs";
 import { createSandboxClient, downloadAuditSegment, AuditExportError } from "../../../sdk/typescript/dist/index.js";
 try {
   let input = "";
@@ -58,6 +63,23 @@ try {
     assert.ok(segment.items.every(row => row.project_id === null && row.action === "test.tenant_history"));
     assert.ok(!Buffer.from(bytes).toString().includes("PRIVATE_TENANT_AUDIT_MARKER"));
   }
+  const directory = mkdtempSync(join(tmpdir(), "tenant-audit-"));
+  try {
+    const job = { directory, jobId: randomUUID(), scope: "tenant",
+      from: new Date(now - 7200000).toISOString(), until: new Date(now - 30000).toISOString() };
+    const archive = () => advanceAuditArchive({
+      baseUrl, tenantId, allowLoopbackHttp: true, tokenProvider: { async getToken() { return token; } },
+    }, job);
+    if (phase === "REVOKED") {
+      await assert.rejects(archive(), error => error instanceof AuditExportError && error.status === 404);
+    } else {
+      const receipt = await archive();
+      assert.equal(receipt.phase, "COMPLETE");
+      assert.equal(receipt.added, 3);
+      assert.equal(receipt.pages, 1);
+      assert.deepEqual(await archive(), receipt);
+    }
+  } finally { rmSync(directory, { recursive: true, force: true }); }
   process.stdout.write(JSON.stringify({ phase, status: first.response.status, token_provider_calls: calls }));
 } catch {
   process.stderr.write("SDK_TENANT_AUDIT_HTTP_FAILED");

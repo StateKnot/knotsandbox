@@ -710,3 +710,60 @@ test("overlapping explicit callers are not queued into an automatic retry after 
   assert.equal(calls, 1);
   assert.equal(other.list(session)[0]!.state, "UNKNOWN");
 });
+
+test("recovered retention receipts require the original project and a proven revocation", async () => {
+  const storage = new Memory();
+  const project = "00000000-0000-4000-8000-000000000005";
+  const journal = new IntentJournal(storage, storage.lock);
+  const row = await journal.create(
+    session,
+    `/v1/workspaces/${id}`,
+    { action: "REVOKE_DELETE" },
+    '"1"',
+    "PATCH",
+    project,
+  );
+  let calls = 0;
+  const api = new BrowserApi(
+    "https://console.example",
+    () => {},
+    async (request) => {
+      const h = (request as Request).headers;
+      assert.equal(h.get("idempotency-key"), row.key);
+      assert.equal(h.get("if-match"), '"1"');
+      calls++;
+      if (calls === 1) throw Error("connection dropped");
+      const receipt = json({
+        id,
+        tenant_id: id,
+        project_id: calls === 2 ? id : project,
+        spec_version: 2,
+        status: "AVAILABLE",
+        active_operation_id: null,
+        delete_requested_at: null,
+        deleted_at: null,
+        retention_until: "2031-03-08T00:00:00Z",
+        automatic_delete_expires_at: calls === 3 ? undefined : null,
+      });
+      receipt.headers.set("etag", '"2"');
+      return receipt;
+    },
+  );
+  api.setSession(session);
+  await assert.rejects(journal.execute(api, session, row.key));
+  const recovered = new IntentJournal(storage, storage.lock);
+  await assert.rejects(
+    recovered.execute(api, session, row.key),
+    /WORKSPACE_SNAPSHOT_MISMATCH/,
+  );
+  await assert.rejects(
+    recovered.execute(api, session, row.key),
+    /INVALID_RETENTION_RECEIPT/,
+  );
+  assert.equal(recovered.list(session)[0]!.state, "UNKNOWN");
+  await recovered.execute(api, session, row.key);
+  const accepted = recovered.list(session)[0]!;
+  assert.equal(accepted.state, "ACCEPTED");
+  assert.equal(accepted.resourceId, id);
+  assert.equal(accepted.body, null);
+});
